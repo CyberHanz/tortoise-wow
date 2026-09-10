@@ -6570,7 +6570,7 @@ bool PlayerbotAI::ChannelHasRealPlayer(std::string channelName)
             ChannelAcces* chna = reinterpret_cast<ChannelAcces*>(chn);
 
             for (auto& player : sRandomPlayerbotMgr.GetPlayers())
-                if (chna->IsOn(player.second->GetObjectGuid()))
+                if (player.second && IsRealPlayer(player.second) && chna->IsOn(player.second->GetObjectGuid()))
                     return true;
         }
     }

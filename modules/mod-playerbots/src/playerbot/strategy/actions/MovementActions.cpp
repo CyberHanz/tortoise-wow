@@ -1325,6 +1325,8 @@ bool MovementAction::MoveTo2(const WorldPosition& endPos, bool idle, bool react,
 #endif
 
 
+    bool isAbnormalClimb = false;
+
     // DEBUG: Check for Ironforge AH roof climbing bug
     // IF Auction House is at approx -4900, -950, 500 (Military Ward)
     const float IF_AH_X = -4900.0f;
@@ -1355,7 +1357,7 @@ bool MovementAction::MoveTo2(const WorldPosition& endPos, bool idle, bool react,
         
         // Check if Z change is abnormally large compared to XY (climbing through roof)
         // Normal walking should have Z/X ratio < 0.5, roof climbing can be > 2.0
-        bool isAbnormalClimb = (totalZ > 5.0f && totalXY > 0.1f && totalZ / totalXY > 1.5f) || maxZDelta > 50.0f;
+        isAbnormalClimb = (totalZ > 5.0f && totalXY > 0.1f && totalZ / totalXY > 1.5f) || maxZDelta > 50.0f;
         
         if (isAbnormalClimb)
         {
@@ -1398,6 +1400,12 @@ bool MovementAction::MoveTo2(const WorldPosition& endPos, bool idle, bool react,
         }
     }
     // END DEBUG
+
+    if (isAbnormalClimb)
+    {
+        sLog.outError("[BOT PATH BUG] %s: rejecting abnormal-climb path near IF AH, not dispatching this move.", bot->GetName());
+        return false;
+    }
 
     DispatchMovement(movePath, generatePath, masterWalking);
 

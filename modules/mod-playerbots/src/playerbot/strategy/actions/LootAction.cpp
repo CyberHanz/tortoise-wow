@@ -507,6 +507,11 @@ bool StoreLootAction::IsLootAllowed(ItemQualifier& itemQualifier, PlayerbotAI *a
     if (!proto)
         return false;
 
+    // Without a real player in the group, loot everything so the corpse
+    // can become fully looted and therefore skinnable.
+    if (ai->GetRealPlayersInGroup().empty())
+        return true;
+
     std::set<uint32>& lootItems = AI_VALUE(std::set<uint32>&, "always loot list");
     if (lootItems.find(itemQualifier.GetId()) != lootItems.end())
         return true;
