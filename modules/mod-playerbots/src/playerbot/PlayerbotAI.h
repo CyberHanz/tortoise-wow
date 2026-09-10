@@ -341,24 +341,24 @@ private:
 class ChatCommandHolder
 {
 public:
-    ChatCommandHolder(std::string command, Player* owner = NULL, uint32 type = CHAT_MSG_WHISPER, time_t time = 0) : command(command), owner(owner), type(type), time(time) {}
-    ChatCommandHolder(ChatCommandHolder const& other)
-    {
-        this->command = other.command;
-        this->owner = other.owner;
-        this->type = other.type;
-        this->time = other.time;
-    }
+    ChatCommandHolder(std::string command, Player* owner = NULL,
+                      uint32 type = CHAT_MSG_WHISPER, time_t time = 0)
+        : command(command),
+          ownerGuid(owner ? owner->GetObjectGuid() : ObjectGuid()),
+          type(type), time(time) {}
 
-public:
-    std::string GetCommand() { return command; }
-    Player* GetOwner() { return owner; }
-    uint32 GetType() { return type; }
-    time_t GetTime() { return time; }
+    ChatCommandHolder(ChatCommandHolder const& other)
+        : command(other.command), ownerGuid(other.ownerGuid),
+          type(other.type), time(other.time) {}
+
+    std::string GetCommand() const { return command; }
+    ObjectGuid GetOwnerGuid() const { return ownerGuid; }
+    uint32 GetType() const { return type; }
+    time_t GetTime() const { return time; }
 
 private:
     std::string command;
-    Player* owner;
+    ObjectGuid ownerGuid;
     uint32 type;
     time_t time;
 };
@@ -376,6 +376,7 @@ public:
 
     void HandleCommands();
 private:
+    void PushChatCommand(ChatCommandHolder const& cmd);
     void UpdateAIInternal(uint32 elapsed, bool minimal = false) override;
 public:    
     static std::string BotStateToString(BotState state);
@@ -835,6 +836,7 @@ protected:
     BotState currentState;
     ChatHelper chatHelper;
     std::queue<ChatCommandHolder> chatCommands;
+    std::mutex chatCommandsMutex;
     std::queue<ChatQueuedReply> chatReplies;
     std::mutex chatRepliesMutex;
     std::mutex updateExecutionMutex;

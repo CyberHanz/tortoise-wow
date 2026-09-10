@@ -337,6 +337,9 @@ void PlayerbotAI::UpdateAI(uint32 elapsed, bool minimal)
     // we never deref the cached `master` pointer in this check.
     RevalidateMasterPointer();
 
+    SC_PHASE("UpdateAI.chatCommands", bot ? bot->GetName() : "(null)");
+    HandleCommands();
+
     if(aiInternalUpdateDelay > elapsed)
     {
         aiInternalUpdateDelay -= elapsed;
@@ -1242,36 +1245,128 @@ void PlayerbotAI::OnResurrected()
     }
 }
 
+void PlayerbotAI::PushChatCommand(ChatCommandHolder const& cmd)
+{
+    std::scoped_lock lock(chatCommandsMutex);
+    chatCommands.push(cmd);
+}
+
 void PlayerbotAI::HandleCommands()
 {
+    std::queue<ChatCommandHolder> local;
+    {
+        std::scoped_lock lock(chatCommandsMutex);
+        local.swap(chatCommands);
+    }
+
+    if (local.empty())
+        return;
+
     ExternalEventHelper helper(aiObjectContext);
     std::list<ChatCommandHolder> delayed;
-    while (!chatCommands.empty())
+
+    while (!local.empty())
     {
-        ChatCommandHolder holder = chatCommands.front();
+        ChatCommandHolder holder = local.front();
+        local.pop();
+
         time_t checkTime = holder.GetTime();
         if (checkTime && time(0) < checkTime)
         {
             delayed.push_back(holder);
-            chatCommands.pop();
             continue;
         }
 
         std::string command = holder.GetCommand();
-        Player* owner = holder.GetOwner();
-        if (!helper.ParseChatCommand(command, owner) && holder.GetType() == CHAT_MSG_WHISPER)
+        ObjectGuid ownerGuid = holder.GetOwnerGuid();
+        Player* owner = ownerGuid ? sObjectAccessor.FindPlayer(ownerGuid) : nullptr;
+        uint32 type = holder.GetType();
+        bool handled = false;
+
+        if (owner &&
+            ((command.size() > 2 && command.substr(0, 2) == "d ") ||
+             (command.size() > 3 && command.substr(0, 3) == "do ")))
         {
-            //ostringstream out; out << "Unknown command " << command;
-            //TellPlayer(out);
-            //helper.ParseChatCommand("help");
+            Event event("do", "", owner);
+            std::string action = command.substr(command.find(" ") + 1);
+            DoSpecificAction(action, event);
+            handled = true;
         }
 
-        chatCommands.pop();
+        if (!handled && owner &&
+            ChatHelper::parseValue("command", command).substr(0, 3) == "do ")
+        {
+            Event event("do", "", owner);
+            std::string action = ChatHelper::parseValue("command", command);
+            action = action.substr(3);
+            DoSpecificAction(action, event);
+            handled = true;
+        }
+
+        if (!handled)
+        {
+            if (command == "reset")
+            {
+                Reset(true);
+            }
+            else if (command == "logout")
+            {
+                if (!(bot->IsStunnedByLogout() || bot->GetSession()->isLogingOut()))
+                {
+                    if (type == CHAT_MSG_WHISPER && owner)
+                        TellPlayer(owner, BOT_TEXT("logout_start"));
+
+                    if (master && GetBotMgr(master))
+                        SetShouldLogOut(true);
+                }
+            }
+            else if (command == "logout cancel")
+            {
+                if (bot->IsStunnedByLogout() || bot->GetSession()->isLogingOut())
+                {
+                    if (type == CHAT_MSG_WHISPER && owner)
+                        TellPlayer(owner, BOT_TEXT("logout_cancel"));
+
+                    WorldPacket p;
+                    bot->GetSession()->HandleLogoutCancelOpcode(p);
+                    SetShouldLogOut(false);
+                }
+            }
+            else if ((command.size() > 5) &&
+                     command.substr(0, 5) == "wait " &&
+                     command.find("wait for attack") == std::string::npos)
+            {
+                std::string remaining = command.substr(command.find(" ") + 1);
+                uint32 delay = atof(remaining.c_str()) *
+                               static_cast<uint32>(IN_MILLISECONDS);
+
+                if (delay > 20000)
+                {
+                    if (owner)
+                        TellPlayer(owner, "Max wait time is 20 seconds!");
+                }
+                else
+                {
+                    IncreaseAIInternalUpdateDelay(delay);
+                    isWaiting = true;
+                    if (owner)
+                        TellPlayer(owner, "Waiting for " + remaining + " seconds!");
+                }
+            }
+            else if (owner &&
+                     !helper.ParseChatCommand(command, owner) &&
+                     type == CHAT_MSG_WHISPER)
+            {
+                // Unknown whisper command: preserve existing silent behaviour.
+            }
+        }
     }
 
-    for (std::list<ChatCommandHolder>::iterator i = delayed.begin(); i != delayed.end(); ++i)
+    if (!delayed.empty())
     {
-        chatCommands.push(*i);
+        std::scoped_lock lock(chatCommandsMutex);
+        for (auto const& holder : delayed)
+            chatCommands.push(holder);
     }
 }
 
@@ -1408,6 +1503,8 @@ void PlayerbotAI::HandleTeleportAck()
 void PlayerbotAI::Reset(bool full)
 {
     AiObjectContext* context = aiObjectContext;
+
+    RevalidateMasterPointer();
 
     if (bot->IsTaxiFlying())
         return;
@@ -1604,34 +1701,40 @@ void PlayerbotAI::HandleCommand(uint32 type, const std::string& text, Player& fr
     if (!IsAllowedCommand(filtered) && !GetSecurity()->CheckLevelFor(PlayerbotSecurityLevel::PLAYERBOT_SECURITY_ALLOW_ALL, type != CHAT_MSG_WHISPER, &fromPlayer))
         return;
 
-    if (type == CHAT_MSG_RAID_WARNING && filtered.find(bot->GetName()) != std::string::npos && filtered.find("award") == std::string::npos)
+    if (type == CHAT_MSG_RAID_WARNING &&
+        filtered.find(bot->GetName()) != std::string::npos &&
+        filtered.find("award") == std::string::npos)
     {
         ChatCommandHolder cmd("warning", &fromPlayer, type);
-        chatCommands.push(cmd);
+        PushChatCommand(cmd);
         return;
     }
 
-    if ((filtered.size() > 2 && filtered.substr(0, 2) == "d ") || (filtered.size() > 3 && filtered.substr(0, 3) == "do "))
+    if ((filtered.size() > 2 && filtered.substr(0, 2) == "d ") ||
+        (filtered.size() > 3 && filtered.substr(0, 3) == "do ") ||
+        ChatHelper::parseValue("command", filtered).substr(0, 3) == "do " ||
+        filtered == "reset" ||
+        filtered == "logout" ||
+        filtered == "logout cancel" ||
+        ((filtered.size() > 5) &&
+         filtered.substr(0, 5) == "wait " &&
+         filtered.find("wait for attack") == std::string::npos))
     {
-        Event event("do", "", &fromPlayer);
-        std::string action = filtered.substr(filtered.find(" ") + 1);
-        DoSpecificAction(action, event);
+        ChatCommandHolder cmd(filtered, &fromPlayer, type);
+        PushChatCommand(cmd);
+        return;
     }
-    if (ChatHelper::parseValue("command", filtered).substr(0, 3) == "do ")
-    {
-        Event event("do", "", &fromPlayer);
-        std::string action = ChatHelper::parseValue("command", filtered);
-        action = action.substr(3);
-        DoSpecificAction(action, event);
-    }
-    else if (type != CHAT_MSG_WHISPER && filtered.size() > 6 && filtered.substr(0, 6) == "queue ")
+
+    if (type != CHAT_MSG_WHISPER &&
+        filtered.size() > 6 &&
+        filtered.substr(0, 6) == "queue ")
     {
         std::string remaining = filtered.substr(filtered.find(" ") + 1);
         int index = 1;
         Group* group = bot->GetGroup();
         if (group)
         {
-            for (GroupReference *ref = group->GetFirstMember(); ref; ref = ref->next())
+            for (GroupReference* ref = group->GetFirstMember(); ref; ref = ref->next())
             {
                 if (ref->getSource() == master)
                     continue;
@@ -1642,50 +1745,9 @@ void PlayerbotAI::HandleCommand(uint32 type, const std::string& text, Player& fr
                 index++;
             }
         }
+
         ChatCommandHolder cmd(remaining, &fromPlayer, type, time(0) + index);
-        chatCommands.push(cmd);
-    }
-    else if (filtered == "reset")
-    {
-        Reset(true);
-    }
-    else if (filtered == "logout")
-    {
-        if (!(bot->IsStunnedByLogout() || bot->GetSession()->isLogingOut()))
-        {
-            if (type == CHAT_MSG_WHISPER)
-                TellPlayer(&fromPlayer, BOT_TEXT("logout_start"));
-
-            if (master && GetBotMgr(master))
-                SetShouldLogOut(true);
-        }
-    }
-    else if (filtered == "logout cancel")
-    {
-        if (bot->IsStunnedByLogout() || bot->GetSession()->isLogingOut())
-        {
-            if (type == CHAT_MSG_WHISPER)
-                TellPlayer(&fromPlayer, BOT_TEXT("logout_cancel"));
-
-            WorldPacket p;
-            bot->GetSession()->HandleLogoutCancelOpcode(p);
-            SetShouldLogOut(false);
-        }
-    }
-    else if ((filtered.size() > 5) && (filtered.substr(0, 5) == "wait ") && (filtered.find("wait for attack") == std::string::npos))
-    {
-        std::string remaining = filtered.substr(filtered.find(" ") + 1);
-        uint32 delay = atof(remaining.c_str()) * static_cast<uint32>(IN_MILLISECONDS);
-        if (delay > 20000)
-        {
-            TellPlayer(&fromPlayer, "Max wait time is 20 seconds!");
-            return;
-        }
-
-        IncreaseAIInternalUpdateDelay(delay);
-        isWaiting = true;
-        TellPlayer(&fromPlayer, "Waiting for " + remaining + " seconds!");
-        return;
+        PushChatCommand(cmd);
     }
     else
     {
@@ -1694,13 +1756,23 @@ void PlayerbotAI::HandleCommand(uint32 type, const std::string& text, Player& fr
                fromPlayer.GetName(),
                (unsigned)type,
                filtered.c_str());
+
         ChatCommandHolder cmd(filtered, &fromPlayer, type);
-        chatCommands.push(cmd);
+        PushChatCommand(cmd);
     }
 }
-
 void PlayerbotAI::HandleBotOutgoingPacket(const WorldPacket& packet)
 {
+    ObjectGuid const packetMasterGuid = masterGuid;
+    Player* const packetMaster =
+        packetMasterGuid ? sObjectAccessor.FindPlayer(packetMasterGuid) : nullptr;
+
+    auto const hasPacketRealPlayerMaster = [&]() -> bool
+    {
+        return packetMaster &&
+               (!GetBotAI(packetMaster) || GetBotAI(packetMaster)->IsRealPlayer());
+    };
+
     //if (packet.empty())
     //    return;
 
@@ -1950,7 +2022,7 @@ void PlayerbotAI::HandleBotOutgoingPacket(const WorldPacket& packet)
                     if (bot->InBattleGround() && !(isMentioned || (msgtype != CHAT_MSG_CHANNEL && !isFromFreeBot)))
                         return;
 
-                    if (HasRealPlayerMaster() && guid1 != GetMaster()->GetObjectGuid())
+                    if (hasPacketRealPlayerMaster() && guid1 != packetMaster->GetObjectGuid())
                         return;
 
                     if (lang == LANG_ADDON)
