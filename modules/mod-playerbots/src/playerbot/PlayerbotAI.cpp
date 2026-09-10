@@ -28,6 +28,8 @@
 #include "Spells/SpellAuras.h"
 #include "Spells/SpellMgr.h"
 #include "PlayerbotDbStore.h"
+#include "PlayerbotMemoryStore.h"
+#include <cstdlib>
 #include "strategy/values/PositionValue.h"
 #include "playerbot/ServerFacade.h"
 #include "playerbot/TravelMgr.h"
@@ -7301,6 +7303,30 @@ std::string PlayerbotAI::HandleRemoteCommand(std::string command)
     else if (command == "values")
     {
         return GetAiObjectContext()->FormatValues();
+    }
+    else if (command == "memory" || command.rfind("memory:", 0) == 0)
+    {
+        uint64 botGuid = bot->GetObjectGuid().GetRawValue();
+
+        std::vector<PlayerbotMemoryEntry> memories;
+        if (command.size() > 7)
+        {
+            uint64 subjectGuid = std::strtoull(command.substr(7).c_str(), nullptr, 10);
+            memories = sPlayerbotMemoryStore.GetActiveForSubject(botGuid, subjectGuid);
+        }
+        else
+        {
+            memories = sPlayerbotMemoryStore.GetActive(botGuid);
+        }
+
+        if (memories.empty())
+            return "no active memories";
+
+        std::ostringstream out;
+        for (auto const& mem : memories)
+            out << "[subject=" << mem.subjectGuid << "] " << mem.factOriginal << "|";
+
+        return out.str();
     }
     else if (command == "travel")
     {
