@@ -21,3 +21,15 @@
 
 # Hans local runtime config
 /runtime-configs/
+
+# Hans local/debug files
+/ai_updates/
+/asan_report.*
+/batch*
+/database*.sh
+/restore_mutex.py
+/hans.txt
+/m_appliedMods
+/spellId.
+*.bak*
+*.before*
