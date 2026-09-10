@@ -2,7 +2,7 @@
 -- FILE: broadcast_text.sql
 -- GENERATED: 20260624094237
 -- ==============================================
-INSERT INTO `broadcast_text`
+INSERT IGNORE INTO `broadcast_text`
 (
     `entry`,
     `male_text`,
@@ -435,7 +435,7 @@ WHERE `entry` IN (
 -- FILE: gossip_menu_option.sql
 -- GENERATED: 20260624094237
 -- ==============================================
-INSERT INTO `gossip_menu_option`
+INSERT IGNORE INTO `gossip_menu_option`
 (
     `menu_id`,
     `id`,
@@ -579,7 +579,7 @@ VALUES
 -- FILE: gossip_menu.sql
 -- GENERATED: 20260624094237
 -- ==============================================
-INSERT INTO `gossip_menu`
+INSERT IGNORE INTO `gossip_menu`
 (
     `entry`,
     `text_id`,
@@ -926,7 +926,7 @@ VALUES
 -- FILE: npc_text.sql
 -- GENERATED: 20260624094237
 -- ==============================================
-INSERT INTO `npc_text`
+INSERT IGNORE INTO `npc_text`
 (
     `ID`,
     `BroadcastTextID0`,
