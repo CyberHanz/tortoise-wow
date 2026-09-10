@@ -385,6 +385,7 @@ public:
 	std::string HandleRemoteCommand(std::string command);
     void HandleCommand(uint32 type, const std::string& text, Player& fromPlayer, const uint32 lang = LANG_UNIVERSAL);
     void QueueChatResponse(uint32 msgType, ObjectGuid guid1, ObjectGuid guid2, std::string message, std::string chanName, std::string name, bool noDelay = false);
+    void QueueChatContext(uint32 msgType, ObjectGuid guid1, std::string message, std::string chanName, std::string name);
 	void HandleBotOutgoingPacket(const WorldPacket& packet);
     uint32 GetTransitionGeneration() const { return transitionGeneration.load(std::memory_order_acquire); }
     bool IsTransitionContextCurrent(uint32 generation, uint32 mapId, uint32 instanceId) const;
@@ -667,6 +668,7 @@ public:
         std::string const& addr = ((Player*)unit)->GetSession()->GetRemoteAddress();
         return addr != "disconnected/bot" && addr != "<BOT>";
     }
+    bool IsLlmChatCapable() { return sPlayerbotAIConfig.llmEnabled > 0 && (HasStrategy("ai chat", BotState::BOT_STATE_NON_COMBAT) || sPlayerbotAIConfig.llmEnabled == 3); }
     bool IsSelfMaster() { return master ? (master == bot) : false; }
     //Bot has a master that is a player.
     bool HasRealPlayerMaster() { return master && (!GetBotAI(master) || GetBotAI(master)->IsRealPlayer()); } 

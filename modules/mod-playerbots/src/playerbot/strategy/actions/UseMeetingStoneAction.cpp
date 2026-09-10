@@ -86,7 +86,8 @@ bool SummonAction::Execute(Event& event)
         if (!Teleport(requester, requester, bot))
             return false;
 
-        ai->TellPlayerNoFacing(requester, BOT_TEXT("hello"));
+        if (!ai->IsLlmChatCapable())
+            ai->TellPlayerNoFacing(requester, BOT_TEXT("hello"));
         return true;
     }
 
@@ -98,7 +99,8 @@ bool SummonAction::Execute(Event& event)
 
     if (SummonUsingGos(requester, requester, bot) || SummonUsingNpcs(requester, requester, bot))
     {
-        ai->TellPlayerNoFacing(requester, BOT_TEXT("hello"));
+        if (!ai->IsLlmChatCapable())
+            ai->TellPlayerNoFacing(requester, BOT_TEXT("hello"));
         return true;
     }
 

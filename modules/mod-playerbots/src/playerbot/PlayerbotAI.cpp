@@ -14,7 +14,7 @@
 #include "Maps/CellImpl.h"
 #include "strategy/values/LastMovementValue.h"
 #include "strategy/actions/LogLevelAction.h"
-#include "strategy/actions/SayAction.h"
+#include "strategy/actions/PlayerbotChatAI.h"
 #include "strategy/actions/EmoteAction.h"
 #include "strategy/values/LastSpellCastValue.h"
 #include "LootObjectStack.h"
@@ -1395,7 +1395,10 @@ void PlayerbotAI::UpdateAIInternal(uint32 elapsed, bool minimal)
                 chatReplies.pop();
                 continue;
             }
-            ChatReplyAction::ChatReplyDo(bot, holder.m_type, holder.m_guid1, holder.m_guid2, holder.m_msg, holder.m_chanName, holder.m_name);
+            if (holder.m_allowReply)
+                ChatReplyAction::ChatReplyDo(bot, holder.m_type, holder.m_guid1, holder.m_guid2, holder.m_msg, holder.m_chanName, holder.m_name);
+            else
+                ChatReplyAction::AppendPartyContextOnly(bot, holder.m_type, holder.m_guid1, holder.m_msg, holder.m_chanName, holder.m_name);
             chatReplies.pop();
         }
 
@@ -2007,10 +2010,126 @@ void PlayerbotAI::HandleBotOutgoingPacket(const WorldPacket& packet)
                     }
                 }
 
-                bool isMentioned = message.find(bot->GetName()) != std::string::npos;
-                
+                bool isMentioned = ChatHelper::isNameMentioned(message, bot->GetName());
 
                 ChatChannelSource chatChannelSource = GetChatChannelSource(bot, msgtype, chanName);
+
+                // Bot-authored party messages cannot produce an LLM reply when
+                // LLMBotToBotChatChance is zero, but they are still useful context.
+                if (isAiChat && isFromFreeBot &&
+                    chatChannelSource == ChatChannelSource::SRC_PARTY &&
+                    !sPlayerbotAIConfig.llmBotToBotChatChance)
+                {
+                    QueueChatContext(msgtype, guid1, message, chanName, name);
+                    return;
+                }
+
+                // Detect when a real party member explicitly addresses another
+                // member instead of this bot.
+                std::vector<ObjectGuid> namedOtherMemberGuids;
+                if (isAiChat && !isFromFreeBot && !isMentioned &&
+                    chatChannelSource == ChatChannelSource::SRC_PARTY)
+                {
+                    if (Group* group = bot->GetGroup())
+                    {
+                        for (GroupReference* ref = group->GetFirstMember(); ref; ref = ref->next())
+                        {
+                            Player* member = ref->getSource();
+                            if (!member || member == bot)
+                                continue;
+
+                            if (ChatHelper::isNameMentioned(message, member->GetName()))
+                                namedOtherMemberGuids.push_back(member->GetObjectGuid());
+                        }
+                    }
+                }
+
+                ObjectGuid addressedGuid;
+                bool wonInterjection = false;
+
+                // With exactly one explicitly addressed party member, choose at
+                // most one other bot that may occasionally interject.
+                if (namedOtherMemberGuids.size() == 1)
+                {
+                    addressedGuid = namedOtherMemberGuids.front();
+
+                    std::vector<ObjectGuid> candidateGuids;
+                    if (Group* group = bot->GetGroup())
+                    {
+                        for (GroupReference* ref = group->GetFirstMember(); ref; ref = ref->next())
+                        {
+                            Player* member = ref->getSource();
+                            if (!member || !GetBotAI(member))
+                                continue;
+
+                            if (member->GetObjectGuid() == guid1 ||
+                                member->GetObjectGuid() == addressedGuid)
+                                continue;
+
+                            candidateGuids.push_back(member->GetObjectGuid());
+                        }
+                    }
+
+                    if (!candidateGuids.empty())
+                    {
+                        const time_t messageEpoch = time(nullptr);
+
+                        std::string gateKey =
+                            std::to_string(guid1.GetCounter()) + "|" + message + "|" +
+                            std::to_string(static_cast<uint32>(chatChannelSource)) + "|" +
+                            std::to_string(messageEpoch) + "|gate";
+
+                        uint32 gateRoll =
+                            static_cast<uint32>(std::hash<std::string>()(gateKey) % 100);
+
+                        if (gateRoll < sPlayerbotAIConfig.partyInterjectionChance)
+                        {
+                            ObjectGuid winnerGuid = candidateGuids.front();
+
+                            std::string firstWinnerKey =
+                                std::to_string(guid1.GetCounter()) + "|" + message + "|" +
+                                std::to_string(static_cast<uint32>(chatChannelSource)) + "|" +
+                                std::to_string(messageEpoch) + "|" +
+                                std::to_string(winnerGuid.GetCounter()) + "|winner";
+
+                            uint64 bestScore = std::hash<std::string>()(firstWinnerKey);
+
+                            for (size_t i = 1; i < candidateGuids.size(); ++i)
+                            {
+                                ObjectGuid const& candidate = candidateGuids[i];
+
+                                std::string winnerKey =
+                                    std::to_string(guid1.GetCounter()) + "|" + message + "|" +
+                                    std::to_string(static_cast<uint32>(chatChannelSource)) + "|" +
+                                    std::to_string(messageEpoch) + "|" +
+                                    std::to_string(candidate.GetCounter()) + "|winner";
+
+                                uint64 score = std::hash<std::string>()(winnerKey);
+                                if (score > bestScore)
+                                {
+                                    bestScore = score;
+                                    winnerGuid = candidate;
+                                }
+                            }
+
+                            if (winnerGuid == bot->GetObjectGuid())
+                            {
+                                time_t lastInterjection =
+                                    GetAiObjectContext()->GetValue<time_t>(
+                                        "last said", "interjection")->Get();
+
+                                if (time(0) >= lastInterjection)
+                                {
+                                    GetAiObjectContext()->GetValue<time_t>(
+                                        "last said", "interjection")->Set(
+                                            time(0) + urand(45, 90));
+
+                                    wonInterjection = true;
+                                }
+                            }
+                        }
+                    }
+                }
 
                 if (!isAiChat || isFromFreeBot)
                 {
@@ -2065,8 +2184,16 @@ void PlayerbotAI::HandleBotOutgoingPacket(const WorldPacket& packet)
                     }
                 }
 
-                MANGOS_ASSERT(!message.empty());     
-                QueueChatResponse(msgtype, guid1, ObjectGuid(), message, chanName, name, isAiChat);
+                if (!namedOtherMemberGuids.empty() && !wonInterjection)
+                {
+                    QueueChatContext(msgtype, guid1, message, chanName, name);
+                    return;
+                }
+
+                MANGOS_ASSERT(!message.empty());
+                QueueChatResponse(msgtype, guid1,
+                    wonInterjection ? addressedGuid : ObjectGuid(),
+                    message, chanName, name, isAiChat);
                 GetAiObjectContext()->GetValue<time_t>("last said", "chat")->Set(time(0) + urand(5, 25));
 
                 return;
@@ -2660,9 +2787,10 @@ void PlayerbotAI::DoNextAction(bool min)
 
             if (GetMaster() == GetGroupMaster())
             {
-                TellPlayer(master, BOT_TEXT("hello_follow"));
+                if (!IsLlmChatCapable())
+                    TellPlayer(master, BOT_TEXT("hello_follow"));
             }
-            else
+            else if (!IsLlmChatCapable())
             {
                 TellPlayer(master, BOT_TEXT("hello"));
             }
@@ -9056,6 +9184,12 @@ void PlayerbotAI::QueueChatResponse(uint32 msgType, ObjectGuid guid1, ObjectGuid
 {
     std::scoped_lock lock(chatRepliesMutex);
     chatReplies.push(ChatQueuedReply(msgType, guid1.GetCounter(), guid2.GetCounter(), message, chanName, name, time(0) + (noDelay ? 0 : urand(inCombat ? 15 : 10, inCombat ? 30 : 20))));
+}
+
+void PlayerbotAI::QueueChatContext(uint32 msgType, ObjectGuid guid1, std::string message, std::string chanName, std::string name)
+{
+    std::scoped_lock lock(chatRepliesMutex);
+    chatReplies.push(ChatQueuedReply(msgType, guid1.GetCounter(), 0, message, chanName, name, time(0), false));
 }
 
 bool PlayerbotAI::PlayAttackEmote(float chanceMultiplier)

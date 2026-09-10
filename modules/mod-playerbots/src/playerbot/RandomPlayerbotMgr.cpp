@@ -4231,7 +4231,8 @@ void RandomPlayerbotMgr::OnPlayerLogin(Player* player)
                 {
                     ai->SetMaster(player);
                     ai->ResetStrategies();
-                    ai->TellPlayer(ai->GetMaster(), BOT_TEXT("hello"));
+                    if (!ai->IsLlmChatCapable())
+                        ai->TellPlayer(ai->GetMaster(), BOT_TEXT("hello"));
                 }
                 break;
             }
