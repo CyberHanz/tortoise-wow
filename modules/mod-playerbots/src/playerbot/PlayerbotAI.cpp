@@ -1879,7 +1879,18 @@ void PlayerbotAI::HandleBotOutgoingPacket(const WorldPacket& packet)
             if (guid1.IsEmpty() || p.size() > 0x1000)
                 return;
 
-            p >> textLen >> message >> chatTag;
+            if (p.rpos() >= p.size())
+                return;
+
+            if (p.rpos() + sizeof(uint32) > p.size())
+                return;
+
+            p >> textLen;
+
+            if (p.rpos() + textLen + sizeof(uint8) > p.size())
+                return;
+
+            p >> message >> chatTag;
 #endif
 #ifdef MANGOSBOT_ONE
             p >> guid1 >> unused;
@@ -1897,7 +1908,19 @@ void PlayerbotAI::HandleBotOutgoingPacket(const WorldPacket& packet)
             case CHAT_MSG_WHISPER:
             case CHAT_MSG_GUILD:
                 p >> guid2;
-                p >> textLen >> message >> chatTag;
+
+                if (p.rpos() >= p.size())
+                    return;
+
+                if (p.rpos() + sizeof(uint32) > p.size())
+                    return;
+
+                p >> textLen;
+
+                if (p.rpos() + textLen + sizeof(uint8) > p.size())
+                    return;
+
+                p >> message >> chatTag;
                 break;
             default:
                 break;
@@ -1926,7 +1949,19 @@ void PlayerbotAI::HandleBotOutgoingPacket(const WorldPacket& packet)
             case CHAT_MSG_WHISPER:
             case CHAT_MSG_GUILD:
                 p >> guid2;
-                p >> textLen >> message >> chatTag;
+
+                if (p.rpos() >= p.size())
+                    return;
+
+                if (p.rpos() + sizeof(uint32) > p.size())
+                    return;
+
+                p >> textLen;
+
+                if (p.rpos() + textLen + sizeof(uint8) > p.size())
+                    return;
+
+                p >> message >> chatTag;
                 break;
             default:
                 break;
@@ -4119,6 +4154,9 @@ bool PlayerbotAI::Whisper(std::string msg, std::string receiverName, bool likePl
 bool PlayerbotAI::TellPlayerNoFacing(Player* player, std::string text, PlayerbotSecurityLevel securityLevel, bool isPrivate, bool noRepeat, bool ignoreSilent)
 {
     if(!player)
+        return false;
+
+    if (text.empty())
         return false;
 
     if (!ignoreSilent && HasStrategy("silent", BotState::BOT_STATE_NON_COMBAT))
