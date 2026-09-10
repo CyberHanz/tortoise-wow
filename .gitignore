@@ -33,3 +33,6 @@
 /spellId.
 *.bak*
 *.before*
+
+# Local migration scratch files
+/tmp/
