@@ -18,3 +18,6 @@
 # DiscardRoute benennt .route/.cpp in .bad um, wenn die Stuck-Leiter auf
 # einer aufgezeichneten Route auslief). Ausschuss, kein Repo-Inhalt.
 *.bad
+
+# Hans local runtime config
+/runtime-configs/
