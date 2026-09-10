@@ -536,6 +536,10 @@ class Spell
         bool HasModifierApplied(SpellModifier* mod);
         std::list<SpellModifier*> m_appliedMods;
 
+        // Stable by-value record for code that runs after a SpellModifier
+        // may already have been destroyed.
+        std::vector<uint32> m_consumedModSpellIds;
+
         SpellSchoolMask m_spellSchoolMask;                  // Spell school (can be overwrite for some spells (wand shoot for example)
 
         // Stryg

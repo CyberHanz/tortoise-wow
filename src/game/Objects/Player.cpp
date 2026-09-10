@@ -19914,6 +19914,7 @@ void Player::DropModCharge(SpellModifier* mod, Spell* spell)
             mod->charges = -1;
 
         spell->m_appliedMods.push_back(mod);
+        spell->m_consumedModSpellIds.push_back(mod->spellId);
     }
 }
 
