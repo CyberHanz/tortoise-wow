@@ -367,6 +367,7 @@ public:
     uint32 broadcastChanceGuildManagement;
 
     uint32 guildRepliesRate;
+    uint32 partyInterjectionChance;
 
     uint32 botAcceptDuelMinimumLevel;
 
