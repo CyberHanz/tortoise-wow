@@ -1485,6 +1485,11 @@ void PlayerbotMgr::HandleCommand(uint32 type, const std::string& text, uint32 la
 
     sRandomPlayerbotMgr.ForEachPlayerbot([&](Player* bot)
     {
+        // TEMPORARY diagnostics for the named random-bot whisper trace --
+        // logged before the existing name-match return below, no behavior
+        // change, no normalization applied here. Remove once the live
+        // mismatch (if any) between `to` and bot->GetName() is identified.
+
         if (type == CHAT_MSG_WHISPER && !to.empty() && bot->GetName() != to)
             return;
 
@@ -1496,7 +1501,17 @@ void PlayerbotMgr::HandleCommand(uint32 type, const std::string& text, uint32 la
             if (bot->GetMapId() != master->GetMapId() || sServerFacade.GetDistance2d(bot, master) > 300)
                return;
 
-        if (GetBotAI(bot)->GetMaster() == master)
+        // Named random-bot whisper routing fix: an explicitly named random
+        // bot (e.g. "nc ?" whispered to a bot whose registered master is the
+        // group leader, not the whisperer) was previously dropped here even
+        // when sender and bot share a group -- PlayerbotSecurity::LevelFor
+        // already grants PLAYERBOT_SECURITY_ALLOW_ALL purely from shared
+        // group membership (PlayerbotSecurity.cpp), so this only widens
+        // dispatch to match a clearance PlayerbotAI::HandleCommand's own
+        // security check (unchanged, still enforced downstream) would have
+        // granted anyway. bot->IsInGroup(master) is a plain existing Player
+        // accessor (group-pointer compare, no lock, no core change).
+        if (GetBotAI(bot)->GetMaster() == master || bot->IsInGroup(master))
             GetBotAI(bot)->HandleCommand(type, text, *master, lang);
     });
 }

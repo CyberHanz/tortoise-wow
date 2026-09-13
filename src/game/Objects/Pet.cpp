@@ -556,13 +556,33 @@ void Pet::SavePetToDB(PetSaveMode mode)
             stmt.PExecute(uint32(PET_SAVE_NOT_IN_SLOT), ownerLow, uint32(mode));
         }
 
-        // prevent existence another hunter pet in PET_SAVE_AS_CURRENT and PET_SAVE_NOT_IN_SLOT
+        // Prevent another hunter pet from remaining current/not-in-slot.
+        // Delete the complete persisted pet, not only character_pet: otherwise
+        // pet_spell/pet_aura/pet_spell_cooldown become orphaned and the pet id
+        // may later be reused, causing duplicate-key errors on pet_spell.
         if (getPetType() == HUNTER_PET && (mode == PET_SAVE_AS_CURRENT || mode > PET_SAVE_LAST_STABLE_SLOT))
         {
-            static SqlStatementID del ;
+            std::vector<uint32> oldPetIds;
 
-            stmt = CharacterDatabase.CreateStatement(del, "DELETE FROM character_pet WHERE owner = ? AND (slot = ? OR slot > ?)");
-            stmt.PExecute(ownerLow, uint32(PET_SAVE_AS_CURRENT), uint32(PET_SAVE_LAST_STABLE_SLOT));
+            CharPetMap const& petsByCharacter = sCharacterDatabaseCache.GetCharPetsMap();
+            CharPetMap::const_iterator ownerPets = petsByCharacter.find(ownerLow);
+            if (ownerPets != petsByCharacter.end())
+            {
+                for (CharacterPetCache const* petCache : ownerPets->second)
+                {
+                    if (!petCache || petCache->id == m_charmInfo->GetPetNumber())
+                        continue;
+
+                    if (petCache->slot == PET_SAVE_AS_CURRENT ||
+                        petCache->slot > PET_SAVE_LAST_STABLE_SLOT)
+                    {
+                        oldPetIds.push_back(petCache->id);
+                    }
+                }
+            }
+
+            for (uint32 oldPetId : oldPetIds)
+                DeleteFromDB(oldPetId, false);
         }
 
         // save pet

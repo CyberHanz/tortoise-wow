@@ -78,8 +78,15 @@ namespace ai
         // LLM's own reply becomes a real clickable link -- the LLM itself
         // never has to produce |Hitem:...|h control codes. Empty (default)
         // reproduces the exact previous behaviour: no linkification.
-        static delayedPackets GenerateResponsePackets(const std::string json
-            , const WorldPacket chatTemplate, const WorldPacket emoteTemplate, const WorldPacket systemTemplate, const std::string startPattern, const std::string endPattern, const std::string deletePattern, const std::string splitPattern, bool debug = false, const std::string& fallbackText = std::string(), const std::set<std::string>& itemQualifiers = std::set<std::string>());
+        static delayedPackets GenerateResponsePackets(std::string json
+            , const WorldPacket chatTemplate, const WorldPacket emoteTemplate, const WorldPacket systemTemplate, const std::string startPattern, const std::string endPattern, const std::string deletePattern, const std::string splitPattern, bool debug = false, const std::string& fallbackText = std::string(), const std::set<std::string>& itemQualifiers = std::set<std::string>(), uint64 memPalaceBotGuid = 0, uint64 memPalaceSubjectGuid = 0, const std::string& memPalaceQuery = std::string(), bool memPalaceStoreExchange = false
+            // MemPalace self-reinforcement fix: value-only names (never a Player*/PlayerbotAI*)
+            // so stored/injected memory text can name who said what, instead of the generic
+            // "PLAYER"/"BOT" labels that let the bot's own past reply pass for independent
+            // confirmation of a fact. Both default-empty so every existing caller keeps
+            // compiling unchanged; GenerateResponsePackets() falls back to the old generic
+            // labels when either is empty (see its body).
+            , const std::string& memPalaceSubjectName = std::string(), const std::string& memPalaceBotName = std::string());
 
         static void ChatReplyDo(Player* bot, uint32 type, uint32 guid1, uint32 guid2, std::string msg, std::string chanName, std::string name);
         static void AppendPartyContextOnly(Player* bot, uint32 type, uint32 guid1, std::string msg, std::string chanName, std::string name);

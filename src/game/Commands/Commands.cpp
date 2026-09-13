@@ -14808,8 +14808,7 @@ bool ChatHandler::HandlePetDeleteCommand(char* args)
         return false;
     }
     PSendSysMessage("Pet #%u (\"%s\", owner #%u) deleted.", petData->id, petData->name.c_str(), petData->owner);
-    CharacterDatabase.PExecute("DELETE FROM character_pet WHERE id = %u", petId);
-    sCharacterDatabaseCache.DeleteCharacterPetById(petId);
+    Pet::DeleteFromDB(petId);
     return true;
 }
 

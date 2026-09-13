@@ -767,6 +767,7 @@ bool PlayerbotAIConfig::Initialize()
     toxicLinksRepliesChance = config.GetIntDefault("AiPlayerbot.ToxicLinksRepliesChance", 30); //0-100
     thunderfuryRepliesChance = config.GetIntDefault("AiPlayerbot.ThunderfuryRepliesChance", 40); //0-100
     guildRepliesRate = config.GetIntDefault("AiPlayerbot.GuildRepliesRate", 100); //0-100
+    guildMaxResponders = config.GetIntDefault("AiPlayerbot.GuildMaxResponders", 4); //0 = unlimited
     partyInterjectionChance = config.GetIntDefault("AiPlayerbot.PartyInterjectionChance", 10); //0-100
 
     botAcceptDuelMinimumLevel = config.GetIntDefault("AiPlayerbot.BotAcceptDuelMinimumLevel", 10);
@@ -821,6 +822,31 @@ bool PlayerbotAIConfig::Initialize()
     llmContextLength = config.GetIntDefault("AiPlayerbot.LLMContextLength", 4096);
     llmGenerationTimeout = config.GetIntDefault("AiPlayerbot.LLMGenerationTimeout", 600);
     llmMaxSimultaniousGenerations = config.GetIntDefault("AiPlayerbot.LLMMaxSimultaniousGenerations", 100);
+
+    // MemPalace episodic/semantic conversation memory.
+    memPalaceEnabled = config.GetBoolDefault("AiPlayerbot.MemPalaceEnabled", false);
+
+    sLog.outString(
+        "MEMPalace CONFIG DEBUG: rawEnabled='%s' parsedEnabled=%u",
+        config.GetStringDefault("AiPlayerbot.MemPalaceEnabled", "<missing>").c_str(),
+        memPalaceEnabled ? 1u : 0u);
+
+    memPalaceApiEndpoint = config.GetStringDefault("AiPlayerbot.MemPalaceApiEndpoint", "http://127.0.0.1:8765/mcp");
+
+    sLog.outString(
+        "MEMPalace CONFIG DEBUG: endpoint='%s'",
+        memPalaceApiEndpoint.c_str());
+    try {
+        memPalaceEndPointUrl = parseUrl(memPalaceApiEndpoint);
+    }
+    catch (const std::invalid_argument& e) {
+        sLog.outError("Unable to parse MemPalaceApiEndpoint url: %s", e.what());
+        memPalaceEnabled = false;
+    }
+    memPalaceToken = config.GetStringDefault("AiPlayerbot.MemPalaceToken", "");
+    memPalaceTimeout = config.GetIntDefault("AiPlayerbot.MemPalaceTimeout", 3);
+    memPalaceMaxResults = config.GetIntDefault("AiPlayerbot.MemPalaceMaxResults", 3);
+    memPalaceMaxDistance = config.GetFloatDefault("AiPlayerbot.MemPalaceMaxDistance", 0.60f);
         
     
     llmPrePrompt = config.GetStringDefault("AiPlayerbot.LLMPrePrompt", "You are a roleplaying character in World of Warcraft: <expansion name>. Your name is <bot name>. The <other type> <other name> is speaking to you <channel name> and is an <other gender> <other race> <other class> of level <other level>. You are level <bot level> and play as a <bot gender> <bot race> <bot class> that is currently in <bot subzone> <bot zone>. Answer as a roleplaying character. Limit responses to 100 characters.");

@@ -208,6 +208,8 @@ ChatHelper::ChatHelper(PlayerbotAI* ai) : PlayerbotAIAware(ai)
     races[RACE_TAUREN] = "Tauren";
     races[RACE_TROLL] = "Troll";
     races[RACE_UNDEAD] = "Undead";
+    races[RACE_GOBLIN] = "Goblin";
+    races[RACE_HIGH_ELF] = "High Elf";
 #ifndef MANGOSBOT_ZERO
     races[RACE_BLOODELF] = "Blood Elf";
     races[RACE_DRAENEI] = "Draenei";
@@ -290,7 +292,7 @@ std::set<uint32> ChatHelper::ExtractAllQuestIds(const std::string& text)
 {
     std::set<uint32> ids;
 
-    std::regex rgx("Hquest:[0-9]+");
+    static const std::regex rgx("Hquest:[0-9]+");
     auto begin = std::sregex_iterator(text.begin(), text.end(), rgx);
     auto end = std::sregex_iterator();
     for (std::sregex_iterator i = begin; i != end; ++i)
@@ -306,7 +308,7 @@ std::set<uint32> ChatHelper::ExtractAllItemIds(const std::string& text)
 {
     std::set<uint32> ids;
 
-    std::regex rgx("Hitem:[0-9]+");
+    static const std::regex rgx("Hitem:[0-9]+");
     auto begin = std::sregex_iterator(text.begin(), text.end(), rgx);
     auto end = std::sregex_iterator();
     for (std::sregex_iterator i = begin; i != end; ++i)
@@ -322,7 +324,7 @@ std::set<uint32> ChatHelper::ExtractAllSkillIds(const std::string& text)
 {
     std::set<uint32> ids;
 
-    std::regex rgx("Hskill:[0-9]+");
+    static const std::regex rgx("Hskill:[0-9]+");
     auto begin = std::sregex_iterator(text.begin(), text.end(), rgx);
     auto end = std::sregex_iterator();
     for (std::sregex_iterator i = begin; i != end; ++i)
@@ -338,7 +340,7 @@ std::set<uint32> ChatHelper::ExtractAllFactionIds(const std::string& text)
 {
     std::set<uint32> ids;
 
-    std::regex rgx("Hfaction:[0-9]+");
+    static const std::regex rgx("Hfaction:[0-9]+");
     auto begin = std::sregex_iterator(text.begin(), text.end(), rgx);
     auto end = std::sregex_iterator();
     for (std::sregex_iterator i = begin; i != end; ++i)

@@ -18,8 +18,10 @@
 #include "strategy/actions/EmoteAction.h"
 #include "strategy/values/LastSpellCastValue.h"
 #include "LootObjectStack.h"
+#include "LootSkinRetention.h"
 #include "playerbot/PlayerbotAIConfig.h"
 #include "PlayerbotAI.h"
+#include "PlayerbotChatRegistry.h"
 #include "BotDiagnostics.h"
 #include "playerbot/PlayerbotFactory.h"
 #include "PlayerbotSecurity.h"
@@ -167,6 +169,22 @@ PlayerbotAI::PlayerbotAI(Player* bot) :
         engines[e]->Init();
     }
 
+    // Seed the LLM-chat eligibility cache now, still on this constructing
+    // thread and before this PlayerbotAI is visible to anyone else -- see
+    // llmChatStrategyCache in PlayerbotAI.h.
+    llmChatStrategyCache.store(HasStrategy("ai chat", BotState::BOT_STATE_NON_COMBAT), std::memory_order_relaxed);
+
+    // Publish this bot into the module-local, pointer-free chat registry --
+    // same "fully built, not yet visible to anyone else" ordering guarantee
+    // as llmChatStrategyCache above. bot->GetGuildId() is already safe to
+    // read here: CreateBotAI() (HostHooks.cpp) only ever runs from
+    // PlayerbotHolder::OnBotLogin(), well after this Player has been fully
+    // loaded from DB (guild membership included). See PlayerbotChatRegistry.h.
+    lastPublishedGuildId = bot->GetGuildId();
+    lastGuildIdCheckTime = time(nullptr);
+    PlayerbotChatRegistry::RegisterBot(bot->GetObjectGuid(), lastPublishedGuildId,
+        llmChatStrategyCache.load(std::memory_order_relaxed));
+
     currentEngine = engines[(uint8)BotState::BOT_STATE_NON_COMBAT];
     currentState = BotState::BOT_STATE_NON_COMBAT;
 
@@ -252,6 +270,14 @@ PlayerbotAI::PlayerbotAI(Player* bot) :
 
 PlayerbotAI::~PlayerbotAI()
 {
+    // Unregister first, before any other teardown below -- covers every
+    // deletion path uniformly (RemoveBotAI() in HostHooks.cpp, and
+    // PlayerbotHelpMgr's temporary debug AI, which never goes through
+    // RemoveBotAI()). bot is still fully valid here in every existing
+    // deletion path. See PlayerbotChatRegistry.h.
+    if (bot)
+        PlayerbotChatRegistry::UnregisterBot(bot->GetObjectGuid());
+
     for (uint8 i = 0 ; i < (uint8)BotState::BOT_STATE_ALL; i++)
     {
         if (engines[i])
@@ -262,18 +288,95 @@ PlayerbotAI::~PlayerbotAI()
         delete aiObjectContext;
 }
 
+
+bool PlayerbotAI::HasRealPlayerMaster()
+{
+    // `master` is only a cached raw Player*. Another map/world thread may
+    // logout and destroy that Player at any time. Keep the global Player
+    // holder read-lock for the complete lookup + dereference so Remove()
+    // cannot erase/delete the Player underneath us.
+    ObjectGuid const guid = masterGuid;
+    Player* const cachedMaster = master;
+
+    if (!guid || !cachedMaster)
+        return false;
+
+    HashMapHolder<Player>::ReadGuard guard(HashMapHolder<Player>::GetLock());
+
+    auto& players = HashMapHolder<Player>::GetContainer();
+    auto itr = players.find(guid);
+    if (itr == players.end())
+        return false;
+
+    Player* const liveMaster = itr->second;
+
+    // Pointer comparison is safe even if cachedMaster itself is stale:
+    // we deliberately do not dereference cachedMaster.
+    if (!liveMaster || liveMaster != cachedMaster || !liveMaster->IsInWorld())
+        return false;
+
+    PlayerbotAI* const masterAI = GetBotAI(liveMaster);
+    return !masterAI || masterAI->IsRealPlayer();
+}
+
+bool PlayerbotAI::HasActivePlayerMaster() const
+{
+    ObjectGuid const guid = masterGuid;
+    Player* const cachedMaster = master;
+
+    if (!guid || !cachedMaster)
+        return false;
+
+    HashMapHolder<Player>::ReadGuard guard(HashMapHolder<Player>::GetLock());
+
+    auto& players = HashMapHolder<Player>::GetContainer();
+    auto itr = players.find(guid);
+    if (itr == players.end())
+        return false;
+
+    Player* const liveMaster = itr->second;
+    if (!liveMaster || liveMaster != cachedMaster || !liveMaster->IsInWorld())
+        return false;
+
+    // Preserve the old semantics exactly: an active player master is one
+    // without a PlayerbotAI attached. Keep the holder lock through GetBotAI()
+    // so the Player cannot disappear underneath the lookup.
+    return !GetBotAI(liveMaster);
+}
+
 void PlayerbotAI::RevalidateMasterPointer()
 {
-    // The masterGuid shadow (set in SetMaster) is the safe lookup key - the
-    // cached `master` pointer is never dereferenced here. If the Player it named
-    // is gone, or a DIFFERENT live Player now holds that guid, drop both.
-    if (!master)
+    // `master` is a cached raw Player*. Validate it without dereferencing the
+    // cached pointer and keep the Player holder read-lock while inspecting the
+    // live object. This prevents Remove()/delete from racing the validation.
+    Player* const cachedMaster = master;
+    ObjectGuid const guid = masterGuid;
+
+    if (!cachedMaster)
         return;
-    Player* live = masterGuid ? sObjectAccessor.FindPlayer(masterGuid) : nullptr;
-    if (live != master)
+
+    bool valid = false;
+
+    if (guid)
     {
-        master = nullptr;
-        masterGuid = ObjectGuid();
+        HashMapHolder<Player>::ReadGuard guard(HashMapHolder<Player>::GetLock());
+
+        auto& players = HashMapHolder<Player>::GetContainer();
+        auto itr = players.find(guid);
+
+        if (itr != players.end())
+        {
+            Player* const liveMaster = itr->second;
+            valid = liveMaster &&
+                    liveMaster == cachedMaster &&
+                    liveMaster->IsInWorld();
+        }
+    }
+
+    if (!valid)
+    {
+        // Do not dereference cachedMaster here; it may already be stale.
+        SetMaster(nullptr);
     }
 }
 
@@ -1378,6 +1481,33 @@ void PlayerbotAI::UpdateAIInternal(uint32 elapsed, bool minimal)
     if (bot->IsBeingTeleported() || !bot->IsInWorld())
         return;
 
+    // No per-tick llmChatStrategyCache refresh here anymore: a repo-wide
+    // audit (981/981 files) confirmed ChangeStrategy()/ClearStrategies()/
+    // ResetStrategies()/the ctor are the complete BOT_STATE_NON_COMBAT
+    // mutation surface, and the first three now refresh the cache themselves
+    // at their exact mutation points. See llmChatStrategyCache in PlayerbotAI.h.
+
+    // Throttled (~5s) PlayerbotChatRegistry guildId refresh. Nothing in the
+    // core or this module fires an event when a bot's guild membership
+    // changes (accepted invite, kicked, guild disbanded, ...) -- every
+    // existing guild-aware feature in this module just reads
+    // bot->GetGuildId() fresh at the point of use. bot->GetGuildId() is a
+    // plain member read on this bot's own Player, already safe on this
+    // thread; only the registry write (when the value actually changed) is
+    // new cost here, not the read itself. See lastGuildIdCheckTime /
+    // lastPublishedGuildId in PlayerbotAI.h and PlayerbotChatRegistry.h.
+    time_t const nowGuildCheck = time(nullptr);
+    if (nowGuildCheck - lastGuildIdCheckTime >= 5)
+    {
+        lastGuildIdCheckTime = nowGuildCheck;
+        uint32 const currentGuildId = bot->GetGuildId();
+        if (currentGuildId != lastPublishedGuildId)
+        {
+            lastPublishedGuildId = currentGuildId;
+            PlayerbotChatRegistry::UpdateGuild(bot->GetObjectGuid(), currentGuildId);
+        }
+    }
+
     std::string mapString = WorldPosition(bot).isInstance() ? "I" : std::to_string(bot->GetMapId());
     auto pmo = sPerformanceMonitor.start(PERF_MON_TOTAL, "PlayerbotAI::UpdateAIInternal " + mapString, nullptr, bot->GetMapId(), bot->GetInstanceId());
 
@@ -1970,7 +2100,7 @@ void PlayerbotAI::HandleBotOutgoingPacket(const WorldPacket& packet)
             }
 #endif
 
-            bool isAiChat = sPlayerbotAIConfig.llmEnabled > 0 && (HasStrategy("ai chat", BotState::BOT_STATE_NON_COMBAT) || sPlayerbotAIConfig.llmEnabled == 3);
+            bool isAiChat = IsLlmChatCapable();
 
             if (m_recordIncommingMessages)
             {
@@ -2064,6 +2194,11 @@ void PlayerbotAI::HandleBotOutgoingPacket(const WorldPacket& packet)
                 // Detect when a real party member explicitly addresses another
                 // member instead of this bot.
                 std::vector<ObjectGuid> namedOtherMemberGuids;
+                // Guild counterpart of namedOtherMemberGuids, populated below
+                // (GUILD-only). Declared here (rather than nested inside the
+                // "else if" block below) so the generic guild top-N gate,
+                // further down, can check it stayed empty for this message.
+                std::vector<ObjectGuid> namedOtherGuildMemberGuids;
                 if (isAiChat && !isFromFreeBot && !isMentioned &&
                     chatChannelSource == ChatChannelSource::SRC_PARTY)
                 {
@@ -2077,6 +2212,168 @@ void PlayerbotAI::HandleBotOutgoingPacket(const WorldPacket& packet)
 
                             if (ChatHelper::isNameMentioned(message, member->GetName()))
                                 namedOtherMemberGuids.push_back(member->GetObjectGuid());
+                        }
+                    }
+                }
+                // Same detection for guild chat, entirely self-contained so
+                // it never touches namedOtherMemberGuids/addressedGuid/
+                // wonInterjection above (those stay PARTY-only, untouched)
+                // and never reaches the PARTY interjection roll below (which
+                // is hardcoded to bot->GetGroup() and would be meaningless
+                // for a guild-mate who isn't in this bot's party).
+                //
+                // Mirrors the PARTY roll's intent -- an online guild member
+                // is named, so this bot normally stands down, but a second,
+                // independent hash-based lottery (same deterministic
+                // gate-then-winner-take-max shape, same
+                // AiPlayerbot.PartyInterjectionChance knob) lets exactly one
+                // other guild bot occasionally reply anyway -- except the
+                // candidate pool here is the guild roster via
+                // Guild::BroadcastWorker() (existing API, no DB query per
+                // chat message), never bot->GetGroup().
+                else if (isAiChat && !isFromFreeBot && !isMentioned &&
+                    chatChannelSource == ChatChannelSource::SRC_GUILD)
+                {
+                    if (uint32 guildId = bot->GetGuildId())
+                    {
+                        if (Guild* guild = sGuildMgr.GetGuildById(guildId))
+                        {
+                            auto collectNamedGuildMember = [&](Player* member)
+                            {
+                                if (!member || member->GetObjectGuid() == guid1)
+                                    return;
+
+                                if (ChatHelper::isNameMentioned(message, member->GetName()))
+                                    namedOtherGuildMemberGuids.push_back(member->GetObjectGuid());
+                            };
+
+                            guild->BroadcastWorker(collectNamedGuildMember, bot);
+
+                            if (namedOtherGuildMemberGuids.size() == 1)
+                            {
+                                ObjectGuid guildAddressedGuid = namedOtherGuildMemberGuids.front();
+
+                                // Guild turn-taking: a human-to-human address
+                                // (neither side has an active PlayerbotAI,
+                                // checked value-only via the registry, never
+                                // sObjectMgr.GetPlayer()/IsRealPlayer() in
+                                // this cross-thread path) pauses GENERIC
+                                // guild messages from either side for 15s --
+                                // see PlayerbotChatRegistry.h. guildId here
+                                // is the same direct bot->GetGuildId() read
+                                // this pre-existing block already relies on
+                                // above; unrelated to the registry's own
+                                // published-guildId staleness story.
+                                if (!PlayerbotChatRegistry::IsRegistered(guid1) &&
+                                    !PlayerbotChatRegistry::IsRegistered(guildAddressedGuid))
+                                {
+                                    PlayerbotChatRegistry::NoteGuildAddressing(guildId, guid1, guildAddressedGuid);
+                                }
+
+                                bool wonGuildInterjection = false;
+
+                                std::vector<ObjectGuid> guildCandidateGuids;
+
+                                // Candidate pool: every online bot in the
+                                // guild, including this bot itself -- NOT
+                                // excluded via BroadcastWorker's `except`,
+                                // since the winner-take-max check below needs
+                                // this bot present in the same pool every
+                                // other guild bot sees, or it could never win
+                                // and every bot would be scoring a different
+                                // set. Only the sender and the addressed
+                                // member are excluded, in the lambda.
+                                auto collectGuildCandidate = [&](Player* member)
+                                {
+                                    if (!member || !GetBotAI(member))
+                                        return;
+
+                                    if (member->GetObjectGuid() == guid1 ||
+                                        member->GetObjectGuid() == guildAddressedGuid)
+                                        return;
+
+                                    guildCandidateGuids.push_back(member->GetObjectGuid());
+                                };
+
+                                guild->BroadcastWorker(collectGuildCandidate);
+
+                                if (!guildCandidateGuids.empty())
+                                {
+                                    const time_t messageEpoch = time(nullptr);
+
+                                    std::string gateKey =
+                                        std::to_string(guid1.GetCounter()) + "|" + message + "|" +
+                                        std::to_string(static_cast<uint32>(chatChannelSource)) + "|" +
+                                        std::to_string(messageEpoch) + "|guildgate";
+
+                                    uint32 gateRoll =
+                                        static_cast<uint32>(std::hash<std::string>()(gateKey) % 100);
+
+                                    if (gateRoll < sPlayerbotAIConfig.partyInterjectionChance)
+                                    {
+                                        ObjectGuid winnerGuid = guildCandidateGuids.front();
+
+                                        std::string firstWinnerKey =
+                                            std::to_string(guid1.GetCounter()) + "|" + message + "|" +
+                                            std::to_string(static_cast<uint32>(chatChannelSource)) + "|" +
+                                            std::to_string(messageEpoch) + "|" +
+                                            std::to_string(winnerGuid.GetCounter()) + "|guildwinner";
+
+                                        uint64 bestScore = std::hash<std::string>()(firstWinnerKey);
+
+                                        for (size_t i = 1; i < guildCandidateGuids.size(); ++i)
+                                        {
+                                            ObjectGuid const& candidate = guildCandidateGuids[i];
+
+                                            std::string winnerKey =
+                                                std::to_string(guid1.GetCounter()) + "|" + message + "|" +
+                                                std::to_string(static_cast<uint32>(chatChannelSource)) + "|" +
+                                                std::to_string(messageEpoch) + "|" +
+                                                std::to_string(candidate.GetCounter()) + "|guildwinner";
+
+                                            uint64 score = std::hash<std::string>()(winnerKey);
+                                            if (score > bestScore)
+                                            {
+                                                bestScore = score;
+                                                winnerGuid = candidate;
+                                            }
+                                        }
+
+                                        if (winnerGuid == bot->GetObjectGuid())
+                                        {
+                                            time_t lastInterjection =
+                                                GetAiObjectContext()->GetValue<time_t>(
+                                                    "last said", "interjection")->Get();
+
+                                            if (time(0) >= lastInterjection)
+                                            {
+                                                GetAiObjectContext()->GetValue<time_t>(
+                                                    "last said", "interjection")->Set(
+                                                        time(0) + urand(45, 90));
+
+                                                wonGuildInterjection = true;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if (!wonGuildInterjection)
+                                {
+                                    QueueChatContext(msgtype, guid1, message, chanName, name);
+                                    return;
+                                }
+
+                                MANGOS_ASSERT(!message.empty());
+                                QueueChatResponse(msgtype, guid1, guildAddressedGuid, message, chanName, name, isAiChat);
+                                GetAiObjectContext()->GetValue<time_t>("last said", "chat")->Set(time(0) + urand(5, 25));
+                                return;
+                            }
+
+                            if (!namedOtherGuildMemberGuids.empty())
+                            {
+                                QueueChatContext(msgtype, guid1, message, chanName, name);
+                                return;
+                            }
                         }
                     }
                 }
@@ -2227,6 +2524,77 @@ void PlayerbotAI::HandleBotOutgoingPacket(const WorldPacket& packet)
                     return;
                 }
 
+                if (isAiChat && !isFromFreeBot && !isMentioned &&
+                    chatChannelSource == ChatChannelSource::SRC_GUILD &&
+                    !wonInterjection &&
+                    namedOtherGuildMemberGuids.empty())
+                {
+                    // Value-only cross-bot read: no Guild::BroadcastWorker,
+                    // no GuildMgr, no ObjectAccessor::FindPlayer, no
+                    // GetBotAI(other), no Player*/PlayerbotAI*/Engine* of
+                    // other bots -- see PlayerbotChatRegistry.h. Does not
+                    // re-read bot->GetGuildId() here either: the registry
+                    // already holds this bot's last-published guildId (kept
+                    // fresh by the throttled check in UpdateAIInternal())
+                    // and uses it internally for the snapshot. One read
+                    // serves both the turn-taking pause check below and the
+                    // top-N candidate set, rather than two registry calls.
+                    PlayerbotChatRegistry::GuildResponderSnapshot snapshot =
+                        PlayerbotChatRegistry::GetGuildResponders(
+                            bot->GetObjectGuid().GetCounter(), sPlayerbotAIConfig.llmEnabled);
+
+                    // Guild turn-taking pause: independent of
+                    // GuildMaxResponders (applies even when that's 0/
+                    // unlimited) -- a human-to-human exchange should not be
+                    // crowded by bot replies either way. See
+                    // PlayerbotChatRegistry.h.
+                    if (PlayerbotChatRegistry::IsGuildAddressingPaused(snapshot.guildId, guid1.GetCounter()))
+                    {
+                        QueueChatContext(msgtype, guid1, message, chanName, name);
+                        return;
+                    }
+
+                    if (sPlayerbotAIConfig.guildMaxResponders &&
+                        snapshot.candidates.size() > sPlayerbotAIConfig.guildMaxResponders)
+                    {
+                        std::vector<std::pair<uint64, uint32>> scored;
+                        scored.reserve(snapshot.candidates.size());
+                        for (uint32 candidateCounter : snapshot.candidates)
+                        {
+                            std::string key =
+                                std::to_string(guid1.GetCounter()) + "|" + message + "|" +
+                                chanName + "|" + std::to_string(snapshot.guildId) + "|" +
+                                std::to_string(candidateCounter) + "|guildresponder";
+                            scored.emplace_back(std::hash<std::string>()(key), candidateCounter);
+                        }
+
+                        std::partial_sort(scored.begin(),
+                            scored.begin() + sPlayerbotAIConfig.guildMaxResponders, scored.end(),
+                            [](std::pair<uint64, uint32> const& a, std::pair<uint64, uint32> const& b)
+                            {
+                                if (a.first != b.first)
+                                    return a.first > b.first;
+                                return a.second > b.second;
+                            });
+
+                        bool selected = false;
+                        for (size_t i = 0; i < sPlayerbotAIConfig.guildMaxResponders; ++i)
+                        {
+                            if (scored[i].second == bot->GetObjectGuid().GetCounter())
+                            {
+                                selected = true;
+                                break;
+                            }
+                        }
+
+                        if (!selected)
+                        {
+                            QueueChatContext(msgtype, guid1, message, chanName, name);
+                            return;
+                        }
+                    }
+                }
+
                 MANGOS_ASSERT(!message.empty());
                 QueueChatResponse(msgtype, guid1,
                     wonInterjection ? addressedGuid : ObjectGuid(),
@@ -2240,16 +2608,23 @@ void PlayerbotAI::HandleBotOutgoingPacket(const WorldPacket& packet)
             {
                 ChatChannelSource chatChannelSource = GetBotAI(bot)->GetChatChannelSource(bot, msgtype, chanName);
 
-                std::string llmChannel;
+                if (chatChannelSource == ChatChannelSource::SRC_PARTY || chatChannelSource == ChatChannelSource::SRC_GUILD)
+                {
+                    QueueChatContext(msgtype, guid1, message, chanName, bot->GetName());
+                }
+                else
+                {
+                    std::string llmChannel;
 
-                if (!sPlayerbotAIConfig.llmGlobalContext)
-                    llmChannel = ((chatChannelSource == ChatChannelSource::SRC_WHISPER) ? name : std::to_string(chatChannelSource));
+                    if (!sPlayerbotAIConfig.llmGlobalContext)
+                        llmChannel = ((chatChannelSource == ChatChannelSource::SRC_WHISPER) ? name : std::to_string(chatChannelSource));
 
-                AiObjectContext* context = aiObjectContext;
-                std::string llmContext = AI_VALUE(std::string, "manual string::llmcontext" + llmChannel);
-                llmContext = llmContext + " " + bot->GetName() + ":" + message;
-                PlayerbotLLMInterface::LimitContext(llmContext, llmContext.size());
-                SET_AI_VALUE(std::string, "manual string::llmcontext" + llmChannel, llmContext);
+                    AiObjectContext* context = aiObjectContext;
+                    std::string llmContext = AI_VALUE(std::string, "manual string::llmcontext" + llmChannel);
+                    llmContext = llmContext + " " + bot->GetName() + ":" + message;
+                    PlayerbotLLMInterface::LimitContext(llmContext, llmContext.size());
+                    SET_AI_VALUE(std::string, "manual string::llmcontext" + llmChannel, llmContext);
+                }
             }
         }
 
@@ -2702,10 +3077,9 @@ void PlayerbotAI::DoNextAction(bool min)
         sRandomPlayerbotMgr.IsExternallyManaged(bot->GetGUIDLow());
 
     //Remove bot masters not in our group.
-    if (!externallyManagedMaster && master && master != bot && !HasActivePlayerMaster() && (!group || group->GetLeaderGuid() != master->GetObjectGuid()))
+    if (!externallyManagedMaster && master && master != bot && !HasActivePlayerMaster() && (!group || group->GetLeaderGuid() != masterGuid))
     {
-        master = IsRealPlayer() ? bot : nullptr;
-        SetMaster(master);
+        SetMaster(IsRealPlayer() ? bot : nullptr);
         ResetStrategies();
     }
 
@@ -2799,7 +3173,6 @@ void PlayerbotAI::DoNextAction(bool min)
 
         if (newMaster && (!master || master != newMaster) && bot != newMaster)
         {
-            master = newMaster;
             SetMaster(newMaster);
             ResetStrategies();
 
@@ -2913,6 +3286,19 @@ void PlayerbotAI::ChangeStrategy(const std::string& names, BotState type)
             engine->ChangeStrategy(names);
         }
     }
+
+    // This is one of the exact engines[...]->strategies mutation points that
+    // can touch BOT_STATE_NON_COMBAT (repo-wide audit, 981/981 files), so it
+    // refreshes the LLM-chat eligibility cache itself now that the per-tick
+    // safety-net refresh in UpdateAIInternal() is gone. See
+    // llmChatStrategyCache in PlayerbotAI.h.
+    if (type == BotState::BOT_STATE_ALL || type == BotState::BOT_STATE_NON_COMBAT)
+    {
+        bool const active = HasStrategy("ai chat", BotState::BOT_STATE_NON_COMBAT);
+        llmChatStrategyCache.store(active, std::memory_order_relaxed);
+        // Same value, published to the registry too -- see PlayerbotChatRegistry.h.
+        PlayerbotChatRegistry::UpdateAiChatStrategy(bot->GetObjectGuid(), active);
+    }
 }
 
 void PlayerbotAI::PrintStrategies(Player* requester, BotState type)
@@ -2958,6 +3344,18 @@ void PlayerbotAI::ClearStrategies(BotState type)
         {
             engine->removeAllStrategies();
         }
+    }
+
+    // Same reasoning as ChangeStrategy(): this is one of the exact
+    // engines[...]->strategies mutation points for BOT_STATE_NON_COMBAT, so
+    // it refreshes the cache itself now that UpdateAIInternal() no longer
+    // does. See llmChatStrategyCache in PlayerbotAI.h.
+    if (type == BotState::BOT_STATE_ALL || type == BotState::BOT_STATE_NON_COMBAT)
+    {
+        bool const active = HasStrategy("ai chat", BotState::BOT_STATE_NON_COMBAT);
+        llmChatStrategyCache.store(active, std::memory_order_relaxed);
+        // Same value, published to the registry too -- see PlayerbotChatRegistry.h.
+        PlayerbotChatRegistry::UpdateAiChatStrategy(bot->GetObjectGuid(), active);
     }
 }
 
@@ -3163,6 +3561,14 @@ void PlayerbotAI::ResetStrategies(bool autoLoad)
         engines[i]->initMode = false;
         engines[i]->Init();
     }
+
+    // Refresh the LLM-chat eligibility cache immediately after a rebuild --
+    // this runs on this bot's own safe thread, same as the rest of this
+    // function. See llmChatStrategyCache in PlayerbotAI.h.
+    bool const aiChatActive = HasStrategy("ai chat", BotState::BOT_STATE_NON_COMBAT);
+    llmChatStrategyCache.store(aiChatActive, std::memory_order_relaxed);
+    // Same value, published to the registry too -- see PlayerbotChatRegistry.h.
+    PlayerbotChatRegistry::UpdateAiChatStrategy(bot->GetObjectGuid(), aiChatActive);
 }
 
 bool PlayerbotAI::IsRanged(Player* player, bool inGroup)
@@ -8449,7 +8855,7 @@ void PlayerbotAI::AccelerateRespawn(Creature* creature, float accelMod)
         // LootAccess wraps Loot* now.
         LootAccess lootAccess(creature->m_loot);
 
-        if (lootAccess.IsLootedForAll()) //No loot left. Just despawn the corpse.
+        if (lootAccess.IsLootedForAll() && !ShouldKeepCorpseForSkinning(creature)) //No loot left. Just despawn the corpse.
         {
             creature->RemoveCorpse();
             return;

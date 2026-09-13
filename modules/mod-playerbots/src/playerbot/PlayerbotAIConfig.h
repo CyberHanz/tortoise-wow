@@ -367,6 +367,7 @@ public:
     uint32 broadcastChanceGuildManagement;
 
     uint32 guildRepliesRate;
+    uint32 guildMaxResponders;
     uint32 partyInterjectionChance;
 
     uint32 botAcceptDuelMinimumLevel;
@@ -451,6 +452,13 @@ public:
     ParsedUrl llmEndPointUrl;
     std::set<uint32> llmBlockedReplyChannels;
     //LM END
+
+    // MemPalace episodic/semantic conversation memory.
+    bool memPalaceEnabled;
+    std::string memPalaceApiEndpoint, memPalaceToken;
+    uint32 memPalaceTimeout, memPalaceMaxResults;
+    float memPalaceMaxDistance;
+    ParsedUrl memPalaceEndPointUrl;
 
     uint32 EatDrinkMinDistance = 5;
     uint32 EatDrinkMaxDistance = 1000;

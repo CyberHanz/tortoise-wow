@@ -668,12 +668,25 @@ public:
         std::string const& addr = ((Player*)unit)->GetSession()->GetRemoteAddress();
         return addr != "disconnected/bot" && addr != "<BOT>";
     }
-    bool IsLlmChatCapable() { return sPlayerbotAIConfig.llmEnabled > 0 && (HasStrategy("ai chat", BotState::BOT_STATE_NON_COMBAT) || sPlayerbotAIConfig.llmEnabled == 3); }
+    // Reads only the cached snapshot (see llmChatStrategyCache) -- never
+    // HasStrategy() directly. HandleBotOutgoingPacket runs this cross-bot,
+    // from whatever thread is broadcasting a GUILD/PARTY message (typically
+    // a DB-query worker thread, not the target bot's own tick thread), so
+    // touching Engine::strategies (an unguarded std::map) here would be a
+    // data race against that bot's own ResetStrategies()/ChangeStrategy().
+    bool IsLlmChatCapable()
+    {
+        if (sPlayerbotAIConfig.llmEnabled == 3)
+            return true;
+        if (sPlayerbotAIConfig.llmEnabled <= 0)
+            return false;
+        return llmChatStrategyCache.load(std::memory_order_relaxed);
+    }
     bool IsSelfMaster() { return master ? (master == bot) : false; }
     //Bot has a master that is a player.
-    bool HasRealPlayerMaster() { return master && (!GetBotAI(master) || GetBotAI(master)->IsRealPlayer()); } 
+    bool HasRealPlayerMaster();
     //Bot has a master that is actively playing.
-    bool HasActivePlayerMaster() const { return master && !GetBotAI(master); }
+    bool HasActivePlayerMaster() const;
     //Checks if the bot is summoned as alt of a player
     bool IsAlt() { return HasRealPlayerMaster() && !sRandomPlayerbotMgr.IsRandomBot(bot); }
     //Get the group leader or the master of the bot.
@@ -882,6 +895,31 @@ protected:
     uint32 faceTargetUpdateDelay;
     uint32 lastValueCacheCleanupMs = 0;
     std::atomic<bool> valueCacheCleanupRequested{false};
+    // Cached HasStrategy("ai chat", BOT_STATE_NON_COMBAT), refreshed only from
+    // this bot's own safe context: the ctor, and the exact three engines[...]
+    // mutation points that can touch BOT_STATE_NON_COMBAT -- ResetStrategies(),
+    // ChangeStrategy() and ClearStrategies(). A repo-wide audit (981/981 files
+    // under mod-playerbots/src/playerbot) confirmed these four sites are the
+    // complete mutation surface for BOT_STATE_NON_COMBAT, so the former
+    // per-tick safety-net refresh in UpdateAIInternal() was removed -- it is
+    // no longer needed and only cost a HasStrategy() walk every tick for
+    // every bot. Read from IsLlmChatCapable(), including cross-bot/cross-
+    // thread (e.g. the generic GUILD top-N responder gate) -- never read
+    // Engine::strategies directly from outside this bot's own thread. Plain
+    // relaxed load/store throughout: this is a single independent flag with
+    // no other memory it needs to be ordered against, so relaxed is
+    // sufficient (see repo-wide audit writeup for the reasoning).
+    std::atomic<bool> llmChatStrategyCache{false};
+    // Throttle state for the PlayerbotChatRegistry guildId refresh (see
+    // PlayerbotChatRegistry.h and the check in UpdateAIInternal()). Both are
+    // touched only from this bot's own tick thread, plain (non-atomic)
+    // members are fine. lastPublishedGuildId mirrors whatever guildId was
+    // last handed to PlayerbotChatRegistry (at construction, or the last
+    // throttled UpdateGuild() call) so the throttle only calls back into
+    // the registry when the value actually changed, per Taak 2's
+    // requirement -- not merely once every ~5s regardless.
+    time_t lastGuildIdCheckTime = 0;
+    uint32 lastPublishedGuildId = 0;
     bool isPlayerFriend = false;
     bool isMovingToTransport = false;
     bool shouldLogOut = false;

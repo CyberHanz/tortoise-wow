@@ -405,6 +405,8 @@ AiPlayerbot.ToxicLinksRepliesChance = 30
 AiPlayerbot.ThunderfuryRepliesChance = 40
 # Bots will chat in guild about certain events (int) (0-100)
 AiPlayerbot.GuildRepliesRate = 10          # Reply someone saying something.
+# Max number of LLM bots that may reply to a single unaddressed guild message at once (0 = unlimited)
+AiPlayerbot.GuildMaxResponders = 4
 
 # Bots without a master will say things they normally tell their master.
 AiPlayerbot.RandomBotSayWithoutMaster = 0
@@ -1244,6 +1246,19 @@ AiPlayerbot.AllowedLogFiles =
 # AiPlayerbot.LLMGenerationTimeout = 600
 # Maximum generation requests allowed at the same time. This includes waiting in queue.
 # AiPlayerbot.LLMMaxSimultaniousGenerations = 100
+
+# MemPalace episodic/semantic conversation memory.
+# Optional: normal LLM chat continues when MemPalace is disabled or unavailable.
+# AiPlayerbot.MemPalaceEnabled = 0
+# AiPlayerbot.MemPalaceApiEndpoint = http://127.0.0.1:8765/mcp
+# Bearer token used to authenticate to the MemPalace MCP server.
+# AiPlayerbot.MemPalaceToken =
+# Maximum time in seconds for one MemPalace HTTP operation.
+# AiPlayerbot.MemPalaceTimeout = 3
+# Maximum number of episodic memories retrieved for one chat turn.
+# AiPlayerbot.MemPalaceMaxResults = 3
+# Maximum cosine distance accepted from MemPalace. Lower is stricter.
+# AiPlayerbot.MemPalaceMaxDistance = 0.60
 
 # The default prompt to send at the beginning of each conversation.
 # AiPlayerbot.LLMPrePrompt = You are a roleplaying character in World of Warcraft: <expansion name>. Your name is <bot name>. The <other type> <other name> is speaking to you <channel name> and is an <other gender> <other race> <other class> of level <other level>. You are level <bot level> and play as a <bot gender> <bot race> <bot class> that is currently in <bot subzone> <bot zone>. Answer as a roleplaying character. Limit responses to 100 characters.
