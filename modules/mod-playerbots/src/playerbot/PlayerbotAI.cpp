@@ -97,9 +97,32 @@ void PacketHandlingHelper::Handle(ExternalEventHelper &helper)
 
     while (!queue.empty())
     {
-        if (!helper.HandlePacket(handlers, *queue.top()))
+        // TEMPORARY DIAGNOSTIC (loot-response delay investigation, 2026-09-18):
+        // log SMSG_LOOT_RESPONSE right before/after it is offered to its
+        // trigger, to correlate delayed (re-queued) attempts against
+        // aiInternalUpdateDelay and whatever action last armed it. Read-only;
+        // the HandlePacket()/delay[]/pop() logic below is unchanged.
+        bool logLootResponse = owner && owner->GetBot() && queue.top()->GetOpcode() == SMSG_LOOT_RESPONSE;
+        if (logLootResponse)
+        {
+            std::string lastAction = owner->GetLastActionDurationName();
+            sLog.outError("[BOT LOOT PACKET DIAG] %s: Handle SMSG_LOOT_RESPONSE begin t=%ld aiInternalUpdateDelay=%u lastAction=%s lastActionMs=%u isEatOrDrink=%d",
+                owner->GetBot()->GetName(), (long)time(nullptr), owner->GetAIInternalUpdateDelay(),
+                lastAction.c_str(), owner->GetLastActionDurationMs(),
+                (lastAction == "eat" || lastAction == "drink") ? 1 : 0);
+        }
+
+        bool handled = helper.HandlePacket(handlers, *queue.top());
+        if (!handled)
             if (delay[queue.top()->GetOpcode()])
                 delayed.push(std::move(queue.top()));
+
+        if (logLootResponse)
+        {
+            sLog.outError("[BOT LOOT PACKET DIAG] %s: Handle SMSG_LOOT_RESPONSE outcome=%s",
+                owner->GetBot()->GetName(), handled ? "consumed" : "delayed-or-dropped");
+        }
+
         queue.pop();
     }
 
@@ -116,7 +139,21 @@ void PacketHandlingHelper::AddPacket(const WorldPacket& packet)
     m_botPacketMutex.lock(); //We are going to add packets. Stop any new handling and add them.
 
 	if (handlers.find(packet.GetOpcode()) != handlers.end())
+    {
+        // TEMPORARY DIAGNOSTIC (loot-response delay investigation, 2026-09-18):
+        // log receipt of SMSG_LOOT_RESPONSE so it can be correlated against
+        // when Handle() actually processes it (see the matching log there).
+        // Read-only; queue.push() below is unchanged.
+        if (packet.GetOpcode() == SMSG_LOOT_RESPONSE && owner && owner->GetBot())
+        {
+            std::string lastAction = owner->GetLastActionDurationName();
+            sLog.outError("[BOT LOOT PACKET DIAG] %s: AddPacket SMSG_LOOT_RESPONSE received t=%ld aiInternalUpdateDelay=%u lastAction=%s lastActionMs=%u isEatOrDrink=%d",
+                owner->GetBot()->GetName(), (long)time(nullptr), owner->GetAIInternalUpdateDelay(),
+                lastAction.c_str(), owner->GetLastActionDurationMs(),
+                (lastAction == "eat" || lastAction == "drink") ? 1 : 0);
+        }
         queue.push(std::make_unique<WorldPacket>(packet));
+    }
 
     m_botPacketMutex.unlock();
 }
@@ -223,6 +260,9 @@ PlayerbotAI::PlayerbotAI(Player* bot) :
     botOutgoingPacketHandlers.AddHandler(SMSG_INVENTORY_CHANGE_FAILURE, "cannot equip");
     botOutgoingPacketHandlers.AddHandler(SMSG_TRADE_STATUS, "trade status");
     botOutgoingPacketHandlers.AddHandler(SMSG_LOOT_RESPONSE, "loot response", true);
+    // TEMPORARY DIAGNOSTIC (loot-response delay investigation, 2026-09-18):
+    // lets AddPacket()/Handle() log botname/state for SMSG_LOOT_RESPONSE.
+    botOutgoingPacketHandlers.SetOwner(this);
     botOutgoingPacketHandlers.AddHandler(SMSG_QUESTUPDATE_ADD_KILL, "quest update add kill", true);
 #ifndef MANGOSBOT_TWO
     botOutgoingPacketHandlers.AddHandler(SMSG_QUESTUPDATE_ADD_ITEM, "quest update add item", true);
@@ -427,6 +467,13 @@ void PlayerbotAI::UpdateAI(uint32 elapsed, bool minimal)
         PrepareForUrgentTransition();
     if (ProcessPendingTransition()) return;
     AiObjectContext* context = aiObjectContext;
+    // Event-driven loot registration (2026-09-18): consume any corpse guid
+    // queued by NotifyLootable() (called from Unit::DealDamage() the instant
+    // a creature becomes lootable) on this bot's own serialized update path,
+    // and register it immediately. "add all loot" (AddAllLootAction) is left
+    // completely unchanged as a fallback for whatever this does not catch.
+    if (uint64 const pendingGuidRaw = pendingLootableGuid.exchange(0, std::memory_order_acq_rel))
+        AI_VALUE(LootObjectStack*, "available loot")->Add(ObjectGuid(pendingGuidRaw));
     std::string mapString = WorldPosition(bot).isInstance() ? "I" : std::to_string(bot->GetMapId());
     auto pmo = sPerformanceMonitor.start(PERF_MON_TOTAL, "PlayerbotAI::UpdateAI " + mapString, nullptr, bot->GetMapId(), bot->GetInstanceId());
 
@@ -941,6 +988,30 @@ void PlayerbotAI::SetActionDuration(const Action* action)
         else
         {
             SetAIInternalUpdateDelay(action->GetDuration());
+            // TEMPORARY DIAGNOSTIC (loot-response delay investigation, 2026-09-18):
+            // record what just armed aiInternalUpdateDelay, for the
+            // SMSG_LOOT_RESPONSE packet-timing log in PacketHandlingHelper.
+            // Read-only bookkeeping; nothing consumes it for behavior.
+            // AiNamedObject::getName() isn't const-qualified even though it
+            // only reads `name`, and this method only ever receives a
+            // genuinely non-const Action* (Engine::ListenAndExecute) narrowed
+            // to const Action* by this signature -- const_cast is safe here.
+            lastActionDurationName = const_cast<Action*>(action)->getName();
+            lastActionDurationMs = action->GetDuration();
+
+            // TEMPORARY DIAGNOSTIC (eat/drink loot-response investigation, 2026-09-18):
+            // "food"/"drink" are the actual action names for eat/drink (see
+            // EatAction(ai, "food") / DrinkAction(ai, "drink") in
+            // UseItemAction.h). Log every time one of these arms
+            // aiInternalUpdateDelay, and record the timestamp so other
+            // diagnostics (OpenLootAction::Execute) can report elapsed time
+            // since. Read-only; no behavior change.
+            if (lastActionDurationName == "food" || lastActionDurationName == "drink")
+            {
+                lastEatOrDrinkTime = time(nullptr);
+                sLog.outError("[BOT EATDRINK DIAG] %s: SetActionDuration action=%s durationMs=%u",
+                    bot->GetName(), lastActionDurationName.c_str(), lastActionDurationMs);
+            }
         }
     }
 }
@@ -948,6 +1019,12 @@ void PlayerbotAI::SetActionDuration(const Action* action)
 void PlayerbotAI::SetActionDuration(uint32 duration)
 {
     SetAIInternalUpdateDelay(duration);
+    // TEMPORARY DIAGNOSTIC (loot-response delay investigation, 2026-09-18):
+    // this overload isn't tied to an Action (reaction/GCD/raw waits call it
+    // directly), so record a generic marker rather than leaving the last
+    // real action name misleadingly in place.
+    lastActionDurationName = "(explicit duration, no action)";
+    lastActionDurationMs = duration;
 }
 
 const Action* PlayerbotAI::GetLastExecutedAction(BotState state) const
@@ -1898,7 +1975,12 @@ void PlayerbotAI::HandleCommand(uint32 type, const std::string& text, Player& fr
 }
 void PlayerbotAI::HandleBotOutgoingPacket(const WorldPacket& packet)
 {
-    ObjectGuid const packetMasterGuid = masterGuid;
+    // Read via the relaxed atomic shadow rather than masterGuid directly:
+    // this function can run on World::ProcessAsyncPackets()'s dedicated
+    // thread (see PlayerbotAI.h's masterGuidShadow comment), while
+    // masterGuid itself is only ever written from the main thread inside
+    // SetMaster().
+    ObjectGuid const packetMasterGuid(masterGuidShadow.load(std::memory_order_relaxed));
     Player* const packetMaster =
         packetMasterGuid ? sObjectAccessor.FindPlayer(packetMasterGuid) : nullptr;
 

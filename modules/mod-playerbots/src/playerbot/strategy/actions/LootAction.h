@@ -16,6 +16,7 @@ namespace ai
     public:
         OpenLootAction(PlayerbotAI* ai) : MovementAction(ai, "open loot") {}
         virtual bool Execute(Event& event) override;
+        virtual bool isUseful() override;
 
     private:
         bool DoLoot(LootObject& lootObject);

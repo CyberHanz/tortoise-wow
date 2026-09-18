@@ -74,9 +74,10 @@ void LootObject::Refresh(Player* bot, ObjectGuid guid, bool debug)
 
                 this->guid = guid;
             }
-            else if (debug)
+            else
             {
-                ai->TellDebug(ai->GetMaster(), "Creature lootable but not tapped by bot.", "debug loot");
+                if (debug)
+                    ai->TellDebug(ai->GetMaster(), "Creature lootable but not tapped by bot.", "debug loot");
             }
         }
 
@@ -88,7 +89,17 @@ void LootObject::Refresh(Player* bot, ObjectGuid guid, bool debug)
         // with skillId left at SKILL_NONE; the corpse keeps its SKINNABLE flag
         // and, once the loot is gone (LOOTABLE clears), a later Refresh falls
         // through to the skinning branch below - so a skinner loots, then skins.
-        if (!this->guid.IsEmpty())
+        //
+        // The corpse being flagged lootable at all -- for anyone, not just this
+        // bot's own claim above -- must block skinning too. Before this, the
+        // guard only tested this->guid (this bot's successful claim), so a bot
+        // rejected above with IsTappedBy=false fell straight through to the
+        // skinning check below with no ownership gate of its own, and could
+        // start "skinning" a corpse whose normal loot still belonged to someone
+        // else. Gate on the flag's live state instead: rightful looter first,
+        // and skinning may only qualify once UNIT_DYNFLAG_LOOTABLE is actually
+        // gone (taken by the rightful looter, or never set to begin with).
+        if (!this->guid.IsEmpty() || creature->HasFlag(UNIT_DYNAMIC_FLAGS, UNIT_DYNFLAG_LOOTABLE))
         {
             skillId = SKILL_NONE;
             return;
@@ -260,14 +271,18 @@ bool LootObject::IsLootPossible(Player* bot)
         {
             if (creature->m_loot && skillId != SKILL_SKINNING)
                 if (!creature->m_loot->CanLoot(bot))
+                {
                     return false;
+                }
         }
     }
 
     AiObjectContext* context = ai->GetAiObjectContext();
 
     if (!AI_VALUE2_LAZY(bool, "should loot object", std::to_string(guid.GetRawValue())))
+    {
         return false;
+    }
 
     // Check if the game object has quest loot and bot has the quest for it
     if (guid.IsGameObject())

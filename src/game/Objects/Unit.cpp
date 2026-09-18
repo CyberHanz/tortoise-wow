@@ -1520,6 +1520,15 @@ void Unit::Kill(Unit* pVictim, SpellEntry const *spellProto, bool durabilityLoss
             if (pCreatureVictim->GetLootId() || pCreatureVictim->GetGoldMax() > 0)
             {
                 pCreatureVictim->SetFlag(UNIT_DYNAMIC_FLAGS, UNIT_DYNFLAG_LOOTABLE);
+
+                // bot loot registration — hook creature-becomes-lootable. The
+                // wrapper checks the tapper for a bot AI; a non-bot tapper (or
+                // no tapper) costs only that null check. Resolves at final
+                // mangosd link. See BotActionLog.cpp for the implementation.
+                {
+                    extern void BotLoot_OnCreatureLootable(Creature* creature, Player* tapper);
+                    BotLoot_OnCreatureLootable(pCreatureVictim, pPlayerTap);
+                }
             }
 
             if (pPlayerTap && (pCreatureVictim->IsGuard() || pCreatureVictim->HasExtraFlag(CREATURE_FLAG_EXTRA_PVP)))

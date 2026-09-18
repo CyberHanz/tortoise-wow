@@ -25,6 +25,23 @@ namespace ai
     {
     public:
         LootTargetValue(PlayerbotAI* ai, std::string name = "loot target") : ManualSetValue<LootObject>(ai, LootObject(), name) {}
+
+        // Self-heal: "loot target" is otherwise inert cache storage (Get()
+        // just returns whatever was last Set()) with no per-tick
+        // recalculation, so a target that becomes invalid between selection
+        // and use (corpse despawned, tapped by someone else, no longer
+        // lootable, etc.) stays cached forever -- every reader (LootAction,
+        // OpenLootAction, MoveToLootAction, AvailableLootValue/CanLootValue)
+        // keeps re-reading the same stale guid. IsLootPossible() already
+        // re-validates against live state and does not factor in distance,
+        // so calling it here can't wrongly clear a target the bot simply
+        // hasn't reached yet.
+        LootObject Get() override
+        {
+            if (!value.IsEmpty() && !value.IsLootPossible(bot))
+                value = LootObject();
+            return value;
+        }
     };
 
     class CanLootValue : public BoolCalculatedValue

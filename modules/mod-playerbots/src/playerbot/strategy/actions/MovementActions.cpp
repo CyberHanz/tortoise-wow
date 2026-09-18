@@ -79,6 +79,23 @@ bool MovementAction::MoveNear(WorldObject* target, float distance)
 #endif
         if (!bot->IsWithinLOS(x, y, z + bot->GetCollisionHeight(), true))
             continue;
+
+        // MoveTo() returns false both when it genuinely can't path here AND
+        // when MoveTo2() decided the bot is already within
+        // targetPosRecalcDistance of (x,y,z) and just called StopMoving()
+        // (see MoveTo2's own early-return on that same config value). This
+        // loop used to treat both cases the same way -- "try the next
+        // 45-degree candidate" -- so a bot already standing at one contact
+        // point got walked around the target to a different compass point
+        // on the very next re-evaluation, instead of being left alone.
+        // Predict that specific case ourselves, using the same raw
+        // (non-bounding-radius-adjusted) 3D distance and the same threshold
+        // MoveTo2 itself compares against, and treat it as success.
+        if (bot->GetDistance(x, y, z, SizeFactor::None) < sPlayerbotAIConfig.targetPosRecalcDistance)
+        {
+            return true;
+        }
+
         bool moved = MoveTo(target->GetMapId(), x, y, z);
         if (moved)
             return true;
@@ -1032,6 +1049,51 @@ void MovementAction::DispatchMovement(TravelPath movePath, bool generatePath, bo
         return;
 
     MotionMaster& mm = *bot->GetMotionMaster();
+
+    // Same-endpoint short-circuit (movement fix #3): the unconditional
+    // mm.Clear() below tears down and restarts the current motion generator
+    // on every call, even when the bot is already correctly en route to
+    // effectively the same point -- producing visible back/forth as each
+    // repeat dispatch re-launches a fresh point generator toward a
+    // destination it was already heading to. Scoped to the
+    // single-point dispatch case only (mirrors the branch condition below) --
+    // a multi-point path's shape can legitimately change even when its final
+    // destination doesn't, so only the case the trace actually implicated is
+    // short-circuited here. Reuses the same POINT_MOTION_TYPE +
+    // GetDestination() pattern already proven safe elsewhere in this file
+    // (the "Clean movement if not already moving the same way" check a few
+    // functions above).
+    if (!generatePath || bot->IsFreeFlying() || path.size() < 2)
+    {
+        if (mm.GetCurrentMovementGeneratorType() == POINT_MOTION_TYPE)
+        {
+            float curX, curY, curZ;
+            if (mm.GetDestination(curX, curY, curZ))
+            {
+                WorldPosition curDest(path.back().getMapId(), curX, curY, curZ, 0);
+                if (path.back().distance(curDest) < sPlayerbotAIConfig.targetPosRecalcDistance)
+                {
+                    return; // already heading to the same point -- don't tear down and restart
+                }
+            }
+        }
+    }
+
+    // Already-at-destination short-circuit: the guard above only covers the
+    // single-point dispatch branch, and only by comparing against the motion
+    // generator's own in-flight destination. A pathfound/multi-point dispatch
+    // (generatePath true, path.size() >= 2 -- e.g. MoveNear's typical
+    // LOS-based route) skips that guard entirely and always falls through to
+    // mm.Clear() below, even when the bot has already physically arrived at
+    // path.back() (observed live: curGenType still POINT_MOTION_TYPE, bot
+    // already sitting on the final waypoint). Comparing the destination
+    // against the bot's actual current position instead covers that case
+    // too, on both dispatch branches, without replacing the guard above.
+    WorldPosition curPos(bot);
+    if (path.back().distance(curPos) < sPlayerbotAIConfig.targetPosRecalcDistance)
+    {
+        return; // already physically at the final destination -- don't tear down and restart
+    }
 
     mm.Clear();
 
@@ -2652,13 +2714,11 @@ bool MovementAction::ChaseTo(WorldObject* obj, float distance, float angle)
 {
     if (!ai->CanMove())
     {
-        sLog.outDetail("[BOT CHASE] %s: CanMove() blocked", bot->GetName());
         return false;
     }
 
     if (!ai->IsSafe(obj))
     {
-        sLog.outDetail("[BOT CHASE] %s: IsSafe() blocked", bot->GetName());
         return false;
     }
 
@@ -2755,16 +2815,9 @@ bool MovementAction::ChaseTo(WorldObject* obj, float distance, float angle)
 #else
             mm.MovePath(pointsArray, FORCED_MOVEMENT_RUN, false);
 #endif
-            sLog.outDetail("[BOT CHASE] %s -> %s: dist=%.1f target=%.1f pts=%u wait=%.2f (MovePath)",
-                bot->GetName(), obj->GetName(), distanceToTarget, distance, (uint32)path.size(), distance / bot->GetSpeed(MOVE_RUN));
             WaitForReach(distance);
             return true;
         }
-        sLog.outDetail("[BOT CHASE] %s -> %s: dist=%.1f no hazard-avoidance path (no hazards or unroutable), using MoveChase", bot->GetName(), obj->GetName(), distanceToTarget);
-    }
-    else
-    {
-        sLog.outDetail("[BOT CHASE] %s -> %s: dist=%.1f endPos invalid, falling back", bot->GetName(), obj->GetName(), distanceToTarget);
     }
 
     if (bot->GetMotionMaster()->GetCurrentMovementGeneratorType() == CHASE_MOTION_TYPE)
@@ -2804,8 +2857,6 @@ bool MovementAction::ChaseTo(WorldObject* obj, float distance, float angle)
     mm.MoveChase((Unit*)obj, distance, angle);
     float dist = sServerFacade.GetDistance2d(bot, obj);
     float distDiff = dist > distance ? dist - distance : 0.f;
-    sLog.outDetail("[BOT CHASE] %s -> %s: dist=%.1f target=%.1f wait=%.2f (MoveChase)",
-        bot->GetName(), obj->GetName(), dist, distance, distDiff / bot->GetSpeed(MOVE_RUN));
     WaitForReach(distDiff);
 
     return true;
@@ -3348,7 +3399,31 @@ bool MoveToLootAction::Execute(Event& event)
 
     bool los = sServerFacade.IsWithinLOSInMap(bot, wo);
     float dist = sServerFacade.GetDistance2d(bot, wo);
-    bool moved = los ? MoveNear(wo, sPlayerbotAIConfig.contactDistance) : MoveTo(WorldPosition(wo));
+
+    // Loot-only fix (does not touch MoveNear() itself, GameObjects, or the no-LOS
+    // MoveTo branch below): for a creature corpse whose bounding radius is large
+    // relative to its combat reach, MoveNear's usual contact point
+    // (boundingRadius + contactDistance from center) can land outside
+    // GetMaxLootDistance(creature) -- the same 3D range OpenLootAction::DoLoot and
+    // FarFromCurrentLootTrigger gate on. MoveNear never revisits a candidate it
+    // already considers "close enough" by its own metric, so the bot parks
+    // permanently just outside real loot range while the loot trigger keeps
+    // re-selecting "move to loot" forever. Cap the desired final distance from the
+    // object's center to whichever is smaller -- the normal contact point, or a
+    // small margin inside GetMaxLootDistance -- then back that out into the raw
+    // distance MoveNear adds its own boundingRadius to (can go negative; MoveNear's
+    // candidate offset magnitude is |distance| regardless of sign, so this is safe
+    // and unchanged from MoveNear's own logic).
+    float approachDistance = sPlayerbotAIConfig.contactDistance;
+    if (Creature* lootCreature = ai->GetCreature(loot.guid))
+    {
+        float boundingRadius = wo->GetObjectBoundingRadius();
+        float desiredCenterDistance = std::min(boundingRadius + sPlayerbotAIConfig.contactDistance,
+            bot->GetMaxLootDistance(lootCreature) - 0.5f);
+        approachDistance = desiredCenterDistance - boundingRadius;
+    }
+
+    bool moved = los ? MoveNear(wo, approachDistance) : MoveTo(WorldPosition(wo));
     sLog.outDebug("[BOT LOOT] %s: MoveToLoot guid=%lu dist=%.1f los=%d via=%s result=%d",
         bot->GetName(), loot.guid.GetRawValue(), dist, los ? 1 : 0, los ? "MoveNear" : "MoveTo", moved ? 1 : 0);
     return moved;

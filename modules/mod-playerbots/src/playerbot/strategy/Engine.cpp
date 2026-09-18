@@ -8,6 +8,8 @@
 #include "playerbot/PerformanceMonitor.h"
 #include "playerbot/BotActionLog.h"
 #include "playerbot/BotDiagnostics.h"
+#include "playerbot/LootObjectStack.h"
+#include "playerbot/GuidPosition.h"
 
 #ifdef BUILD_ELUNA
 #include "LuaEngine/LuaEngine.h"
@@ -524,6 +526,7 @@ bool Engine::DoNextAction(Unit* unit, int depth, bool minimal, bool isStunned)
                             delete actionNode;
                             continue;
                         }
+
                         auto pmo4 = sPerformanceMonitor.start(PERF_MON_ACTION, "Execute", ai);
                         actionExecuted = ListenAndExecute(action, event);
                         pmo4.reset();

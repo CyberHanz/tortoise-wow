@@ -10,6 +10,7 @@
 #include "playerbot/PlayerbotMemPalaceInterface.h"
 #include "playerbot/PlayerbotMemoryStore.h"
 #include "playerbot/ChatHelper.h"
+#include "playerbot/PlayerbotQuestGrounding.h"
 #include "Guild/Guild.h"
 #include "Guild/GuildMgr.h"
 
@@ -1222,6 +1223,27 @@ void ChatReplyAction::ChatReplyDo(Player* bot, uint32 type, uint32 guid1, uint32
                         "canEquip=no means you (this character) cannot wear or wield that item -- state plainly that you cannot use it (using reason= when given) and never describe it as something you could equip or are considering wearing, regardless of its stats. canEquip=yes means you are able to equip it; that alone says nothing about whether it is a good upgrade. "
                         "You must mention the exact name= value of every item from this data at least once in your reply, verbatim, exactly as given -- never translate, abbreviate, paraphrase, or refer to it only as \"it\"/\"that item\" instead. "
                         "itemdata is authoritative; verzin geen ingrediënten, lore, effecten of item-acties die niet in deze data/context staan.";
+                }
+
+                // Quest grounding: a real quest link (Hquest:<id>, e.g.
+                // [Need for a Cure]) gets the same authoritative treatment as
+                // an itemlink above -- resolved via sObjectMgr.GetQuestTemplate()
+                // and the current speaker's own quest-status API, in the new
+                // module-local PlayerbotQuestGrounding helper (kept out of
+                // ChatHelper.cpp/PlayerbotAI.cpp; this is the only call site).
+                // `player` here is the CURRENT SPEAKER for this turn (see
+                // "Current speaker: " + playerName above), so their own
+                // status/progress on each linked quest is included where
+                // available, same "if available" scoping as everywhere else
+                // in this function. No giver/turn-in reverse index yet --
+                // out of scope for this pass.
+                std::string questContextBlock = PlayerbotQuestGrounding::BuildQuestContextBlock(msg, player);
+                if (!questContextBlock.empty())
+                {
+                    jsonFill["<pre prompt>"] += " " + questContextBlock +
+                        " This quest data is authoritative and complete for these quests -- if a field above (title, level, objective, requires, speaker_status) answers the question, state it directly and do not say you don't know. "
+                        "A requirement or field not listed above does not exist for this quest -- leave it unmentioned rather than guessing. "
+                        "speaker_status=NOT_ON_LOG means the current speaker has not picked up that quest -- do not claim they are on it, working on it, or have turned it in.";
                 }
 
                 // Phase-1 persistent memory read-flow. Only for a genuine
