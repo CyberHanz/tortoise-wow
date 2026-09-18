@@ -185,7 +185,6 @@ bool PathInfo::calculate(Vector3 const& start, Vector3 dest, bool forceDest, boo
                 return true;
             }
         }
-
         return true;
     }
 }
@@ -259,7 +258,6 @@ void PathInfo::BuildPolyPath(const Vector3 &startPos, const Vector3 &endPos)
     if (startPoly == INVALID_POLYREF || endPoly == INVALID_POLYREF)
     {
         //DEBUG_FILTER_LOG(LOG_FILTER_PATHFINDING, "++ BuildPolyPath :: (startPoly == 0 || endPoly == 0)\n");
-
         BuildShortcut();
         // Check for swimming or flying shortcut
         if ((startPoly == INVALID_POLYREF && m_sourceUnit->GetTerrain()->IsSwimmable(startPos.x, startPos.y, startPos.z)) ||
