@@ -18,7 +18,6 @@
 class Player;
 class PlayerbotMgr;
 class ChatHandler;
-class PlayerbotAI;
 
 using namespace ai;
 
@@ -329,11 +328,6 @@ public:
     void AddHandler(uint16 opcode, std::string handler, bool shouldDelay = false);
     void Handle(ExternalEventHelper &helper);
     void AddPacket(const WorldPacket& packet);
-    // TEMPORARY DIAGNOSTIC (loot-response delay investigation, 2026-09-18):
-    // lets AddPacket()/Handle() log botname/state for the one opcode being
-    // instrumented (SMSG_LOOT_RESPONSE). Purely for logging -- never read
-    // for any dispatch decision, so it changes no behavior.
-    void SetOwner(PlayerbotAI* ai) { owner = ai; }
 
 private:
     std::map<uint16, std::string> handlers;
@@ -342,7 +336,6 @@ private:
     // Use unique_ptr to keep the stack copyable-by-value-of-element.
     std::stack<std::unique_ptr<WorldPacket>> queue;
     std::mutex m_botPacketMutex;
-    PlayerbotAI* owner = nullptr;
 };
 
 class ChatCommandHolder
@@ -385,7 +378,18 @@ public:
 private:
     void PushChatCommand(ChatCommandHolder const& cmd);
     void UpdateAIInternal(uint32 elapsed, bool minimal = false) override;
-public:    
+
+    // Single-flight chat-reply pipeline (2026-09-19 fix, Hans's queue/async
+    // root-cause investigation): non-blocking poll of pendingChatReplyFuture
+    // below, called every tick from UpdateAI() itself -- BEFORE the
+    // AllowActivity()/aiInternalUpdateDelay/CanUpdateAIInternal() gating
+    // further down, so a reply that has already started never gets stuck
+    // behind this bot being "asleep" for ordinary AI-action purposes. Does
+    // nothing when !chatReplyInFlight. See the .cpp for the full contract
+    // (ready/still-running/timed-out handling, exception safety, and why a
+    // WorldSession* is deliberately never cached across the wait).
+    void PollPendingChatReply();
+public:
     static std::string BotStateToString(BotState state);
     std::string GetDefaultMovementStrategy();
     void EnsureDefaultMovementStrategy(Player* requester = nullptr);
@@ -783,19 +787,6 @@ public:
     void SetActionDuration(const Action* action);
     void SetActionDuration(uint32 duration);
 
-    // TEMPORARY DIAGNOSTIC (loot-response delay investigation, 2026-09-18):
-    // name/duration recorded by SetActionDuration() itself, so the
-    // SMSG_LOOT_RESPONSE packet-timing log can report which action last
-    // armed aiInternalUpdateDelay. Read-only accessors; nothing consumes
-    // these for behavior.
-    std::string GetLastActionDurationName() const { return lastActionDurationName; }
-    uint32 GetLastActionDurationMs() const { return lastActionDurationMs; }
-    // TEMPORARY DIAGNOSTIC (eat/drink loot-response investigation, 2026-09-18):
-    // timestamp of the last time SetActionDuration() saw a "food"/"drink"
-    // action, so other diagnostics (e.g. OpenLootAction::Execute) can report
-    // how long ago the bot last ate/drank. 0 means never observed. Read-only.
-    time_t GetLastEatOrDrinkTime() const { return lastEatOrDrinkTime; }
-
     // Event-driven loot registration: Unit::DealDamage() (core) calls this the
     // instant a creature becomes lootable, so this bot's own serialized
     // UpdateAI() pass can register the corpse into "available loot"
@@ -845,6 +836,18 @@ public:
 
     void QueuePacket(WorldPacket& pkt);
 
+    // Single-flight chat-reply pipeline (2026-09-19 fix; encapsulation fix
+    // 2026-09-19): the ONLY way ChatReplyAction::ChatReplyDo()
+    // (PlayerbotChatAI.cpp -- not a member of PlayerbotAI, so it cannot
+    // reach the protected chatReplyInFlight/pendingChatReplyFuture/
+    // pendingChatReplyStarted fields below directly) hands off a freshly
+    // dispatched std::async future. Stores the future, stamps
+    // pendingChatReplyStarted = time(0), and sets chatReplyInFlight = true.
+    // Call this only once immediately after a successful std::async
+    // dispatch; PollPendingChatReply() is the sole reader/clearer of this
+    // state afterwards.
+    void StartPendingChatReply(std::future<std::vector<std::pair<WorldPacket, uint32>>> future);
+
     float GetLevelFloat() const;
 
     static bool CanSpellClick(Player* bot, uint32 entry);
@@ -892,6 +895,24 @@ protected:
     std::mutex chatCommandsMutex;
     std::queue<ChatQueuedReply> chatReplies;
     std::mutex chatRepliesMutex;
+
+    // Single-flight chat-reply pipeline (2026-09-19 fix): at most one LLM
+    // generation in flight per bot at a time. Set true at exactly one place
+    // (the std::async dispatch in ChatReplyAction::ChatReplyDo(), right
+    // before ai->pendingChatReplyFuture is assigned) and cleared at exactly
+    // one place (PollPendingChatReply(), on ready/exception/timeout, always
+    // -- see the .cpp). The chatReplies queue is never touched again while
+    // this is true, which is what keeps it strictly FIFO and prevents the
+    // old catch-up-burst of several std::async calls firing back to back
+    // after the bot was untouched for a while. No WorldSession* is stored
+    // here -- PollPendingChatReply() re-fetches bot->GetSession() fresh at
+    // completion time instead of caching it across the (possibly ~120s)
+    // wait, per Hans's review (a cached raw session pointer could go stale
+    // if the bot logs out/reconnects while a reply is still in flight).
+    bool chatReplyInFlight = false;
+    std::future<std::vector<std::pair<WorldPacket, uint32>>> pendingChatReplyFuture;
+    time_t pendingChatReplyStarted = 0;
+
     std::mutex updateExecutionMutex;
     // Map/instance transitions invalidate movement and AI work calculated in
     // the previous world context. These atomics are also read by Arch2 worker
@@ -919,13 +940,6 @@ protected:
     PacketHandlingHelper botOutgoingPacketHandlers;
     PacketHandlingHelper masterIncomingPacketHandlers;
     PacketHandlingHelper masterOutgoingPacketHandlers;
-    // TEMPORARY DIAGNOSTIC (loot-response delay investigation, 2026-09-18):
-    // set by SetActionDuration(); see the accessors declared above.
-    std::string lastActionDurationName;
-    uint32 lastActionDurationMs = 0;
-    // TEMPORARY DIAGNOSTIC (eat/drink loot-response investigation, 2026-09-18):
-    // set by SetActionDuration() when it sees a "food"/"drink" action.
-    time_t lastEatOrDrinkTime = 0;
     CompositeChatFilter chatFilter;
     PlayerbotSecurity security;
     std::map<std::string, time_t> whispers;

@@ -563,7 +563,7 @@ bool RpgAIChatAction::RequestNewLines()
         emoteTemplate = ChatReplyAction::GetPacketTemplate(SMSG_CHAT_RESTRICTED, CHAT_MSG_MONSTER_EMOTE, unit, bot);
     }
 
-    futPackets = std::async(std::launch::async, ChatReplyAction::GenerateResponsePackets, json, chatTemplate, emoteTemplate, systemTemplate, startPattern, endPattern, deletePattern, splitPattern, debug, std::string(), std::set<std::string>(), 0, 0, std::string(), false, std::string(), std::string());
+    futPackets = std::async(std::launch::async, ChatReplyAction::GenerateResponsePackets, json, chatTemplate, emoteTemplate, systemTemplate, startPattern, endPattern, deletePattern, splitPattern, debug, std::string(), std::set<std::string>(), std::set<uint32>(), 0, 0, std::string(), false, std::string(), std::string(), std::string());
 
     if (!urand(0, 10))
         chatLine += urand(-2, 2) * 2;

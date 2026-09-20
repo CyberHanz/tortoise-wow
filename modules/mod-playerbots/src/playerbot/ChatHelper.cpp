@@ -3,6 +3,7 @@
 #include "ChatHelper.h"
 #include "playerbot/AiFactory.h"
 #include "strategy/values/ItemUsageValue.h"
+#include "playerbot/RandomItemMgr.h" // sRandomItemMgr.ItemStatWeight() -- see QueryItemUpgradeForRealPlayer() below.
 #include <numeric>
 #include <iomanip>
 #include <regex>
@@ -668,11 +669,143 @@ namespace
         default: return "";
         }
     }
+
+    // Gear-understanding (2026-09-18): plain display name for a real,
+    // currently-equipped Item*, kept as its own small helper rather than
+    // reusing/touching the candidate-item name block in
+    // BuildItemContextBlock() below -- same locale-override lookup plus
+    // random-property suffix, just driven off an Item* (GetItemRandomPropertyId())
+    // instead of an ItemQualifier.
+    std::string GetItemDisplayName(Item* item, int loc_idx)
+    {
+        ItemPrototype const* proto = item->GetProto();
+        std::string name = proto->Name1;
+        if (loc_idx >= 0)
+        {
+            std::string tname;
+            sObjectMgr.GetItemLocaleStrings(proto->ItemId, loc_idx, &tname);
+            if (!tname.empty())
+                name = tname;
+        }
+
+        int32 randomPropertyId = item->GetItemRandomPropertyId();
+        if (randomPropertyId)
+        {
+            ItemRandomPropertiesEntry const* item_rand = sItemRandomPropertiesStore.LookupEntry(abs(randomPropertyId));
+            if (item_rand)
+            {
+                int suffixLocIdx = loc_idx >= 0 ? loc_idx : 0;
+                std::string suffix = item_rand->nameSuffix[suffixLocIdx];
+                if (!suffix.empty())
+                    name += " " + suffix;
+            }
+        }
+
+        return name;
+    }
+}
+
+// Speaker/player-grounding, step 1 -- see the declaration in ChatHelper.h
+// for the full contract. Reuses isNameMentioned()'s own case-insensitive,
+// word-boundary-safe match unmodified (the same helper
+// needsCurrentLocationContext()/GetLocationPhraseProfiles() already reuse
+// for their own phrase checks below) rather than duplicating that logic
+// here.
+bool ChatHelper::MessageRefersToSpeaker(const std::string& message)
+{
+    // 2026-09-19 widened (Hans's live-test feedback, single-subject gear-
+    // chat fix): "mijn character" ("my character") is just as clear a
+    // self-reference as "mij" ("voor mijn character" = "for my
+    // character") -- still a fixed, deterministic phrase match, not a
+    // stem/prefix match on "mijn" in general, which stays out of scope on
+    // purpose: "mijn zwaard" ("my sword") is a possessive about an
+    // unrelated object, not a self-reference to the SPEAKER's own
+    // character.
+    return isNameMentioned(message, "mij") || isNameMentioned(message, "mijn character");
+}
+
+// Speaker/player-grounding, step 1b -- see the declaration in ChatHelper.h
+// for the full contract. Mirror-image of MessageRefersToSpeaker() above:
+// matches the literal Dutch second-person pronoun "jou"/"jij" ("you"),
+// i.e. an explicit reference to the bot itself, not just the bot being
+// addressed by its own name.
+bool ChatHelper::MessageRefersToBot(const std::string& message)
+{
+    return isNameMentioned(message, "jou") || isNameMentioned(message, "jij");
+}
+
+// Item follow-up cache topic-switch fix -- see the declaration in
+// ChatHelper.h for the full contract. Deliberately a narrow deny-list of
+// known no-topic filler lines, matched the exact same way as every other
+// fixed-phrase chat signal in this file, rather than any attempt at
+// positively recognising "a clear gear reference" in general.
+bool ChatHelper::IsGenericNoTopicFollowUp(const std::string& message)
+{
+    return isNameMentioned(message, "en nu") || isNameMentioned(message, "hallo") || isNameMentioned(message, "iemand hier") || isNameMentioned(message, "hoe gaat het nu");
+}
+
+namespace
+{
+    // Speaker/player-grounding, step 2 (2026-09-19 addition, Hans's
+    // "onderzoek de kleinste veilige manier" ask): a real player has no
+    // PlayerbotAI, so ItemUsageValue::QueryItemUsageForEquip() (the bot's own
+    // equip-decision evaluator) is unreachable for them -- see the guard in
+    // BuildItemContextBlock() below. Rather than report "upgrade=unknown"
+    // (which an LLM tends to paper over with general WoW knowledge instead of
+    // admitting it doesn't know) this gives an authoritative verdict computed
+    // from the same class/spec stat-weighting PlayerBots itself uses for gear
+    // scoring -- RandomItemMgr::ItemStatWeight() -- but WITHOUT going through
+    // any PlayerbotAI-owned API:
+    //   - ItemStatWeight(Player*, ItemQualifier&) / (Player*, Item*) use only
+    //     player->getClass() and RandomItemMgr::GetPlayerSpecId(player).
+    //   - GetPlayerSpecId() -> GetPlayerSpecName() -> AiFactory::
+    //     GetPlayerSpecTab()/GetPlayerSpecTabs() read only player->GetLevel(),
+    //     player->getClassMask(), and the player's own actually-learned
+    //     sTalentStore/sTalentTabStore ranks.
+    // Every one of those is a plain core Player API (confirmed by direct
+    // inspection of RandomItemMgr.cpp/AiFactory.cpp) -- so this
+    // authoritatively reflects a REAL human player's own actual class and
+    // talent allocation, never a guess and never a bot inventory-management
+    // preference.
+    //
+    // Deliberately narrower than PlayerBots' own full equip decision tree
+    // (ItemUsageValue::QueryItemUsageForEquip()): it skips quiver/tabard/
+    // container handling, MustEquipForQuest, and force-item-usage
+    // special-casing, since those are bot inventory-management PREFERENCES,
+    // not authoritative class/spec facts a real player's question is asking
+    // about. `currentItem` is null-safe -- an empty slot compares as "any
+    // positive weight is an upgrade" rather than a 0-vs-0 draw.
+    struct ItemUpgradeVerdict
+    {
+        bool isUpgrade;
+        std::string reason;
+    };
+
+    ItemUpgradeVerdict QueryItemUpgradeForRealPlayer(ItemQualifier& qualifier, Item* currentItem, Player* player)
+    {
+        uint32 candidateWeight = sRandomItemMgr.ItemStatWeight(player, qualifier);
+        uint32 currentWeight = currentItem ? sRandomItemMgr.ItemStatWeight(player, currentItem) : 0;
+
+        if (candidateWeight > currentWeight)
+            return { true, "scores higher than your currently equipped item for your class/spec" };
+
+        if (!currentItem)
+            return { false, "contributes no useful stats for your class/spec" };
+
+        return { false, "does not score higher than your currently equipped item for your class/spec" };
+    }
 }
 
 std::string ChatHelper::BuildItemContextBlock(const std::string& message, Player* bot)
 {
-    std::set<std::string> qualifierStrings = parseItemQualifiers(message);
+    // Item follow-up cache, step 2 -- see the declaration in ChatHelper.h
+    // for the full contract. Thin wrapper only; all real work now lives in
+    // the qualifier-based overload below.
+    return BuildItemContextBlock(parseItemQualifiers(message), bot);
+}
+
+std::string ChatHelper::BuildItemContextBlock(std::set<std::string> const& qualifierStrings, Player* bot, std::set<std::string>* outResolvedQualifiers)
+{
     if (qualifierStrings.empty())
         return "";
 
@@ -694,6 +827,8 @@ std::string ChatHelper::BuildItemContextBlock(const std::string& message, Player
             continue; // unknown/removed item id -- nothing authoritative to report, skip rather than guess.
 
         ++resolvedCount;
+        if (outResolvedQualifiers)
+            outResolvedQualifiers->insert(qualifierString);
 
         std::string name = proto->Name1;
         if (loc_idx >= 0)
@@ -745,13 +880,79 @@ std::string ChatHelper::BuildItemContextBlock(const std::string& message, Player
             }
 
             if (equipResult == EQUIP_ERR_OK)
+            {
                 out << " canEquip=yes";
+
+                // Gear-understanding, smallest next step (2026-09-18):
+                // resolve this item's own equip slot and fetch whatever the
+                // bot currently has there via the existing
+                // ItemUsageValue::CurrentItemInSlot() helper (same
+                // RandomPlayerbotMgr::CanEquipUnseenItem() slot resolution as
+                // the canEquip check just above), then ask
+                // ItemUsageValue::QueryItemUsageForEquip() -- the exact
+                // comparison PlayerBots itself uses to decide whether to
+                // equip something -- for the upgrade verdict. No new
+                // stat-weight/comparison logic is introduced here.
+                Item* currentItem = ItemUsageValue::CurrentItemInSlot(proto, bot);
+                if (currentItem)
+                    out << " currentEquipped=\"" << GetItemDisplayName(currentItem, loc_idx) << "\"";
+                else
+                    out << " currentEquipped=empty";
+
+                // Speaker/player-grounding safety guard (2026-09-19
+                // addition): QueryItemUsageForEquip() unconditionally
+                // dereferences GetBotAI(bot) internally with no null check
+                // of its own -- fine for the bot's own character (always
+                // has a PlayerbotAI), but `bot` here can now also be the
+                // real speaker's own Player* (see MessageRefersToSpeaker()
+                // in ChatHelper.h/PlayerbotChatAI.cpp's call site), which
+                // has none. Calling it unguarded for a real player would
+                // crash the server, not just report a wrong verdict -- so
+                // the upgrade verdict is only ever computed when a
+                // PlayerbotAI actually exists, and reported as
+                // "upgrade=unknown" (never guessed) otherwise, same "don't
+                // invent a field" rule the rest of this block already
+                // follows for a field with no authoritative answer.
+                if (GetBotAI(bot))
+                {
+                    switch (ItemUsageValue::QueryItemUsageForEquip(qualifier, bot))
+                    {
+                    case ItemUsage::ITEM_USAGE_EQUIP:
+                        out << " upgrade=yes reason=\"favored by PlayerBots' own equip stat/quality comparison\"";
+                        break;
+                    case ItemUsage::ITEM_USAGE_BROKEN_EQUIP:
+                        out << " upgrade=yes reason=\"replaces a broken equipped item\"";
+                        break;
+                    case ItemUsage::ITEM_USAGE_BAD_EQUIP:
+                        out << " upgrade=yes reason=\"only fills an empty or unsuitable slot, not a stat upgrade\"";
+                        break;
+                    default:
+                        out << " upgrade=no";
+                        if (currentItem)
+                            out << " reason=\"not favored over the currently equipped item\"";
+                        break;
+                    }
+                }
+                else
+                {
+                    // Speaker/player-grounding, step 3: a real player has no
+                    // PlayerbotAI, so QueryItemUsageForEquip() above is
+                    // unreachable here -- QueryItemUpgradeForRealPlayer()
+                    // (see its own comment above) gives an authoritative,
+                    // class/spec-stat-weight-based verdict instead of
+                    // reporting "unknown" or falling back to general WoW
+                    // knowledge.
+                    ItemUpgradeVerdict verdict = QueryItemUpgradeForRealPlayer(qualifier, currentItem, bot);
+                    out << (verdict.isUpgrade ? " upgrade=yes" : " upgrade=no") << " reason=\"" << verdict.reason << "\"";
+                }
+            }
             else
             {
                 out << " canEquip=no";
                 std::string equipReason = GetEquipCheckReasonContextName(equipResult);
                 if (!equipReason.empty())
                     out << " reason=\"" << equipReason << "\"";
+                out << " upgrade=unknown";
             }
         }
 
@@ -899,6 +1100,73 @@ std::string ChatHelper::formatQuest(Quest const* quest)
     sObjectMgr.GetQuestLocaleStrings(quest->GetQuestId(), loc_idx, &title);
     out << "|cFFFFFF00|Hquest:" << quest->GetQuestId() << ':' << quest->GetQuestLevel() << "|h[" << title << "]|h|r";
     return out.str();
+}
+
+// Quest-link clickability -- see the declaration in ChatHelper.h for the
+// full contract. Same scan-and-replace shape as LinkifyItemMentions()
+// above: resolve each authoritative ID to its real title (locale override
+// applied the same way formatQuest() does), then do a case-insensitive,
+// alphanumeric-boundary-aware find-and-replace of that title in `line`
+// for formatQuest()'s real link. Only IDs the caller already knows for
+// certain (never a title guessed back out of the reply text) are ever
+// linked; an ID that fails to resolve is simply skipped, leaving that
+// mention as plain text.
+std::string ChatHelper::LinkifyQuestMentions(const std::string& line, const std::set<uint32>& questIds)
+{
+    if (questIds.empty() || line.find("|Hquest:") != std::string::npos)
+        return line; // nothing to link, or the reply already contains a real quest link -- never double-wrap.
+
+    auto isBoundaryChar = [](unsigned char c) { return std::isalnum(c) == 0; };
+
+    std::string result = line;
+    int loc_idx = sPlayerbotTextMgr.GetLocalePriority();
+
+    for (uint32 questId : questIds)
+    {
+        Quest const* quest = sObjectMgr.GetQuestTemplate(questId);
+        if (!quest)
+            continue; // unknown/removed quest id -- nothing to link.
+
+        std::string title = quest->GetTitle();
+        sObjectMgr.GetQuestLocaleStrings(questId, loc_idx, &title);
+
+        if (title.empty() || result.size() < title.size())
+            continue;
+
+        std::string link = formatQuest(quest);
+
+        size_t pos = 0;
+        while (pos + title.size() <= result.size())
+        {
+            bool match = true;
+            for (size_t i = 0; i < title.size(); ++i)
+            {
+                if (std::tolower(static_cast<unsigned char>(result[pos + i])) != std::tolower(static_cast<unsigned char>(title[i])))
+                {
+                    match = false;
+                    break;
+                }
+            }
+
+            if (match)
+            {
+                bool leftOk = (pos == 0) || isBoundaryChar(result[pos - 1]);
+                size_t afterPos = pos + title.size();
+                bool rightOk = (afterPos == result.size()) || isBoundaryChar(result[afterPos]);
+
+                if (leftOk && rightOk)
+                {
+                    result.replace(pos, title.size(), link);
+                    pos += link.size(); // skip past the inserted link -- its own "[title]" text must not be re-matched.
+                    continue;
+                }
+            }
+
+            ++pos;
+        }
+    }
+
+    return result;
 }
 
 std::string ChatHelper::formatGameobject(const GameObject* go)

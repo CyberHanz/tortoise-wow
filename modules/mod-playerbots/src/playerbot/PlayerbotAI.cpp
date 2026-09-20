@@ -97,31 +97,9 @@ void PacketHandlingHelper::Handle(ExternalEventHelper &helper)
 
     while (!queue.empty())
     {
-        // TEMPORARY DIAGNOSTIC (loot-response delay investigation, 2026-09-18):
-        // log SMSG_LOOT_RESPONSE right before/after it is offered to its
-        // trigger, to correlate delayed (re-queued) attempts against
-        // aiInternalUpdateDelay and whatever action last armed it. Read-only;
-        // the HandlePacket()/delay[]/pop() logic below is unchanged.
-        bool logLootResponse = owner && owner->GetBot() && queue.top()->GetOpcode() == SMSG_LOOT_RESPONSE;
-        if (logLootResponse)
-        {
-            std::string lastAction = owner->GetLastActionDurationName();
-            sLog.outError("[BOT LOOT PACKET DIAG] %s: Handle SMSG_LOOT_RESPONSE begin t=%ld aiInternalUpdateDelay=%u lastAction=%s lastActionMs=%u isEatOrDrink=%d",
-                owner->GetBot()->GetName(), (long)time(nullptr), owner->GetAIInternalUpdateDelay(),
-                lastAction.c_str(), owner->GetLastActionDurationMs(),
-                (lastAction == "eat" || lastAction == "drink") ? 1 : 0);
-        }
-
-        bool handled = helper.HandlePacket(handlers, *queue.top());
-        if (!handled)
+        if (!helper.HandlePacket(handlers, *queue.top()))
             if (delay[queue.top()->GetOpcode()])
                 delayed.push(std::move(queue.top()));
-
-        if (logLootResponse)
-        {
-            sLog.outError("[BOT LOOT PACKET DIAG] %s: Handle SMSG_LOOT_RESPONSE outcome=%s",
-                owner->GetBot()->GetName(), handled ? "consumed" : "delayed-or-dropped");
-        }
 
         queue.pop();
     }
@@ -139,21 +117,7 @@ void PacketHandlingHelper::AddPacket(const WorldPacket& packet)
     m_botPacketMutex.lock(); //We are going to add packets. Stop any new handling and add them.
 
 	if (handlers.find(packet.GetOpcode()) != handlers.end())
-    {
-        // TEMPORARY DIAGNOSTIC (loot-response delay investigation, 2026-09-18):
-        // log receipt of SMSG_LOOT_RESPONSE so it can be correlated against
-        // when Handle() actually processes it (see the matching log there).
-        // Read-only; queue.push() below is unchanged.
-        if (packet.GetOpcode() == SMSG_LOOT_RESPONSE && owner && owner->GetBot())
-        {
-            std::string lastAction = owner->GetLastActionDurationName();
-            sLog.outError("[BOT LOOT PACKET DIAG] %s: AddPacket SMSG_LOOT_RESPONSE received t=%ld aiInternalUpdateDelay=%u lastAction=%s lastActionMs=%u isEatOrDrink=%d",
-                owner->GetBot()->GetName(), (long)time(nullptr), owner->GetAIInternalUpdateDelay(),
-                lastAction.c_str(), owner->GetLastActionDurationMs(),
-                (lastAction == "eat" || lastAction == "drink") ? 1 : 0);
-        }
         queue.push(std::make_unique<WorldPacket>(packet));
-    }
 
     m_botPacketMutex.unlock();
 }
@@ -260,9 +224,6 @@ PlayerbotAI::PlayerbotAI(Player* bot) :
     botOutgoingPacketHandlers.AddHandler(SMSG_INVENTORY_CHANGE_FAILURE, "cannot equip");
     botOutgoingPacketHandlers.AddHandler(SMSG_TRADE_STATUS, "trade status");
     botOutgoingPacketHandlers.AddHandler(SMSG_LOOT_RESPONSE, "loot response", true);
-    // TEMPORARY DIAGNOSTIC (loot-response delay investigation, 2026-09-18):
-    // lets AddPacket()/Handle() log botname/state for SMSG_LOOT_RESPONSE.
-    botOutgoingPacketHandlers.SetOwner(this);
     botOutgoingPacketHandlers.AddHandler(SMSG_QUESTUPDATE_ADD_KILL, "quest update add kill", true);
 #ifndef MANGOSBOT_TWO
     botOutgoingPacketHandlers.AddHandler(SMSG_QUESTUPDATE_ADD_ITEM, "quest update add item", true);
@@ -308,8 +269,42 @@ PlayerbotAI::PlayerbotAI(Player* bot) :
     }
 }
 
+// Single-flight chat-reply pipeline (2026-09-19 fix): the ONLY way a still-
+// running std::async(std::launch::async, ...) task's std::future is allowed
+// to go out of scope on a thread we care about not stalling. Per the
+// standard, ~future() blocks until the task finishes when it holds the
+// last reference to a std::async-launched task's shared state -- calling
+// this instead of just letting pendingChatReplyFuture destruct in place
+// hands that (possibly still-running) future to a throwaway thread whose
+// only job is to sit on it until it naturally finishes, then discard the
+// result. It never touches `this`, `bot`, any session, or any other
+// PlayerbotAI state -- that is what makes detaching it safe despite the
+// engagement's general "no detached thread touching bot state" rule. Used
+// both by PollPendingChatReply()'s own defensive timeout path and by
+// ~PlayerbotAI() below (a bot logging out while its reply is still in
+// flight must not block whatever thread is tearing it down).
+static void ParkAbandonedChatReplyFuture(std::future<std::vector<std::pair<WorldPacket, uint32>>> future)
+{
+    std::thread parker([future = std::move(future)]() mutable
+    {
+        future.wait();
+    });
+    parker.detach();
+}
+
 PlayerbotAI::~PlayerbotAI()
 {
+    // Single-flight chat-reply pipeline (2026-09-19 fix): must run before
+    // any other teardown, and before pendingChatReplyFuture's own member
+    // destructor would otherwise run at the end of this destructor -- see
+    // ParkAbandonedChatReplyFuture() above for why a still-in-flight future
+    // cannot simply be left to destruct in place here.
+    if (chatReplyInFlight)
+    {
+        ParkAbandonedChatReplyFuture(std::move(pendingChatReplyFuture));
+        chatReplyInFlight = false;
+    }
+
     // Unregister first, before any other teardown below -- covers every
     // deletion path uniformly (RemoveBotAI() in HostHooks.cpp, and
     // PlayerbotHelpMgr's temporary debug AI, which never goes through
@@ -446,6 +441,16 @@ void PlayerbotAI::UpdateAI(uint32 elapsed, bool minimal)
     std::unique_lock<std::mutex> updateLock(updateExecutionMutex, std::try_to_lock);
     if (!updateLock.owns_lock()) return;
     RevalidateMasterPointer();
+
+    // Single-flight chat-reply pipeline (2026-09-19 fix): polled here,
+    // before the AllowActivity()/aiInternalUpdateDelay/CanUpdateAIInternal()
+    // gating further down (which this fix deliberately does not touch) --
+    // a reply already in flight must always get a chance to complete or
+    // time out, even on a tick where this bot is otherwise "asleep" for
+    // ordinary AI-action purposes. See PollPendingChatReply() itself for
+    // the full contract.
+    PollPendingChatReply();
+
     // Existing opt-in, bounded trace: sample progress even while no action can
     // execute (e.g. a taxi leg). Reads occur on this bot's current AI owner.
     ai::botdiag::TraceBehavior(this, "journey", minimal ? "minimal" : "active");
@@ -988,30 +993,6 @@ void PlayerbotAI::SetActionDuration(const Action* action)
         else
         {
             SetAIInternalUpdateDelay(action->GetDuration());
-            // TEMPORARY DIAGNOSTIC (loot-response delay investigation, 2026-09-18):
-            // record what just armed aiInternalUpdateDelay, for the
-            // SMSG_LOOT_RESPONSE packet-timing log in PacketHandlingHelper.
-            // Read-only bookkeeping; nothing consumes it for behavior.
-            // AiNamedObject::getName() isn't const-qualified even though it
-            // only reads `name`, and this method only ever receives a
-            // genuinely non-const Action* (Engine::ListenAndExecute) narrowed
-            // to const Action* by this signature -- const_cast is safe here.
-            lastActionDurationName = const_cast<Action*>(action)->getName();
-            lastActionDurationMs = action->GetDuration();
-
-            // TEMPORARY DIAGNOSTIC (eat/drink loot-response investigation, 2026-09-18):
-            // "food"/"drink" are the actual action names for eat/drink (see
-            // EatAction(ai, "food") / DrinkAction(ai, "drink") in
-            // UseItemAction.h). Log every time one of these arms
-            // aiInternalUpdateDelay, and record the timestamp so other
-            // diagnostics (OpenLootAction::Execute) can report elapsed time
-            // since. Read-only; no behavior change.
-            if (lastActionDurationName == "food" || lastActionDurationName == "drink")
-            {
-                lastEatOrDrinkTime = time(nullptr);
-                sLog.outError("[BOT EATDRINK DIAG] %s: SetActionDuration action=%s durationMs=%u",
-                    bot->GetName(), lastActionDurationName.c_str(), lastActionDurationMs);
-            }
         }
     }
 }
@@ -1019,12 +1000,6 @@ void PlayerbotAI::SetActionDuration(const Action* action)
 void PlayerbotAI::SetActionDuration(uint32 duration)
 {
     SetAIInternalUpdateDelay(duration);
-    // TEMPORARY DIAGNOSTIC (loot-response delay investigation, 2026-09-18):
-    // this overload isn't tied to an Action (reaction/GCD/raw waits call it
-    // directly), so record a generic marker rather than leaving the last
-    // real action name misleadingly in place.
-    lastActionDurationName = "(explicit duration, no action)";
-    lastActionDurationMs = duration;
 }
 
 const Action* PlayerbotAI::GetLastExecutedAction(BotState state) const
@@ -1590,8 +1565,19 @@ void PlayerbotAI::UpdateAIInternal(uint32 elapsed, bool minimal)
 
     ExternalEventHelper helper(aiObjectContext);
 
-    // chat replies
+    // chat replies -- single-flight fix (2026-09-19): chatReplies is left
+    // completely untouched while a reply is already in flight
+    // (chatReplyInFlight, polled every tick by PollPendingChatReply() in
+    // UpdateAI() itself, above CanUpdateAIInternal()'s own gating -- so
+    // this being skipped here on a "sleeping" tick does not stall an
+    // already-started reply). This is what makes chatReplies strictly
+    // FIFO and prevents the old catch-up-burst of several std::async
+    // calls firing back to back after this bot went untouched for a
+    // while: at most one m_allowReply entry can ever be handed to
+    // ChatReplyDo() per tick, and the loop stops the instant that
+    // happens.
     std::list<ChatQueuedReply> delayedResponses;
+    if (!chatReplyInFlight)
     {
         std::scoped_lock lock(chatRepliesMutex);
         while (!chatReplies.empty())
@@ -1604,16 +1590,67 @@ void PlayerbotAI::UpdateAIInternal(uint32 elapsed, bool minimal)
                 chatReplies.pop();
                 continue;
             }
+
             if (holder.m_allowReply)
+            {
+                // Popped here, at dispatch time, per Hans's review --
+                // FIFO/single-flight is guarded purely by chatReplyInFlight
+                // from this point on, not by leaving the entry parked in
+                // the queue. ChatReplyDo() sets chatReplyInFlight = true at
+                // exactly one place (the std::async dispatch itself,
+                // PlayerbotChatAI.cpp) -- every one of its many existing
+                // early-return paths (filtered message, non-LLM canned
+                // reply already sent synchronously, etc.) leaves it false,
+                // so checking the flag right after the call is a reliable
+                // signal without needing ChatReplyDo() to return anything
+                // or every one of those paths to be individually audited.
+
+                // 2026-09-19 [CHAT TIMING] -- TEMPORARY, see the matching
+                // comment at QueueChatResponse(). "rijp" (checkTime already
+                // reached) and "dispatch naar ChatReplyDo" are the same
+                // tick in this non-blocked branch -- drift is however late
+                // THIS tick is versus checkTime, i.e. the tick-scheduling
+                // part of the pre-LLM delay (UpdateAIInternal() only runs
+                // when CanUpdateAIInternal() allows it).
+                sLog.outString("[CHAT TIMING] bot=%s stage=dispatch t=%ld checkTime=%ld driftMs=%ld msg=%s",
+                    bot ? bot->GetName() : "(null)", (long)time(0), (long)checkTime, (long)(time(0) - checkTime) * 1000, holder.m_msg.c_str());
+
+                chatReplies.pop();
                 ChatReplyAction::ChatReplyDo(bot, holder.m_type, holder.m_guid1, holder.m_guid2, holder.m_msg, holder.m_chanName, holder.m_name);
-            else
-                ChatReplyAction::AppendPartyContextOnly(bot, holder.m_type, holder.m_guid1, holder.m_msg, holder.m_chanName, holder.m_name);
+                if (chatReplyInFlight)
+                    break;
+                continue;
+            }
+
+            ChatReplyAction::AppendPartyContextOnly(bot, holder.m_type, holder.m_guid1, holder.m_msg, holder.m_chanName, holder.m_name);
             chatReplies.pop();
         }
 
         for (std::list<ChatQueuedReply>::iterator i = delayedResponses.begin(); i != delayedResponses.end(); ++i)
         {
             chatReplies.push(*i);
+        }
+    }
+    else
+    {
+        // 2026-09-19 [CHAT TIMING] -- TEMPORARY, read-only peek (no pop, no
+        // mutation -- chatReplies/chatReplyInFlight behavior is completely
+        // unchanged). Only taken while a PREVIOUS reply for this same bot
+        // is still in flight; logs the case where the FRONT entry's own
+        // checkTime has already elapsed but dispatch is blocked purely by
+        // the single-flight chatReplyInFlight gate, i.e. Hans's "wachten op
+        // chatReplyInFlight" stage. May log once per tick for as long as
+        // the block lasts -- acceptable for a short, targeted trace; remove
+        // together with the rest of [CHAT TIMING].
+        std::scoped_lock lock(chatRepliesMutex);
+        if (!chatReplies.empty())
+        {
+            ChatQueuedReply const& front = chatReplies.front();
+            if (front.m_allowReply && front.m_time && time(0) >= front.m_time)
+            {
+                sLog.outString("[CHAT TIMING] bot=%s stage=wait-inflight t=%ld checkTime=%ld pendingChatReplyStarted=%ld msg=%s",
+                    bot ? bot->GetName() : "(null)", (long)time(0), (long)front.m_time, (long)pendingChatReplyStarted, front.m_msg.c_str());
+            }
         }
     }
     // logout if logout timer is ready or if instant logout is possible
@@ -9048,6 +9085,172 @@ void PlayerbotAI::SendDelayedPacket(WorldSession* session, futurePackets futPack
     t.detach();
 }
 
+// Single-flight chat-reply pipeline (encapsulation fix, 2026-09-19): the
+// only setter of chatReplyInFlight/pendingChatReplyFuture/
+// pendingChatReplyStarted from outside PlayerbotAI itself. Added because
+// ChatReplyAction::ChatReplyDo() (PlayerbotChatAI.cpp) is not a member of
+// PlayerbotAI and cannot write to its protected fields directly -- those
+// fields stay protected, and this is the one public entry point that
+// mutates them together, consistently, in the right order. Call exactly
+// once, immediately after a successful std::async dispatch.
+void PlayerbotAI::StartPendingChatReply(std::future<std::vector<std::pair<WorldPacket, uint32>>> future)
+{
+    pendingChatReplyFuture = std::move(future);
+    pendingChatReplyStarted = time(0);
+    chatReplyInFlight = true;
+}
+
+// Single-flight chat-reply pipeline (2026-09-19 fix, Hans's queue/async
+// root-cause investigation): replaces the old ChatReplyDo() ->
+// SendDelayedPacket() detached-thread hand-off for the LLM chat-reply path
+// specifically (SendDelayedPacket()/ReceiveDelayedPacket() above are left
+// in place -- SendDelayedPacket() simply has no remaining caller after this
+// change, ReceiveDelayedPacket() already had none before it). Called every
+// tick from UpdateAI(), before the AllowActivity()/aiInternalUpdateDelay
+// gating (see the call site) so a reply already in flight always gets
+// polled even while this bot is "asleep" for ordinary AI-action purposes.
+//
+// wait_for(0s) never blocks this bot's own update tick regardless of how
+// the underlying std::async task is doing -- that is the whole point: no
+// detached thread ever reaches back into PlayerbotAI/bot/session state,
+// because nothing needs to; this function IS the delivery mechanism, and
+// it runs on the same thread as everything else this bot does.
+//
+// Exactly one of three things happens per call: (1) still running -> do
+// nothing, chatReplies stays untouched, try again next tick; (2) ready ->
+// deliver the packets (re-fetching bot->GetSession() fresh right here,
+// never a session pointer cached across the wait) and free the bot; (3)
+// past the defensive timeout bound while still not ready (a hung
+// connect()/recv() beyond even AiPlayerbot.LLMGenerationTimeout) -> free
+// the bot immediately and hand the still-running future to
+// ParkAbandonedChatReplyFuture() instead of letting it block here. Every
+// path ends with chatReplyInFlight cleared -- there is no path that can
+// leave this bot permanently "busy".
+void PlayerbotAI::PollPendingChatReply()
+{
+    if (!chatReplyInFlight)
+        return;
+
+    std::future_status status;
+    try
+    {
+        status = pendingChatReplyFuture.wait_for(std::chrono::seconds(0));
+    }
+    catch (...)
+    {
+        // Should not happen in normal operation (this future is only ever
+        // touched while chatReplyInFlight is true, and always freshly
+        // assigned together with setting that flag) -- but never leave
+        // chatReplyInFlight stuck true over a future in a state we can't
+        // even query.
+        chatReplyInFlight = false;
+        pendingChatReplyStarted = 0;
+        return;
+    }
+
+    if (status == std::future_status::ready)
+    {
+        // 2026-09-19 [CHAT TIMING] -- TEMPORARY, see QueueChatResponse().
+        // Tick-thread's view of "completion": the future became ready
+        // sometime between the last poll and now, so this timestamp is an
+        // upper bound on the true completion time (poll granularity =
+        // however often UpdateAI() runs for this bot), not the exact
+        // moment GenerateResponsePackets() returned -- see the dedicated
+        // start/finish timestamps logged inside GenerateResponsePackets
+        // itself (PlayerbotChatAI.cpp) for the precise LLM-call duration.
+        sLog.outString("[CHAT TIMING] bot=%s stage=poll-ready t=%ld startedAt=%ld waitedMs=%ld",
+            bot ? bot->GetName() : "(null)", (long)time(0), (long)pendingChatReplyStarted,
+            pendingChatReplyStarted ? (long)(time(0) - pendingChatReplyStarted) * 1000 : -1L);
+
+        try
+        {
+            std::vector<std::pair<WorldPacket, uint32>> packets = pendingChatReplyFuture.get();
+
+            // Re-fetch the session fresh, right at delivery time, instead
+            // of caching a WorldSession* across the (possibly ~120s) wait
+            // -- the bot could have logged out/reconnected with a
+            // different session while this request was in flight.
+            if (bot && bot->IsInWorld())
+            {
+                if (WorldSession* session = bot->GetSession())
+                {
+                    for (auto& delayedPacket : packets)
+                    {
+                        // The per-packet stagger delay (delayedPacket.second,
+                        // ms) that the old detached SendDelayedPacket()
+                        // thread slept through between packets is
+                        // deliberately NOT slept through here -- sleeping
+                        // on this bot's own update tick would block it
+                        // exactly like the thing this fix removes. All
+                        // packets from one reply are queued back to back
+                        // instead; a multi-line reply arrives as one burst
+                        // rather than paced like typing.
+                        std::unique_ptr<WorldPacket> packetPtr(new WorldPacket(delayedPacket.first));
+                        session->QueuePacket(std::move(packetPtr));
+                    }
+                }
+
+                // 2026-09-19 [CHAT TIMING] -- TEMPORARY, see above.
+                sLog.outString("[CHAT TIMING] bot=%s stage=packet-send t=%ld packetCount=%zu sessionValid=%d",
+                    bot->GetName(), (long)time(0), packets.size(), bot->GetSession() ? 1 : 0);
+            }
+        }
+        catch (const std::exception& e)
+        {
+            // GenerateResponsePackets()/Generate() itself threw -- no
+            // packets to deliver, but the bot is freed below exactly like
+            // every other path. Previously swallowed with zero trace
+            // (Hans's live-test report: context/grounding built and
+            // dispatched, then complete silence, nothing in the logs) --
+            // now logged so a future silent-reply-loss case is diagnosable.
+            // Still no fallback reply and no other behavior change.
+            sLog.outError("[PlayerbotAI] PollPendingChatReply: chat-reply generation threw for bot %s: %s", bot ? bot->GetName() : "(null)", e.what());
+        }
+        catch (...)
+        {
+            // Same as above, for an exception type that isn't a
+            // std::exception (e.g. thrown directly as a non-exception
+            // value) -- still logged rather than silently dropped.
+            sLog.outError("[PlayerbotAI] PollPendingChatReply: chat-reply generation threw an unknown exception for bot %s", bot ? bot->GetName() : "(null)");
+        }
+
+        chatReplyInFlight = false;
+        pendingChatReplyStarted = 0;
+        return;
+    }
+
+    // Not ready yet. Defensive belt-and-suspenders bound, independent of
+    // whatever AiPlayerbot.LLMGenerationTimeout enforces inside Generate()
+    // itself -- a hung connect() before Generate() ever reaches its own
+    // timed recv() loop is not covered by that setting.
+    //
+    // Total-wait retune (2026-09-19, Hans's live-test feedback: replies
+    // still arrived ~76s after the user's message -- the 5-15s natural
+    // delay plus the old 45s LLMGenerationTimeout plus this bound's own
+    // extra +15s margin added up well past the ~45s he wants end to end).
+    // The separate +15s margin is removed here -- this bound now fires at
+    // exactly AiPlayerbot.LLMGenerationTimeout, the same instant Generate()
+    // itself should already have given up, rather than some time after it.
+    // A hung connect() is still caught (just without the extra grace
+    // period), and llmGenerationTimeout itself is now tuned down to 30s
+    // (see PlayerbotAIConfig.cpp) so natural delay (5-15s) + this bound
+    // (30s) adds up to ~35-45s end to end, matching what Hans asked for.
+    if (pendingChatReplyStarted && (time(0) - pendingChatReplyStarted) > sPlayerbotAIConfig.llmGenerationTimeout)
+    {
+        // 2026-09-19 [CHAT TIMING] -- TEMPORARY, see QueueChatResponse().
+        sLog.outString("[CHAT TIMING] bot=%s stage=timeout t=%ld startedAt=%ld waitedMs=%ld llmGenerationTimeout=%u",
+            bot ? bot->GetName() : "(null)", (long)time(0), (long)pendingChatReplyStarted,
+            (long)(time(0) - pendingChatReplyStarted) * 1000, sPlayerbotAIConfig.llmGenerationTimeout);
+
+        ParkAbandonedChatReplyFuture(std::move(pendingChatReplyFuture));
+        chatReplyInFlight = false;
+        pendingChatReplyStarted = 0;
+    }
+
+    // else: still working -- chatReplies stays completely untouched, try
+    // again next tick.
+}
+
 void PlayerbotAI::ReceiveDelayedPacket(futurePackets futPackets)
 {
     PacketHandlingHelper* handler = &botOutgoingPacketHandlers;
@@ -9735,7 +9938,34 @@ bool PlayerbotAI::HasPlayerRelation()
 void PlayerbotAI::QueueChatResponse(uint32 msgType, ObjectGuid guid1, ObjectGuid guid2, std::string message, std::string chanName, std::string name, bool noDelay)
 {
     std::scoped_lock lock(chatRepliesMutex);
-    chatReplies.push(ChatQueuedReply(msgType, guid1.GetCounter(), guid2.GetCounter(), message, chanName, name, time(0) + (noDelay ? 0 : urand(inCombat ? 15 : 10, inCombat ? 30 : 20))));
+
+    // Reply-delay retune #2 (2026-09-19, Hans): the artificial 5-15s
+    // non-combat "humanizing" delay from the previous pass (see git blame)
+    // is removed entirely -- bots may now reply as soon as the LLM call
+    // (dispatched once checkTime is reached, further down the pipeline)
+    // finishes, instead of first waiting out a fixed pre-LLM window.
+    // Combat's urand(15,30) delay is untouched (still out of scope, same
+    // as the previous pass). The small deterministic per-bot stagger
+    // (bot->GetGUIDLow() % 3, same idiom as before) is kept, narrowed to
+    // 0-2s per Hans's spec, purely so several bots replying to the very
+    // same broadcast don't dispatch in the exact same instant. FIFO
+    // ordering and the chatReplyInFlight single-flight gate elsewhere in
+    // this file are unchanged, and the LLM generation timeout
+    // (sPlayerbotAIConfig.llmGenerationTimeout, 30s) is unchanged.
+    uint32 baseDelay = inCombat ? urand(15, 30) : 0;
+    uint32 stagger = inCombat ? 0 : (bot->GetGUIDLow() % 3);
+    time_t checkTime = time(0) + (noDelay ? 0 : (baseDelay + stagger));
+    chatReplies.push(ChatQueuedReply(msgType, guid1.GetCounter(), guid2.GetCounter(), message, chanName, name, checkTime));
+
+    // 2026-09-19 [CHAT TIMING] -- TEMPORARY, no behavior change. Added at
+    // Hans's request to trace the full QueueChatResponse -> checkTime ->
+    // chatReplyInFlight-wait -> ChatReplyDo -> LLM start -> completion ->
+    // packet-send pipeline with real timestamps, specifically to find the
+    // pre-LLM delay ([LLM CONTEXT DIAG] itself sometimes appearing late).
+    // Remove this whole [CHAT TIMING] instrumentation (this file and
+    // PlayerbotChatAI.cpp) once the investigation is done.
+    sLog.outString("[CHAT TIMING] bot=%s stage=enqueue t=%ld checkTime=%ld delay=%u msg=%s",
+        bot ? bot->GetName() : "(null)", (long)time(0), (long)checkTime, baseDelay + stagger, message.c_str());
 }
 
 void PlayerbotAI::QueueChatContext(uint32 msgType, ObjectGuid guid1, std::string message, std::string chanName, std::string name)

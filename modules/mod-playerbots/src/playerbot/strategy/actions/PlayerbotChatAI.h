@@ -78,15 +78,42 @@ namespace ai
         // LLM's own reply becomes a real clickable link -- the LLM itself
         // never has to produce |Hitem:...|h control codes. Empty (default)
         // reproduces the exact previous behaviour: no linkification.
+        // `linkableQuestIds`: quest-link clickability -- the quest IDs
+        // PlayerbotQuestGrounding::BuildQuestContextBlock() already resolved
+        // as authoritative for this turn (ChatReplyDo()'s own
+        // linkableQuestIds, fed from that call's outLinkableQuestIds
+        // out-param). Covers both the primary grounded quest(s) AND every
+        // prerequisite/follow-up quest the same context block named --
+        // deliberately a broader set than the short-term follow-up cache's
+        // own resolvedQuestIds (primary quest(s) only), since a
+        // prerequisite/follow-up title is just as real/resolved data as the
+        // primary quest's own title, but must never be picked up by the
+        // cache as if it were itself the conversation subject. Applied the
+        // same way as itemQualifiers above, via
+        // ChatHelper::LinkifyQuestMentions(), so a plain-text mention of a
+        // quest whose ID is certainly known becomes a real clickable
+        // |Hquest:...|h link; a quest title with no resolved ID is left as
+        // plain text. Empty (default) reproduces the exact previous
+        // behaviour: no linkification.
         static delayedPackets GenerateResponsePackets(std::string json
-            , const WorldPacket chatTemplate, const WorldPacket emoteTemplate, const WorldPacket systemTemplate, const std::string startPattern, const std::string endPattern, const std::string deletePattern, const std::string splitPattern, bool debug = false, const std::string& fallbackText = std::string(), const std::set<std::string>& itemQualifiers = std::set<std::string>(), uint64 memPalaceBotGuid = 0, uint64 memPalaceSubjectGuid = 0, const std::string& memPalaceQuery = std::string(), bool memPalaceStoreExchange = false
+            , const WorldPacket chatTemplate, const WorldPacket emoteTemplate, const WorldPacket systemTemplate, const std::string startPattern, const std::string endPattern, const std::string deletePattern, const std::string splitPattern, bool debug = false, const std::string& fallbackText = std::string(), const std::set<std::string>& itemQualifiers = std::set<std::string>(), const std::set<uint32>& linkableQuestIds = std::set<uint32>(), uint64 memPalaceBotGuid = 0, uint64 memPalaceSubjectGuid = 0, const std::string& memPalaceQuery = std::string(), bool memPalaceStoreExchange = false
             // MemPalace self-reinforcement fix: value-only names (never a Player*/PlayerbotAI*)
             // so stored/injected memory text can name who said what, instead of the generic
             // "PLAYER"/"BOT" labels that let the bot's own past reply pass for independent
             // confirmation of a fact. Both default-empty so every existing caller keeps
             // compiling unchanged; GenerateResponsePackets() falls back to the old generic
             // labels when either is empty (see its body).
-            , const std::string& memPalaceSubjectName = std::string(), const std::string& memPalaceBotName = std::string());
+            , const std::string& memPalaceSubjectName = std::string(), const std::string& memPalaceBotName = std::string()
+            // 2026-09-19 [CHAT TIMING] -- TEMPORARY diagnostic-only, same
+            // value-only-name pattern as memPalaceBotName just above (never
+            // a Player*/PlayerbotAI*/WorldSession*): lets the LLM
+            // start/completion timestamps logged inside this function
+            // (PlayerbotChatAI.cpp) be attributed to a bot in the logs.
+            // Default-empty so every existing caller (RpgSubActions.cpp)
+            // keeps compiling unchanged; remove this parameter together
+            // with the rest of the [CHAT TIMING] instrumentation once the
+            // investigation is done.
+            , const std::string& diagBotName = std::string());
 
         static void ChatReplyDo(Player* bot, uint32 type, uint32 guid1, uint32 guid2, std::string msg, std::string chanName, std::string name);
         static void AppendPartyContextOnly(Player* bot, uint32 type, uint32 guid1, std::string msg, std::string chanName, std::string name);

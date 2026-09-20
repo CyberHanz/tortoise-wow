@@ -34,6 +34,7 @@
 #include "generic/ReturnStrategy.h"
 #include "generic/RpgStrategy.h"
 #include "generic/TravelStrategy.h"
+#include "generic/ComeToOnceStrategy.h"
 #include "generic/RTSCStrategy.h"
 #include "generic/DebugStrategy.h"
 #include "generic/BattlegroundStrategy.h"
@@ -107,6 +108,7 @@ namespace ai
             creators["chase jump"] = [](PlayerbotAI* ai) { return new ChaseJumpStrategy(ai); };
 			creators["travel"] = [](PlayerbotAI* ai) { return new TravelStrategy(ai); };
             creators["travel once"] = [](PlayerbotAI* ai) { return new TravelOnceStrategy(ai); };
+            creators["come to once"] = [](PlayerbotAI* ai) { return new ComeToOnceStrategy(ai); };
             creators["explore"] = [](PlayerbotAI* ai) { return new ExploreStrategy(ai); };
             creators["map"] = [](PlayerbotAI* ai) { return new MapStrategy(ai); };
             creators["map full"] = [](PlayerbotAI* ai) { return new MapFullStrategy(ai); };

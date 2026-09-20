@@ -820,7 +820,7 @@ bool PlayerbotAIConfig::Initialize()
     llmApiKey = config.GetStringDefault("AiPlayerbot.LLMApiKey", "");    
     llmApiJson = config.GetStringDefault("AiPlayerbot.LLMApiJson", "{ \"max_length\": 100, \"prompt\": \"[<pre prompt>]<context> <prompt> <post prompt>\"}");
     llmContextLength = config.GetIntDefault("AiPlayerbot.LLMContextLength", 4096);
-    llmGenerationTimeout = config.GetIntDefault("AiPlayerbot.LLMGenerationTimeout", 600);
+    llmGenerationTimeout = config.GetIntDefault("AiPlayerbot.LLMGenerationTimeout", 30);
     llmMaxSimultaniousGenerations = config.GetIntDefault("AiPlayerbot.LLMMaxSimultaniousGenerations", 100);
 
     // MemPalace episodic/semantic conversation memory.

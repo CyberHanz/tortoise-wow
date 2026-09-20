@@ -98,19 +98,6 @@ bool OpenLootAction::isUseful()
 
 bool OpenLootAction::Execute(Event& event)
 {
-    // TEMPORARY DIAGNOSTIC (eat/drink loot-response investigation, 2026-09-18):
-    // log every actual invocation of this action, with the current internal
-    // update delay and how long ago the bot last ate/drank, to check whether
-    // eating/drinking is preventing OpenLootAction from running at all
-    // (as opposed to running but not sending CMSG_LOOT). Read-only; no
-    // behavior change.
-    {
-        time_t lastEatDrink = ai->GetLastEatOrDrinkTime();
-        long secsSinceEatDrink = lastEatDrink ? (long)(time(nullptr) - lastEatDrink) : -1;
-        sLog.outError("[BOT LOOT EXEC DIAG] %s: OpenLootAction::Execute begin aiInternalUpdateDelay=%u secsSinceLastEatOrDrink=%ld",
-            bot->GetName(), ai->GetAIInternalUpdateDelay(), secsSinceEatDrink);
-    }
-
     LootObject lootObject = AI_VALUE(LootObject, "loot target");
     bool result = DoLoot(lootObject);
     if (result)
@@ -138,13 +125,6 @@ bool OpenLootAction::DoLoot(LootObject& lootObject)
     // the bot is truly standing on the corpse, then it loots.
     if (creature && !creature->IsWithinDistInMap(bot, bot->GetMaxLootDistance(creature), true, SizeFactor::None))
     {
-        // TEMPORARY DIAGNOSTIC addition (unlooted-corpse investigation): dist3d
-        // added alongside the pre-existing dist2d/maxLoot fields, same raw
-        // (non-bounding-radius-adjusted) 3D distance the gate above actually
-        // tests. Remove the dist3d field/argument once the live trace is
-        // complete; the rest of this log line predates this investigation.
-        sLog.outError("[BOT LOOT MOVE DIAG] %s: OpenLoot not in 3D loot range (dist2d=%.1f dist3d=%.1f maxLoot=%.1f) guid=%lu opened=0 cleared=0, keep approaching",
-            bot->GetName(), sServerFacade.GetDistance2d(bot, creature), bot->GetDistance(creature, SizeFactor::None), bot->GetMaxLootDistance(creature), lootObject.guid.GetRawValue());
         return false;
     }
 
@@ -155,11 +135,6 @@ bool OpenLootAction::DoLoot(LootObject& lootObject)
     // bot kneel/abort on a non-corpse. Same predicate LootObjectStack::Refresh uses.
     if (creature && sServerFacade.GetDeathState(creature) != CORPSE)
     {
-        // TEMPORARY DIAGNOSTIC (unlooted-corpse investigation): this branch returns false
-        // but still clears "loot target"/"available loot" itself -- the one false-return
-        // exit that clears despite returning false.
-        sLog.outError("[BOT LOOT MOVE DIAG] %s: DoLoot guid=%lu reason=not-fresh-corpse(deathstate=%d) opened=0 cleared=1",
-            bot->GetName(), lootObject.guid.GetRawValue(), (int)sServerFacade.GetDeathState(creature));
         AI_VALUE(LootObjectStack*, "available loot")->Remove(lootObject.guid);
         RESET_AI_VALUE(LootObject, "loot target");
         return false;
@@ -180,11 +155,6 @@ bool OpenLootAction::DoLoot(LootObject& lootObject)
     {
         if (!lootObject.IsLootPossible(bot)) //Clear loot if bot can't loot it.
         {
-            // TEMPORARY DIAGNOSTIC: returns true here with NO CMSG_LOOT ever sent --
-            // OpenLootAction::Execute() will still remove this guid from "available loot"
-            // and clear "loot target" because it only checks the true/false return value.
-            sLog.outError("[BOT LOOT MOVE DIAG] %s: DoLoot guid=%lu reason=IsLootPossible-false(lootable,non-skinnable) opened=0 cleared=1(by caller, no CMSG_LOOT sent)",
-                bot->GetName(), lootObject.guid.GetRawValue());
             return true;
         }
 
@@ -192,13 +162,6 @@ bool OpenLootAction::DoLoot(LootObject& lootObject)
             bot->GetName(), lootObject.guid.GetRawValue(),
             creature->IsAlive() ? 1 : 0, creature->IsTappedBy(bot) ? 1 : 0,
             sServerFacade.GetDistance2d(bot, creature), bot->GetMaxLootDistance(creature));
-
-        // TEMPORARY DIAGNOSTIC: opened=1 here means CMSG_LOOT was actually sent, but
-        // cleared=1 happens immediately in the caller (OpenLootAction::Execute) on this
-        // return, BEFORE the server has replied with loot contents -- compare timing
-        // against any later "StoreLoot REJECTED" line for the same guid.
-        sLog.outError("[BOT LOOT MOVE DIAG] %s: DoLoot guid=%lu reason=sending-CMSG_LOOT opened=1 cleared=1(by caller, before server response) lootDelay=%u",
-            bot->GetName(), lootObject.guid.GetRawValue(), sPlayerbotAIConfig.lootDelay);
 
         WorldPacket packet(CMSG_LOOT, 8);
         packet << lootObject.guid;
@@ -228,15 +191,6 @@ bool OpenLootAction::DoLoot(LootObject& lootObject)
         // and let LootObjectStack::Refresh() qualify it again properly.
         if (uint32(lootObject.skillId) != uint32(skill))
         {
-            sLog.outError(
-                "[BOT LOOT MOVE DIAG] %s: DoLoot guid=%lu "
-                "reason=stale-skill-classification lootSkill=%u creatureSkill=%u "
-                "reqSkillValue=%u opened=0 cleared=1(loot target only, kept in available loot)",
-                bot->GetName(),
-                lootObject.guid.GetRawValue(),
-                uint32(lootObject.skillId),
-                uint32(skill),
-                lootObject.reqSkillValue);
             // Returning true here would make OpenLootAction::Execute() remove this guid
             // from "available loot" (it removes on ANY true, no matter which branch),
             // and nothing would ever add it back -- the corpse's skinning target would
@@ -255,26 +209,14 @@ bool OpenLootAction::DoLoot(LootObject& lootObject)
         // since this target was added to the loot stack.
         if (!lootObject.IsLootPossible(bot))
         {
-            sLog.outError(
-                "[BOT LOOT MOVE DIAG] %s: DoLoot guid=%lu "
-                "reason=gather-target-no-longer-possible skill=%u reqSkillValue=%u "
-                "opened=0 cleared=1(by caller)",
-                bot->GetName(),
-                lootObject.guid.GetRawValue(),
-                uint32(skill),
-                lootObject.reqSkillValue);
             return true;
         }
 
         if (!CanOpenLock(skill, lootObject.reqSkillValue))
         {
-            sLog.outError("[BOT LOOT MOVE DIAG] %s: DoLoot guid=%lu reason=CanOpenLock-false skill=%u reqSkillValue=%u opened=0 cleared=0",
-                bot->GetName(), lootObject.guid.GetRawValue(), skill, lootObject.reqSkillValue);
             return false;
         }
 
-        // TEMPORARY DIAGNOSTIC: restructured only to capture the cast result for logging
-        // before returning -- return value for every case is identical to before.
         bool casted = false;
         switch (skill)
         {
@@ -290,29 +232,12 @@ bool OpenLootAction::DoLoot(LootObject& lootObject)
         default:
         {
             bool hasSkinning = ai->HasSkill(SKILL_SKINNING);
-            uint32 skinValue = bot->GetSkillValue(SKILL_SKINNING);
-            bool hasSpell8613 = bot->HasSpell(SKINNING);
-            bool hasKnife = bot->HasItemCount(7005, 1);
-            bool lootPossibleBefore = lootObject.IsLootPossible(bot);
-
-            SpellCastResult checkResult = SPELL_CAST_OK;
-            bool canCast = hasSkinning
-                ? ai->CanCastSpell(
-                    SKINNING, creature, 0, false, nullptr,
-                    false, false, false, &checkResult)
-                : false;
-
             bool moving = sServerFacade.isMoving(bot);
-            bool stopped = bot->IsStopped();
-            bool standing = bot->IsStandState();
 
             // Skinning cannot reliably start while the bot is still moving.
             // Stop first and keep the loot target; retry on the next AI tick.
             if (moving)
             {
-                sLog.outError(
-                    "[BOT SKIN STOP] %s: guid=%lu moving=1 -- stopping before skin cast, target retained",
-                    bot->GetName(), lootObject.guid.GetRawValue());
                 ai->StopMoving();
                 casted = false;
             }
@@ -321,80 +246,22 @@ bool OpenLootAction::DoLoot(LootObject& lootObject)
                 casted = hasSkinning ? ai->CastSpell(SKINNING, creature) : false;
             }
 
-            sLog.outError(
-                "[BOT SKIN DIAG] %s: guid=%lu "
-                "hasSkill=%d hasSpell8613=%d skillValue=%u reqSkill=%u "
-                "knife=%d lootPossible=%d canCast=%d checkResult=%u "
-                "moving=%d stopped=%d standing=%d dist2d=%.2f castResult=%d",
-                bot->GetName(),
-                lootObject.guid.GetRawValue(),
-                hasSkinning ? 1 : 0,
-                hasSpell8613 ? 1 : 0,
-                skinValue,
-                lootObject.reqSkillValue,
-                hasKnife ? 1 : 0,
-                lootPossibleBefore ? 1 : 0,
-                canCast ? 1 : 0,
-                (uint32)checkResult,
-                moving ? 1 : 0,
-                stopped ? 1 : 0,
-                standing ? 1 : 0,
-                sServerFacade.GetDistance2d(bot, creature),
-                casted ? 1 : 0);
-
             break;
         }
         }
 
-        // castResult=1 means DoLoot returns true here, which makes OpenLootAction::Execute()
-        // immediately drop this guid from "available loot" and clear "loot target" on cast
-        // *initiation*, not on the gather/skin actually completing.
-        sLog.outError("[BOT LOOT MOVE DIAG] %s: DoLoot guid=%lu reason=skill-gather skill=%u castResult=%d opened=0 cleared=%d(by caller if castResult=1)",
-            bot->GetName(), lootObject.guid.GetRawValue(), skill, casted ? 1 : 0, casted ? 1 : 0);
         return casted;
     }
 
     GameObject* go = ai->GetGameObject(lootObject.guid);
-    // TEMPORARY DIAGNOSTIC (unlooted-corpse investigation): every branch above this point
-    // that found a non-null Creature returns unconditionally, so reaching here means
-    // ai->GetCreature(lootObject.guid) was null -- this proves/disproves whether the live
-    // loot targets driving repeated "open loot" selections are actually GameObjects (or an
-    // unresolvable guid), which is the one section of DoLoot with no diagnostics yet.
-    sLog.outError("[BOT LOOT MOVE DIAG] %s: DoLoot guid=%lu reason=reached-GO-branch(creature=null) go=%d opened=0 cleared=0",
-        bot->GetName(), lootObject.guid.GetRawValue(), go ? 1 : 0);
-
-    // TEMPORARY DIAGNOSTIC (Hans, stuck-loot investigation, 2026-09-18): pin down
-    // exactly which of the four false-return exits in this GO-branch is actually
-    // hit live, now that go=1 is confirmed to mean a real, resolvable GameObject
-    // (see the "reached-GO-branch" line above) rather than a vanished object.
-    // Purely additive -- every branch below still returns exactly what it did
-    // before; this only logs immediately before an existing false-return.
-    auto logGoExit = [&](char exitCode, uint32 openingSpellId)
-    {
-        sLog.outError(
-            "[BOT LOOT GO EXIT DIAG] %s: guid=%lu entry=%u exit=%c "
-            "distance=%.2f isInUse=%d goState=%d isSpawned=%d skillId=%u openingSpellId=%u",
-            bot->GetName(),
-            lootObject.guid.GetRawValue(),
-            lootObject.guid.GetEntry(),
-            exitCode,
-            go ? sServerFacade.GetDistance2d(bot, go) : -1.0f,
-            go ? (go->IsInUse() ? 1 : 0) : -1,
-            go ? (int)go->GetGoState() : -1,
-            go ? (sServerFacade.isSpawned(go) ? 1 : 0) : -1,
-            uint32(lootObject.skillId),
-            openingSpellId);
-    };
 
     if (go && sServerFacade.GetDistance2d(bot, go) > INTERACTION_DISTANCE)
     {
-        logGoExit('A', 0);
         return false;
     }
 
     if (go && (go->IsInUse() || go->GetGoState() == GO_STATE_ACTIVE))
     {
-        logGoExit('B', 0);
         return false;
     }
 
@@ -402,8 +269,6 @@ bool OpenLootAction::DoLoot(LootObject& lootObject)
     {
         bool hasMining = ai->HasSkill(SKILL_MINING);
         bool casted = hasMining ? ai->CastSpell(MINING, bot) : false;
-        if (!casted)
-            logGoExit('C', 0);
         return casted;
     }
 
@@ -424,8 +289,6 @@ bool OpenLootAction::DoLoot(LootObject& lootObject)
         {
             bool hasHerbalism = ai->HasSkill(SKILL_HERBALISM);
             bool casted = hasHerbalism ? ai->CastSpell(HERB_GATHERING, bot) : false;
-            if (!casted)
-                logGoExit('C', 0);
             return casted;
         }
     }
@@ -434,7 +297,6 @@ bool OpenLootAction::DoLoot(LootObject& lootObject)
     if (!spellId)
     {
         sLog.outDebug("[BOT LOOT] %s: GO no opening spell, abort", bot->GetName());
-        logGoExit('D', spellId);
         return false;
     }
 
@@ -573,20 +435,7 @@ bool StoreLootAction::Execute(Event& event)
         // Not a loot response but a loot ERROR packet from Player::SendLootError:
         // [guid][uint8 loot_type=0][uint8 errorCode]. A real loot response (even an empty
         // one) always carries the gold + item-count block, so size <= 10 means the server
-        // rejected the loot. Decode the trailing error byte so the rejection isn't a mystery.
-        uint8 lootError = 0;
-        if (p.rpos() < p.size())
-            p >> lootError;
-
-        const char* errName =
-            lootError == 0 ? "DIDNT_KILL/no-permission" :
-            lootError == 4 ? "TOO_FAR" : "other";
-        // TEMPORARY DIAGNOSTIC: if the CMSG_LOOT-send at DoLoot already logged
-        // cleared=1(by caller), "loot target"/"available loot" for this guid were almost
-        // certainly already cleared before this rejection arrived -- this line lets you
-        // confirm the request/response race directly from timestamps.
-        sLog.outError("[BOT LOOT MOVE DIAG] %s: StoreLoot REJECTED guid=%lu error=%u (%s) opened=0 cleared=1",
-            bot->GetName(), guid.GetRawValue(), lootError, errName);
+        // rejected the loot.
 
         // Drop the corpse so the bot stops retrying a loot the server won't grant.
         AI_VALUE(LootObjectStack*, "available loot")->Remove(guid);
@@ -603,8 +452,6 @@ bool StoreLootAction::Execute(Event& event)
 
     if (!loot)
     {
-        sLog.outError("[BOT LOOT MOVE DIAG] %s: StoreLoot guid=%lu GetLoot returned null, releasing to avoid crouch loop opened=1 cleared=1",
-            bot->GetName(), guid.GetRawValue());
         // Release the corpse so the bot stops the loot (kneel) animation instead of staying
         // crouched forever, and drop it from the loot stack so it isn't retried next tick.
         WorldPacket release(CMSG_LOOT_RELEASE, 8);
@@ -648,15 +495,11 @@ bool StoreLootAction::Execute(Event& event)
 #endif
             )
 		{
-			sLog.outError("[BOT LOOT MOVE DIAG] %s: StoreLoot guid=%lu skip item=%u index=%u (loot slot_type=%u, not normal/owner)",
-				bot->GetName(), guid.GetRawValue(), itemid, itemindex, lootslot_type);
 			continue;
 		}
 
         if (loot_type != LOOT_SKINNING && !IsLootAllowed(itemQualifier, ai))
         {
-            sLog.outError("[BOT LOOT MOVE DIAG] %s: StoreLoot guid=%lu skip item=%u index=%u (IsLootAllowed=false)",
-                bot->GetName(), guid.GetRawValue(), itemid, itemindex);
             continue;
         }
 
@@ -822,8 +665,6 @@ bool StoreLootAction::Execute(Event& event)
         ItemPrototype const *proto = sItemStorage.LookupEntry<ItemPrototype>(itemid);
         if (!proto)
         {
-            sLog.outError("[BOT LOOT MOVE DIAG] %s: StoreLoot guid=%lu skip item=%u index=%u (ItemPrototype lookup failed)",
-                bot->GetName(), guid.GetRawValue(), itemid, itemindex);
             continue;
         }
 
@@ -843,45 +684,6 @@ bool StoreLootAction::Execute(Event& event)
 
         if (!lootItem)
         {
-            uint32 botGuidLow = bot->GetGUIDLow();
-
-            QuestItemMap const& questMap = loot->GetPlayerQuestItems();
-            QuestItemMap const& ffaMap = loot->GetPlayerFFAItems();
-            QuestItemMap const& condMap = loot->GetPlayerNonQuestNonFFAConditionalItems();
-
-            size_t questSlots = 0;
-            size_t ffaSlots = 0;
-            size_t condSlots = 0;
-
-            QuestItemMap::const_iterator qitr = questMap.find(botGuidLow);
-            if (qitr != questMap.end() && qitr->second)
-                questSlots = qitr->second->size();
-
-            QuestItemMap::const_iterator fitr = ffaMap.find(botGuidLow);
-            if (fitr != ffaMap.end() && fitr->second)
-                ffaSlots = fitr->second->size();
-
-            QuestItemMap::const_iterator citr = condMap.find(botGuidLow);
-            if (citr != condMap.end() && citr->second)
-                condSlots = citr->second->size();
-
-            sLog.outError(
-                "[BOT LOOT MAP DIAG] %s: guid=%lu item=%u index=%u botGuidLow=%u "
-                "items.size=%zu questMap=%zu questSlots=%zu "
-                "ffaMap=%zu ffaSlots=%zu condMap=%zu condSlots=%zu",
-                bot->GetName(),
-                guid.GetRawValue(),
-                itemid,
-                itemindex,
-                botGuidLow,
-                loot->items.size(),
-                questMap.size(),
-                questSlots,
-                ffaMap.size(),
-                ffaSlots,
-                condMap.size(),
-                condSlots);
-
             continue;
         }
 
@@ -897,18 +699,6 @@ bool StoreLootAction::Execute(Event& event)
 
         if (noRight)
         {
-            sLog.outError(
-                "[BOT LOOT MOVE DIAG] %s: StoreLoot guid=%lu skip item=%u index=%u "
-                "(no right: blocked=%u is_looted=%d freeforall=%d "
-                "AllowedForPlayer=%d qitem=%d ffaitem=%d conditem=%d)",
-                bot->GetName(), guid.GetRawValue(), itemid, itemindex,
-                lootItem->is_blocked ? 1 : 0,
-                lootItem->is_looted ? 1 : 0,
-                lootItem->freeforall ? 1 : 0,
-                diagAllowedForPlayer ? 1 : 0,
-                qitem ? 1 : 0,
-                ffaitem ? 1 : 0,
-                conditem ? 1 : 0);
             continue;
         }
 
@@ -941,21 +731,9 @@ bool StoreLootAction::Execute(Event& event)
         BroadcastHelper::BroadcastLootingItem(ai, bot, proto, itemQualifier);
     }
 
-    // TEMPORARY DIAGNOSTIC: items offered by the server but 0 taken -- everything got
-    // skipped (see per-item skip reasons logged above), yet the corpse is still about to
-    // be dropped from "available loot" below as if it were looted.
-    if (items > 0 && itemsTaken == 0)
-    {
-        sLog.outError("[BOT LOOT MOVE DIAG] %s: StoreLoot guid=%lu items_offered=%u items_taken=0 (all skipped, see reasons above) cleared=1",
-            bot->GetName(), guid.GetRawValue(), items);
-    }
-
     AI_VALUE(LootObjectStack*, "available loot")->Remove(guid);
     RESET_AI_VALUE(LootObject, "loot target");
     RESET_AI_VALUE2(bool, "should loot object", std::to_string(guid.GetRawValue()));
-
-    sLog.outError("[BOT LOOT MOVE DIAG] %s: StoreLoot guid=%lu items_taken=%u gold=%u opened=1 cleared=1, release sent",
-        bot->GetName(), guid.GetRawValue(), itemsTaken, gold);
 
     // release loot
     WorldPacket packet(CMSG_LOOT_RELEASE, 8);

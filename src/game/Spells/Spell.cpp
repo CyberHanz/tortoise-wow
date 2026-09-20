@@ -6297,14 +6297,6 @@ SpellCastResult Spell::CheckCast(bool strict)
                     }
                     else
                     */
-                    // TEMPORARY DIAGNOSTIC (Hans, stuck-loot investigation, 2026-09-18):
-                    // one line, real players only, fired exactly here -- the
-                    // "corpse not fully looted yet" refusal -- and nowhere else
-                    // (not the separate IsSkinnableBy()/tap refusal above). The
-                    // bot-vs-real-player filter lives in the hook itself so this
-                    // core file stays free of any playerbot-module dependency.
-                    extern void BotActionLog_LogSkinNotLooted(Player* player, Creature* creature);
-                    BotActionLog_LogSkinNotLooted(static_cast<Player*>(m_caster), creature);
                     return SPELL_FAILED_TARGET_NOT_LOOTED;
                 }
 

@@ -988,34 +988,6 @@ void Creature::Update(uint32 update_diff, uint32 diff)
                     // Reset after 24 secs
                     if (leash || (m_TargetNotReachableTimer > 24000))
                     {
-                        Unit* victim = GetVictim();
-
-                        if (victim && victim->IsPlayer())
-                        {
-                            sLog.outError(
-                                "[MOB EVADE PLAYER DIAG] mob=%s entry=%u guid=%lu reason=%s "
-                                "unreachableTimer=%u leashDistance=%.2f "
-                                "mobPos=(%.2f,%.2f,%.2f) "
-                                "victim=%s victimGuid=%lu victimPos=(%.2f,%.2f,%.2f) "
-                                "dist=%.2f dz=%.2f los=%u meleeReach=%u pathReachable=%u motion=%u",
-                                GetName(),
-                                GetEntry(),
-                                GetObjectGuid().GetRawValue(),
-                                leash ? "leash" : "unreachable",
-                                m_TargetNotReachableTimer,
-                                m_leashDistance,
-                                GetPositionX(), GetPositionY(), GetPositionZ(),
-                                victim->GetName(),
-                                victim->GetObjectGuid().GetRawValue(),
-                                victim->GetPositionX(), victim->GetPositionY(), victim->GetPositionZ(),
-                                GetDistance(victim),
-                                victim->GetPositionZ() - GetPositionZ(),
-                                uint32(IsWithinLOSInMap(victim)),
-                                uint32(CanReachWithMeleeAutoAttack(victim)),
-                                !i_motionMaster.empty() ? uint32(i_motionMaster.GetCurrent()->IsReachable()) : 0,
-                                uint32(GetMotionMaster()->GetCurrentMovementGeneratorType()));
-                        }
-
                         AI()->EnterEvadeMode();
                     }
                     else if (!IsEvadeBecauseTargetNotReachable())

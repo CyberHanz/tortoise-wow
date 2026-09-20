@@ -8,6 +8,7 @@
 #include "LootRollAction.h"
 #include "StayActions.h"
 #include "FollowActions.h"
+#include "ComeToPlayerAction.h"
 #include "ChangeStrategyAction.h"
 #include "ChooseTargetActions.h"
 #include "SuggestWhatToDoAction.h"
@@ -139,6 +140,7 @@ namespace ai
             creators["follow"] = [](PlayerbotAI* ai) { return new FollowAction(ai); };
             creators["stop follow"] = [](PlayerbotAI* ai) { return new StopFollowAction(ai); };
             creators["flee to master"] = [](PlayerbotAI* ai) { return new FleeToMasterAction(ai); };
+            creators["come to player"] = [](PlayerbotAI* ai) { return new ComeToPlayerAction(ai); };
             creators["runaway"] = [](PlayerbotAI* ai) { return new RunAwayAction(ai); };
             creators["stay"] = [](PlayerbotAI* ai) { return new StayAction(ai); };
             creators["sit"] = [](PlayerbotAI* ai) { return new SitAction(ai); };
