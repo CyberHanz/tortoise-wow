@@ -389,14 +389,19 @@ private:
     // (ready/still-running/timed-out handling, exception safety, and why a
     // WorldSession* is deliberately never cached across the wait).
     void PollPendingChatReply();
+    void RefreshPlayerDirectedReplyWake();
 public:
     static std::string BotStateToString(BotState state);
     std::string GetDefaultMovementStrategy();
     void EnsureDefaultMovementStrategy(Player* requester = nullptr);
 	std::string HandleRemoteCommand(std::string command);
     void HandleCommand(uint32 type, const std::string& text, Player& fromPlayer, const uint32 lang = LANG_UNIVERSAL);
-    void QueueChatResponse(uint32 msgType, ObjectGuid guid1, ObjectGuid guid2, std::string message, std::string chanName, std::string name, bool noDelay = false);
+    void QueueChatResponse(uint32 msgType, ObjectGuid guid1, ObjectGuid guid2, std::string message, std::string chanName, std::string name, bool noDelay = false, bool playerDirected = false);
     void QueueChatContext(uint32 msgType, ObjectGuid guid1, std::string message, std::string chanName, std::string name);
+    // True while a real-player reply is queued or a player-directed LLM
+    // reply is in flight. Ambient bot-to-bot chatReplyInFlight is excluded.
+    // Read from IsUpdateCritical/IsAIUpdateDue on the map owner thread.
+    bool HasPlayerDirectedWake() const;
 	void HandleBotOutgoingPacket(const WorldPacket& packet);
     uint32 GetTransitionGeneration() const { return transitionGeneration.load(std::memory_order_acquire); }
     bool IsTransitionContextCurrent(uint32 generation, uint32 mapId, uint32 instanceId) const;
@@ -845,8 +850,10 @@ public:
     // pendingChatReplyStarted = time(0), and sets chatReplyInFlight = true.
     // Call this only once immediately after a successful std::async
     // dispatch; PollPendingChatReply() is the sole reader/clearer of this
-    // state afterwards.
-    void StartPendingChatReply(std::future<std::vector<std::pair<WorldPacket, uint32>>> future);
+    // state afterwards. playerDirected is the dispatched ChatQueuedReply's
+    // m_playerDirected: it drives playerDirectedChatReplyInFlight, not the
+    // generic chatReplyInFlight single-flight gate.
+    void StartPendingChatReply(std::future<std::vector<std::pair<WorldPacket, uint32>>> future, bool playerDirected = false);
 
     float GetLevelFloat() const;
 
@@ -909,7 +916,14 @@ protected:
     // completion time instead of caching it across the (possibly ~120s)
     // wait, per Hans's review (a cached raw session pointer could go stale
     // if the bot logs out/reconnects while a reply is still in flight).
-    bool chatReplyInFlight = false;
+    std::atomic<bool> chatReplyInFlight{false};
+    // Set only after a real-player ChatQueuedReply is already in chatReplies.
+    // Cleared at UpdateAI exit by store(false) then re-scan under the mutex.
+    std::atomic<bool> playerDirectedReplyWake{false};
+    // True only while the in-flight std::async reply was dispatched from a
+    // player-directed ChatQueuedReply. Ambient bot-to-bot LLM uses
+    // chatReplyInFlight without this flag, so it cannot make the bot critical.
+    std::atomic<bool> playerDirectedChatReplyInFlight{false};
     std::future<std::vector<std::pair<WorldPacket, uint32>>> pendingChatReplyFuture;
     time_t pendingChatReplyStarted = 0;
 

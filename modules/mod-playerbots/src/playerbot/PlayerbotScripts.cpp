@@ -258,6 +258,9 @@ class PlayerbotPlayerScript : public PlayerScript
             if (!ai)
                 return false;
 
+            if (const_cast<Player*>(player)->GetGroupInvite() || ai->HasPlayerDirectedWake())
+                return true;
+
             float const playerInterestRange = WorldPosition(const_cast<Player*>(player)).getVisibilityDistance() +
                 sPlayerbotAIConfig.reactDistance;
             if (ai->HasPendingTransition() || ai->HasRealPlayerMaster() || ai->HasPlayerNearby(playerInterestRange))
@@ -302,6 +305,8 @@ class PlayerbotPlayerScript : public PlayerScript
                 // Consume elapsed time here only when no AI call will run.
                 // Due work leaves the remaining delay for UpdateAI to consume.
                 if (ai->HasPendingTransition() || ai->GetAIInternalUpdateDelay() <= diff)
+                    return true;
+                if (player->GetGroupInvite() || ai->HasPlayerDirectedWake())
                     return true;
                 ai->AdvanceMinimalUpdateDelay(diff);
                 return false;

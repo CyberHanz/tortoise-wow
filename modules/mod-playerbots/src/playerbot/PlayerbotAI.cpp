@@ -299,11 +299,14 @@ PlayerbotAI::~PlayerbotAI()
     // destructor would otherwise run at the end of this destructor -- see
     // ParkAbandonedChatReplyFuture() above for why a still-in-flight future
     // cannot simply be left to destruct in place here.
-    if (chatReplyInFlight)
+    if (chatReplyInFlight.load(std::memory_order_acquire))
     {
         ParkAbandonedChatReplyFuture(std::move(pendingChatReplyFuture));
-        chatReplyInFlight = false;
+        chatReplyInFlight.store(false, std::memory_order_release);
+        playerDirectedChatReplyInFlight.store(false, std::memory_order_release);
     }
+    else
+        playerDirectedChatReplyInFlight.store(false, std::memory_order_release);
 
     // Unregister first, before any other teardown below -- covers every
     // deletion path uniformly (RemoveBotAI() in HostHooks.cpp, and
@@ -441,6 +444,13 @@ void PlayerbotAI::UpdateAI(uint32 elapsed, bool minimal)
     std::unique_lock<std::mutex> updateLock(updateExecutionMutex, std::try_to_lock);
     if (!updateLock.owns_lock()) return;
     RevalidateMasterPointer();
+
+    // Player-directed wake (real-player reply / in-flight LLM / group invite)
+    // must clear the internal delay before CanUpdateAIInternal() below so
+    // Handle()/chat dispatch run on this same UpdateAI call, not the next
+    // due slot. PollPendingChatReply stays above that gate regardless.
+    if (HasPlayerDirectedWake() || (bot && bot->GetGroupInvite()))
+        ResetAIInternalUpdateDelay();
 
     // Single-flight chat-reply pipeline (2026-09-19 fix): polled here,
     // before the AllowActivity()/aiInternalUpdateDelay/CanUpdateAIInternal()
@@ -883,6 +893,7 @@ void PlayerbotAI::UpdateAI(uint32 elapsed, bool minimal)
             // Cancel the update if the new delay increased
             if (!CanUpdateAIInternal())
             {
+                RefreshPlayerDirectedReplyWake();
                 return;
             }
         }
@@ -901,6 +912,7 @@ void PlayerbotAI::UpdateAI(uint32 elapsed, bool minimal)
         SC_PHASE("UpdateAI.YieldAIInternalThread", bot ? bot->GetName() : "(null)");
         YieldAIInternalThread(min);
     }
+    RefreshPlayerDirectedReplyWake();
     SC_PHASE("UpdateAI.exit", bot ? bot->GetName() : "(null)");
 }
 
@@ -1577,7 +1589,7 @@ void PlayerbotAI::UpdateAIInternal(uint32 elapsed, bool minimal)
     // ChatReplyDo() per tick, and the loop stops the instant that
     // happens.
     std::list<ChatQueuedReply> delayedResponses;
-    if (!chatReplyInFlight)
+    if (!chatReplyInFlight.load(std::memory_order_acquire))
     {
         std::scoped_lock lock(chatRepliesMutex);
         while (!chatReplies.empty())
@@ -1616,8 +1628,8 @@ void PlayerbotAI::UpdateAIInternal(uint32 elapsed, bool minimal)
                     bot ? bot->GetName() : "(null)", (long)time(0), (long)checkTime, (long)(time(0) - checkTime) * 1000, holder.m_msg.c_str());
 
                 chatReplies.pop();
-                ChatReplyAction::ChatReplyDo(bot, holder.m_type, holder.m_guid1, holder.m_guid2, holder.m_msg, holder.m_chanName, holder.m_name);
-                if (chatReplyInFlight)
+                ChatReplyAction::ChatReplyDo(bot, holder.m_type, holder.m_guid1, holder.m_guid2, holder.m_msg, holder.m_chanName, holder.m_name, holder.m_playerDirected);
+                if (chatReplyInFlight.load(std::memory_order_acquire))
                     break;
                 continue;
             }
@@ -2483,7 +2495,7 @@ void PlayerbotAI::HandleBotOutgoingPacket(const WorldPacket& packet)
                                 }
 
                                 MANGOS_ASSERT(!message.empty());
-                                QueueChatResponse(msgtype, guid1, guildAddressedGuid, message, chanName, name, isAiChat);
+                                QueueChatResponse(msgtype, guid1, guildAddressedGuid, message, chanName, name, isAiChat, true);
                                 GetAiObjectContext()->GetValue<time_t>("last said", "chat")->Set(time(0) + urand(5, 25));
                                 return;
                             }
@@ -2717,7 +2729,7 @@ void PlayerbotAI::HandleBotOutgoingPacket(const WorldPacket& packet)
                 MANGOS_ASSERT(!message.empty());
                 QueueChatResponse(msgtype, guid1,
                     wonInterjection ? addressedGuid : ObjectGuid(),
-                    message, chanName, name, isAiChat);
+                    message, chanName, name, isAiChat, !isFromFreeBot);
                 GetAiObjectContext()->GetValue<time_t>("last said", "chat")->Set(time(0) + urand(5, 25));
 
                 return;
@@ -9093,11 +9105,12 @@ void PlayerbotAI::SendDelayedPacket(WorldSession* session, futurePackets futPack
 // fields stay protected, and this is the one public entry point that
 // mutates them together, consistently, in the right order. Call exactly
 // once, immediately after a successful std::async dispatch.
-void PlayerbotAI::StartPendingChatReply(std::future<std::vector<std::pair<WorldPacket, uint32>>> future)
+void PlayerbotAI::StartPendingChatReply(std::future<std::vector<std::pair<WorldPacket, uint32>>> future, bool playerDirected)
 {
     pendingChatReplyFuture = std::move(future);
     pendingChatReplyStarted = time(0);
-    chatReplyInFlight = true;
+    chatReplyInFlight.store(true, std::memory_order_release);
+    playerDirectedChatReplyInFlight.store(playerDirected, std::memory_order_release);
 }
 
 // Single-flight chat-reply pipeline (2026-09-19 fix, Hans's queue/async
@@ -9128,8 +9141,11 @@ void PlayerbotAI::StartPendingChatReply(std::future<std::vector<std::pair<WorldP
 // leave this bot permanently "busy".
 void PlayerbotAI::PollPendingChatReply()
 {
-    if (!chatReplyInFlight)
+    if (!chatReplyInFlight.load(std::memory_order_acquire))
+    {
+        playerDirectedChatReplyInFlight.store(false, std::memory_order_release);
         return;
+    }
 
     std::future_status status;
     try
@@ -9143,7 +9159,8 @@ void PlayerbotAI::PollPendingChatReply()
         // assigned together with setting that flag) -- but never leave
         // chatReplyInFlight stuck true over a future in a state we can't
         // even query.
-        chatReplyInFlight = false;
+        chatReplyInFlight.store(false, std::memory_order_release);
+        playerDirectedChatReplyInFlight.store(false, std::memory_order_release);
         pendingChatReplyStarted = 0;
         return;
     }
@@ -9214,7 +9231,8 @@ void PlayerbotAI::PollPendingChatReply()
             sLog.outError("[PlayerbotAI] PollPendingChatReply: chat-reply generation threw an unknown exception for bot %s", bot ? bot->GetName() : "(null)");
         }
 
-        chatReplyInFlight = false;
+        chatReplyInFlight.store(false, std::memory_order_release);
+        playerDirectedChatReplyInFlight.store(false, std::memory_order_release);
         pendingChatReplyStarted = 0;
         return;
     }
@@ -9243,7 +9261,8 @@ void PlayerbotAI::PollPendingChatReply()
             (long)(time(0) - pendingChatReplyStarted) * 1000, sPlayerbotAIConfig.llmGenerationTimeout);
 
         ParkAbandonedChatReplyFuture(std::move(pendingChatReplyFuture));
-        chatReplyInFlight = false;
+        chatReplyInFlight.store(false, std::memory_order_release);
+        playerDirectedChatReplyInFlight.store(false, std::memory_order_release);
         pendingChatReplyStarted = 0;
     }
 
@@ -9935,37 +9954,67 @@ bool PlayerbotAI::HasPlayerRelation()
     return false;
 }
 
-void PlayerbotAI::QueueChatResponse(uint32 msgType, ObjectGuid guid1, ObjectGuid guid2, std::string message, std::string chanName, std::string name, bool noDelay)
+void PlayerbotAI::QueueChatResponse(uint32 msgType, ObjectGuid guid1, ObjectGuid guid2, std::string message, std::string chanName, std::string name, bool noDelay, bool playerDirected)
 {
+    {
+        std::scoped_lock lock(chatRepliesMutex);
+
+        // Reply-delay retune #2 (2026-09-19, Hans): the artificial 5-15s
+        // non-combat "humanizing" delay from the previous pass (see git blame)
+        // is removed entirely -- bots may now reply as soon as the LLM call
+        // (dispatched once checkTime is reached, further down the pipeline)
+        // finishes, instead of first waiting out a fixed pre-LLM window.
+        // Combat's urand(15,30) delay is untouched (still out of scope, same
+        // as the previous pass). The small deterministic per-bot stagger
+        // (bot->GetGUIDLow() % 3, same idiom as before) is kept, narrowed to
+        // 0-2s per Hans's spec, purely so several bots replying to the very
+        // same broadcast don't dispatch in the exact same instant. FIFO
+        // ordering and the chatReplyInFlight single-flight gate elsewhere in
+        // this file are unchanged, and the LLM generation timeout
+        // (sPlayerbotAIConfig.llmGenerationTimeout, 30s) is unchanged.
+        uint32 baseDelay = inCombat ? urand(15, 30) : 0;
+        uint32 stagger = inCombat ? 0 : (bot->GetGUIDLow() % 3);
+        time_t checkTime = time(0) + (noDelay ? 0 : (baseDelay + stagger));
+        chatReplies.push(ChatQueuedReply(msgType, guid1.GetCounter(), guid2.GetCounter(), message, chanName, name, checkTime, true, playerDirected));
+
+        // 2026-09-19 [CHAT TIMING] -- TEMPORARY, no behavior change. Added at
+        // Hans's request to trace the full QueueChatResponse -> checkTime ->
+        // chatReplyInFlight-wait -> ChatReplyDo -> LLM start -> completion ->
+        // packet-send pipeline with real timestamps, specifically to find the
+        // pre-LLM delay ([LLM CONTEXT DIAG] itself sometimes appearing late).
+        // Remove this whole [CHAT TIMING] instrumentation (this file and
+        // PlayerbotChatAI.cpp) once the investigation is done.
+        sLog.outString("[CHAT TIMING] bot=%s stage=enqueue t=%ld checkTime=%ld delay=%u msg=%s",
+            bot ? bot->GetName() : "(null)", (long)time(0), (long)checkTime, baseDelay + stagger, message.c_str());
+    }
+
+    // Wake only after the queue item is visible to a concurrent scanner.
+    // Bot-to-bot/context-only callers pass playerDirected=false.
+    if (playerDirected)
+        playerDirectedReplyWake.store(true, std::memory_order_release);
+}
+
+bool PlayerbotAI::HasPlayerDirectedWake() const
+{
+    return playerDirectedReplyWake.load(std::memory_order_acquire) ||
+        playerDirectedChatReplyInFlight.load(std::memory_order_acquire);
+}
+
+void PlayerbotAI::RefreshPlayerDirectedReplyWake()
+{
+    playerDirectedReplyWake.store(false, std::memory_order_release);
     std::scoped_lock lock(chatRepliesMutex);
-
-    // Reply-delay retune #2 (2026-09-19, Hans): the artificial 5-15s
-    // non-combat "humanizing" delay from the previous pass (see git blame)
-    // is removed entirely -- bots may now reply as soon as the LLM call
-    // (dispatched once checkTime is reached, further down the pipeline)
-    // finishes, instead of first waiting out a fixed pre-LLM window.
-    // Combat's urand(15,30) delay is untouched (still out of scope, same
-    // as the previous pass). The small deterministic per-bot stagger
-    // (bot->GetGUIDLow() % 3, same idiom as before) is kept, narrowed to
-    // 0-2s per Hans's spec, purely so several bots replying to the very
-    // same broadcast don't dispatch in the exact same instant. FIFO
-    // ordering and the chatReplyInFlight single-flight gate elsewhere in
-    // this file are unchanged, and the LLM generation timeout
-    // (sPlayerbotAIConfig.llmGenerationTimeout, 30s) is unchanged.
-    uint32 baseDelay = inCombat ? urand(15, 30) : 0;
-    uint32 stagger = inCombat ? 0 : (bot->GetGUIDLow() % 3);
-    time_t checkTime = time(0) + (noDelay ? 0 : (baseDelay + stagger));
-    chatReplies.push(ChatQueuedReply(msgType, guid1.GetCounter(), guid2.GetCounter(), message, chanName, name, checkTime));
-
-    // 2026-09-19 [CHAT TIMING] -- TEMPORARY, no behavior change. Added at
-    // Hans's request to trace the full QueueChatResponse -> checkTime ->
-    // chatReplyInFlight-wait -> ChatReplyDo -> LLM start -> completion ->
-    // packet-send pipeline with real timestamps, specifically to find the
-    // pre-LLM delay ([LLM CONTEXT DIAG] itself sometimes appearing late).
-    // Remove this whole [CHAT TIMING] instrumentation (this file and
-    // PlayerbotChatAI.cpp) once the investigation is done.
-    sLog.outString("[CHAT TIMING] bot=%s stage=enqueue t=%ld checkTime=%ld delay=%u msg=%s",
-        bot ? bot->GetName() : "(null)", (long)time(0), (long)checkTime, baseDelay + stagger, message.c_str());
+    std::queue<ChatQueuedReply> snapshot = chatReplies;
+    while (!snapshot.empty())
+    {
+        ChatQueuedReply const& item = snapshot.front();
+        if (item.m_allowReply && item.m_playerDirected)
+        {
+            playerDirectedReplyWake.store(true, std::memory_order_release);
+            break;
+        }
+        snapshot.pop();
+    }
 }
 
 void PlayerbotAI::QueueChatContext(uint32 msgType, ObjectGuid guid1, std::string message, std::string chanName, std::string name)
