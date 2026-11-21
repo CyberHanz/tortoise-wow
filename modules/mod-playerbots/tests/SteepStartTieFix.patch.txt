@@ -1,0 +1,63 @@
+--- tmp/steep-start-tie-fix-20261121/backups/PathFinder.cpp.pre	2026-11-20 22:43:50.325992832 +0100
++++ src/game/Maps/PathFinder.cpp	2026-11-21 09:21:51.389205253 +0100
+@@ -422,8 +422,58 @@
+             dtPolyRef normalPoly = getPolyByLocation(startPoint, &distToNormalPoly, 0, NAV_STEEP_SLOPES);
+             if (normalPoly != INVALID_POLYREF && distToNormalPoly <= distToStartPoly + STEEP_START_TIE_DIST)
+             {
+-                startPoly = normalPoly;
+-                distToStartPoly = distToNormalPoly;
++                // STEEP_START_TIE_FIX_20261121: a dry non-steep micro-pocket
++                // whose only navmesh links are steep is a dead end under
++                // ExcludeSteepSlopes (findPath stays on that one polygon).
++                // Keep the steep start so the search can leave onto its
++                // non-steep neighbours — the native leaky-start behaviour.
++                // Swimmers still take the tie so GHOST_STEEP_START_POCKET can
++                // recover a lake-bed pocket via a validated surface swim.
++                bool hasUsableNonSteepNeighbour = false;
++                {
++                    auto navRead = m_navMesh->acquireRead();
++                    const dtMeshTile* tile = nullptr;
++                    const dtPoly* poly = nullptr;
++                    if (dtStatusSucceed(m_navMesh->getTileAndPolyByRef(normalPoly, &tile, &poly)))
++                    {
++                        for (unsigned int l = poly->firstLink; l != DT_NULL_LINK; l = tile->links[l].next)
++                        {
++                            dtPolyRef const neighbour = tile->links[l].ref;
++                            if (!neighbour)
++                                continue;
++                            unsigned short neighbourFlags = 0;
++                            if (dtStatusFailed(m_navMesh->getPolyFlags(neighbour, &neighbourFlags)))
++                                continue;
++                            // Same test as dtQueryFilter::passFilter() under the
++                            // steep-exclusion filter already applied in calculate().
++                            if (neighbourFlags & NAV_STEEP_SLOPES)
++                                continue;
++                            if (!(neighbourFlags & m_filter.getIncludeFlags()) ||
++                                (neighbourFlags & m_filter.getExcludeFlags()))
++                                continue;
++                            const dtMeshTile* neighbourTile = nullptr;
++                            const dtPoly* neighbourPoly = nullptr;
++                            if (dtStatusFailed(m_navMesh->getTileAndPolyByRef(neighbour, &neighbourTile, &neighbourPoly)) ||
++                                neighbourPoly->getType() != DT_POLYTYPE_GROUND)
++                                continue;
++                            hasUsableNonSteepNeighbour = true;
++                            break;
++                        }
++                    }
++                }
++                bool const swimmingStart = m_sourceUnit->CanSwim() && m_sourceUnit->IsInWater() &&
++                    m_sourceUnit->GetTerrain() &&
++                    m_sourceUnit->GetTerrain()->IsSwimmable(startPos.x, startPos.y, startPos.z);
++                if (hasUsableNonSteepNeighbour || swimmingStart)
++                {
++                    startPoly = normalPoly;
++                    distToStartPoly = distToNormalPoly;
++                }
++                else
++                {
++                    startOnSteep = true;
++                    uc_route_diag::Note("steep_start_tie rejected=dead_end_nonsteep");
++                }
+             }
+             else
+                 startOnSteep = true;
