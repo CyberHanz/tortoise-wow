@@ -1,6 +1,5 @@
 #include "playerbot/playerbot.h"
 #include "TravelValues.h"
-#include "playerbot/TravelMovePolicy.h" // TRAVEL_COOLDOWN_STUCK_FIX_20261121
 #include "playerbot/TravelWorkRecovery.h" // TRAVEL_WORK_RECOVERY_20261018
 #include "QuestValues.h"
 #include "SharedValueContext.h"
@@ -769,13 +768,6 @@ bool TravelTargetTimedOutValue::Calculate()
     if (travel_work_recovery::IsExpiredTimedStatus(
         status == TravelStatus::TRAVEL_STATUS_WORK || status == TravelStatus::TRAVEL_STATUS_COOLDOWN,
         target->GetTimeLeft()))
-        return true;
-
-    // TRAVEL_COOLDOWN_STUCK_FIX_20261121: spent-retry COOLDOWN with an active
-    // destination needs TravelAction at 6.97, same as an expired timer.
-    if (status == TravelStatus::TRAVEL_STATUS_COOLDOWN && target->IsMaxRetry(true) &&
-        SpentRetryActiveCooldownNeedsExpire(true,
-            target->GetDestination() && target->IsDestinationActive(), true))
         return true;
 
     // Inactive READY, or a READY/TRAVEL MoveTo will not finish. Other

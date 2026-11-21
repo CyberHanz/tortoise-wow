@@ -8,9 +8,7 @@
 #include "Maps/CellImpl.h"
 #include "World/WorldState.h"
 #include "playerbot/TravelMgr.h"
-#include "playerbot/TravelMovePolicy.h" // TRAVEL_COOLDOWN_STUCK_FIX_20261121
 #include "playerbot/TravelWorkRecovery.h" // TRAVEL_WORK_RECOVERY_20261018
-#include "playerbot/QuestLevelingDiag.h"
 
 
 using namespace ai;
@@ -25,20 +23,6 @@ bool TravelAction::Execute(Event& event)
     // first so that call does not start a second timer.
     if (target->ReleaseLeashedOwnTarget())
     {
-        SET_AI_VALUE2(time_t, "manual time", "next travel check", time(0) + 5);
-        return false;
-    }
-
-    // TRAVEL_COOLDOWN_STUCK_FIX_20261121: spent-retry COOLDOWN with an still-
-    // active destination blocks choose_travel_target. Expire before CheckStatus
-    // (which would leave COOLDOWN alone until its timer ends).
-    if (target->GetStatus() == TravelStatus::TRAVEL_STATUS_COOLDOWN && target->IsMaxRetry(true) &&
-        SpentRetryActiveCooldownNeedsExpire(true,
-            target->GetDestination() && target->IsDestinationActive(), true))
-    {
-        bool const diag = bot && QuestLevelingDiag::IsFocusBot(bot->GetGUIDLow());
-        QuestLevelingDiag::TravelStatusReason why(diag, "travel_action", "spent_retry_cooldown");
-        target->SetStatus(TravelStatus::TRAVEL_STATUS_EXPIRED);
         SET_AI_VALUE2(time_t, "manual time", "next travel check", time(0) + 5);
         return false;
     }
@@ -65,13 +49,6 @@ bool TravelAction::isUseful()
         if (travel_work_recovery::IsExpiredTimedStatus(
                 status == TravelStatus::TRAVEL_STATUS_WORK || status == TravelStatus::TRAVEL_STATUS_COOLDOWN,
                 target->GetTimeLeft()))
-            return true;
-
-        // TRAVEL_COOLDOWN_STUCK_FIX_20261121: spent-retry COOLDOWN while the
-        // destination is still active (same early bypass as an expired timer).
-        if (status == TravelStatus::TRAVEL_STATUS_COOLDOWN && target->IsMaxRetry(true) &&
-            SpentRetryActiveCooldownNeedsExpire(true,
-                target->GetDestination() && target->IsDestinationActive(), true))
             return true;
 
         // A quest gather already landed. CheckStatus has to run on this tick,

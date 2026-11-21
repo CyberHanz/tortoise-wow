@@ -281,20 +281,27 @@ bool MoveToTravelTargetAction::Execute(Event& event)
 
         if (target->IsMaxRetry(true))
         {
-            // TRAVEL_COOLDOWN_STUCK_FIX_20261121: expire (inactive) rather than
-            // COOLDOWN. Recovery memory already skips this point; COOLDOWN would
-            // keep travel target active with traveling=false until the timer.
-            ai->TellDebug(ai->GetMaster(), "The target expired because we failed to move to it a few times in a row.", "debug travel");
+            // TRAVEL_COOLDOWN_STUCK_FIX_20261121: expire only when memory
+            // recorded the failure. Otherwise keep COOLDOWN as the throttle
+            // (forced / group-copy / real-master / unrecorded non-quest).
             QuestLevelingDiag::TravelStatusReason why(diag, "move_to_travel_target", "move_retry_max",
                 diag ? "move_retry=" + std::to_string(target->GetRetryCount(true)) : std::string());
             // QUEST_TRAVEL_RECOVERY_20261016: repeated MoveTo failures on this
             // destination are a real route failure (a successful MoveTo resets
             // the count, see below). Counted before forced is cleared, so a
             // forced trip is never remembered against the bot.
-            target->NoteQuestTravelFailure(quest_travel_recovery::Failure::Unreachable, "unreachable");
-            // RouteFailureShouldExpire(true): always expire when retries are spent.
-            static_assert(RouteFailureShouldExpire(true), "spent move retries must expire the travel target");
-            target->SetStatus(TravelStatus::TRAVEL_STATUS_EXPIRED);
+            bool const remembered = target->NoteQuestTravelFailure(
+                quest_travel_recovery::Failure::Unreachable, "unreachable");
+            if (RouteFailureShouldExpire(true, remembered))
+            {
+                ai->TellDebug(ai->GetMaster(), "The target expired because we failed to move to it a few times in a row.", "debug travel");
+                target->SetStatus(TravelStatus::TRAVEL_STATUS_EXPIRED);
+            }
+            else
+            {
+                ai->TellDebug(ai->GetMaster(), "The target is cooling down because we failed to move to it a few times in a row.", "debug travel");
+                target->SetStatus(TravelStatus::TRAVEL_STATUS_COOLDOWN);
+            }
             target->SetForced(false);
             if (auto* questDest = dynamic_cast<QuestTravelDestination*>(target->GetDestination()))
                 quest_probe::Note(bot, questDest->GetQuestId(), quest_probe::MoveStop,

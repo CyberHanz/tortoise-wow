@@ -42,24 +42,14 @@ namespace ai
         return "FALSE!";
     }
 
-    // TRAVEL_COOLDOWN_STUCK_FIX_20261121: move retries spent are a finished
-    // route failure. NoteQuestTravelFailure (or work-route memory) already
-    // remembers the point. Ending as COOLDOWN would keep IsActive() true while
-    // traveling stays false, so choose_travel_target cannot start and the bot
-    // sits on an active destination with an empty lastPath (live: Ravanne
-    // quest 319, retries 12/10, no_path from a fixed Dun Morogh position).
-    constexpr bool RouteFailureShouldExpire(bool moveRetriesExhausted)
+    // TRAVEL_COOLDOWN_STUCK_FIX_20261121: spent move retries are a finished
+    // route failure. Expire only when recovery memory actually recorded the
+    // point (own trips). Forced / group-copy / real-master / unrecorded
+    // non-quest trips keep COOLDOWN as the re-search throttle. Live symptom:
+    // Ravanne quest 319, retries 12/10, no_path from a fixed Dun Morogh
+    // position — expire clears the COOLDOWN gate; navmesh/no_path is separate.
+    constexpr bool RouteFailureShouldExpire(bool moveRetriesExhausted, bool failureRemembered)
     {
-        return moveRetriesExhausted;
-    }
-
-    // Same failure already parked in COOLDOWN (older builds, leash release, or
-    // any path that cooled down after spent retries while the destination is
-    // still active). Expire so a new search is allowed; do not wait out the
-    // destination cooldown timer.
-    constexpr bool SpentRetryActiveCooldownNeedsExpire(bool isCooldown, bool destinationActive,
-        bool moveRetriesExhausted)
-    {
-        return isCooldown && destinationActive && moveRetriesExhausted;
+        return moveRetriesExhausted && failureRemembered;
     }
 }

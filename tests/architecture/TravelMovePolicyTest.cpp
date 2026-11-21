@@ -26,16 +26,12 @@ int main()
     CHECK(std::string(ai::TravelingStatusText(true, true)) == "true");
     CHECK(std::string(ai::TravelingStatusText(false, true)) == "true");
 
-    // TRAVEL_COOLDOWN_STUCK_FIX_20261121: spent move retries expire the trip.
-    CHECK(ai::RouteFailureShouldExpire(true));
-    CHECK(!ai::RouteFailureShouldExpire(false));
-
-    // Spent-retry COOLDOWN while the destination is still active must expire.
-    CHECK(ai::SpentRetryActiveCooldownNeedsExpire(true, true, true));
-    CHECK(!ai::SpentRetryActiveCooldownNeedsExpire(true, true, false));  // still retrying
-    CHECK(!ai::SpentRetryActiveCooldownNeedsExpire(true, false, true)); // destination inactive: normal cooldown
-    CHECK(!ai::SpentRetryActiveCooldownNeedsExpire(false, true, true)); // not COOLDOWN
-    CHECK(!ai::SpentRetryActiveCooldownNeedsExpire(false, false, false));
+    // TRAVEL_COOLDOWN_STUCK_FIX_20261121: expire only when retries spent AND
+    // failure was recorded in recovery memory.
+    CHECK(ai::RouteFailureShouldExpire(true, true));
+    CHECK(!ai::RouteFailureShouldExpire(true, false));  // keep COOLDOWN throttle
+    CHECK(!ai::RouteFailureShouldExpire(false, true));  // still retrying
+    CHECK(!ai::RouteFailureShouldExpire(false, false));
 
     std::cout << "Travel move priority and collapsed-path policy passed\n";
 }
