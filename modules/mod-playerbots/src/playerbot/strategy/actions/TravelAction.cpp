@@ -8,6 +8,9 @@
 #include "Maps/CellImpl.h"
 #include "World/WorldState.h"
 #include "playerbot/TravelMgr.h"
+#include "playerbot/TravelMovePolicy.h" // TRAVEL_COOLDOWN_STUCK_FIX_20261121
+#include "playerbot/TravelWorkRecovery.h" // TRAVEL_WORK_RECOVERY_20261018
+#include "playerbot/QuestLevelingDiag.h"
 
 
 using namespace ai;
@@ -16,8 +19,31 @@ using namespace MaNGOS;
 bool TravelAction::Execute(Event& event)
 {    
     TravelTarget * target = AI_VALUE(TravelTarget *, "travel target");
-    
-    target->CheckStatus();     
+
+    // Outside the leash, or move retries already spent: CheckStatus would
+    // leave a still-valid destination on READY for up to an hour. Cooldown
+    // first so that call does not start a second timer.
+    if (target->ReleaseLeashedOwnTarget())
+    {
+        SET_AI_VALUE2(time_t, "manual time", "next travel check", time(0) + 5);
+        return false;
+    }
+
+    // TRAVEL_COOLDOWN_STUCK_FIX_20261121: spent-retry COOLDOWN with an still-
+    // active destination blocks choose_travel_target. Expire before CheckStatus
+    // (which would leave COOLDOWN alone until its timer ends).
+    if (target->GetStatus() == TravelStatus::TRAVEL_STATUS_COOLDOWN && target->IsMaxRetry(true) &&
+        SpentRetryActiveCooldownNeedsExpire(true,
+            target->GetDestination() && target->IsDestinationActive(), true))
+    {
+        bool const diag = bot && QuestLevelingDiag::IsFocusBot(bot->GetGUIDLow());
+        QuestLevelingDiag::TravelStatusReason why(diag, "travel_action", "spent_retry_cooldown");
+        target->SetStatus(TravelStatus::TRAVEL_STATUS_EXPIRED);
+        SET_AI_VALUE2(time_t, "manual time", "next travel check", time(0) + 5);
+        return false;
+    }
+
+    target->CheckStatus("travel_action"); // TRAVEL_STEP_DIAG_20261015: names the caller in [TravelStatus]
 
     SET_AI_VALUE2(time_t, "manual time", "next travel check", time(0) + 5);
 
@@ -28,6 +54,40 @@ bool TravelAction::isUseful()
 {
     if (!AI_VALUE(bool,"travel target active"))
         return false;
+
+    // TRAVEL_WORK_RECOVERY_20261018 (F3): an expired WORK or COOLDOWN is always
+    // finished, also for a moving bot or a group member that follows. Only
+    // CheckStatus ends those statuses, and before this they could sit at a
+    // negative time left for minutes. Cheap: two field reads.
+    {
+        TravelTarget* target = AI_VALUE(TravelTarget*, "travel target");
+        TravelStatus const status = target->GetStatus();
+        if (travel_work_recovery::IsExpiredTimedStatus(
+                status == TravelStatus::TRAVEL_STATUS_WORK || status == TravelStatus::TRAVEL_STATUS_COOLDOWN,
+                target->GetTimeLeft()))
+            return true;
+
+        // TRAVEL_COOLDOWN_STUCK_FIX_20261121: spent-retry COOLDOWN while the
+        // destination is still active (same early bypass as an expired timer).
+        if (status == TravelStatus::TRAVEL_STATUS_COOLDOWN && target->IsMaxRetry(true) &&
+            SpentRetryActiveCooldownNeedsExpire(true,
+                target->GetDestination() && target->IsDestinationActive(), true))
+            return true;
+
+        // A quest gather already landed. CheckStatus has to run on this tick,
+        // also while the bot is still walking to the next object. One bool;
+        // the quest log is not read here.
+        if (status == TravelStatus::TRAVEL_STATUS_WORK && target->HasQuestGatherLoot())
+            return true;
+
+        // Inactive READY: same bypass as an expired WORK/COOLDOWN. The follower,
+        // moving and next-check gates below are why CheckStatus never saw it.
+        // CheckStatus itself applies the normal cooldown; this does not.
+        // A still-valid READY outside the leash uses the same bypass: MoveTo
+        // refuses and would otherwise never change the status.
+        if (target->NeedsReadyRelease() || target->NeedsLeashedRelease())
+            return true;
+    }
 
     if (bot->GetGroup() && !bot->GetGroup()->IsLeader(bot->GetObjectGuid()))
         if (ai->HasStrategy("follow", BotState::BOT_STATE_NON_COMBAT) || ai->HasStrategy("stay", BotState::BOT_STATE_NON_COMBAT) || ai->HasStrategy("guard", BotState::BOT_STATE_NON_COMBAT))

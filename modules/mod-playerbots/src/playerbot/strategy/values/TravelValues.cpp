@@ -1,12 +1,147 @@
 #include "playerbot/playerbot.h"
 #include "TravelValues.h"
+#include "playerbot/TravelMovePolicy.h" // TRAVEL_COOLDOWN_STUCK_FIX_20261121
+#include "playerbot/TravelWorkRecovery.h" // TRAVEL_WORK_RECOVERY_20261018
 #include "QuestValues.h"
 #include "SharedValueContext.h"
 #include "BudgetValues.h"
 #include "GuildValues.h"
 #include "Guild/GuildMgr.h"
+#include "VendorValues.h"
+#include "ItemUsageValue.h"
+#include "playerbot/TemplateRange.h" // TEMPLATE_RANGE_C1_20261025
+#include <limits>
+#include "playerbot/AmmoRestockPolicy.h"
+#include "playerbot/OrganicQuestCycle.h" // QUEST_CITY_GATE_R7_20261024
+#include "playerbot/PlayerbotAIConfig.h" // QUEST_CITY_GATE_R7_20261024
+#include "playerbot/FacilityTravelLimit.h" // FACILITY_TRAVEL_LIMIT_20261030
+#include "playerbot/ExplorationQuestTravel.h" // EXPLORATION_QUEST_TRAVEL_FIX_20261106
+
+static_assert(ai::facility_travel::PurposeGenericRpg == (uint32)ai::TravelDestinationPurpose::GenericRpg &&
+    ai::facility_travel::PurposeTrainer == (uint32)ai::TravelDestinationPurpose::Trainer &&
+    ai::facility_travel::PurposeAH == (uint32)ai::TravelDestinationPurpose::AH &&
+    ai::facility_travel::PurposeMail == (uint32)ai::TravelDestinationPurpose::Mail,
+    "FacilityTravelLimit.h purpose bits out of date");
+#include <algorithm>
+#include <unordered_map>
 
 using namespace ai;
+
+static_assert(AmmoRestock::ItemClassWeapon == ITEM_CLASS_WEAPON &&
+    AmmoRestock::ItemClassProjectile == ITEM_CLASS_PROJECTILE &&
+    AmmoRestock::WeaponBow == ITEM_SUBCLASS_WEAPON_BOW &&
+    AmmoRestock::WeaponGun == ITEM_SUBCLASS_WEAPON_GUN &&
+    AmmoRestock::WeaponCrossbow == ITEM_SUBCLASS_WEAPON_CROSSBOW &&
+    AmmoRestock::ProjectileArrow == ITEM_SUBCLASS_ARROW &&
+    AmmoRestock::ProjectileBullet == ITEM_SUBCLASS_BULLET,
+    "AmmoRestockPolicy item constants must match the core");
+
+namespace
+{
+    // Every unlimited vendor offer of arrows or bullets, built once from the
+    // shared vendor map (thread-safe static initialisation).
+    const std::vector<AmmoRestock::Offer>& AmmoOffers()
+    {
+        static const std::vector<AmmoRestock::Offer> offers = []()
+        {
+            std::vector<AmmoRestock::Offer> result;
+            VendorMap* vendorMap = GAI_VALUE(VendorMap*, "vendor map");
+            if (!vendorMap)
+                return result;
+
+            for (auto const& [itemId, vendorEntry] : *vendorMap)
+            {
+                ItemPrototype const* proto = sObjectMgr.GetItemPrototype(itemId);
+                if (!proto || proto->Class != ITEM_CLASS_PROJECTILE)
+                    continue;
+
+                AmmoRestock::Offer offer;
+                offer.itemId = itemId;
+                offer.itemClass = proto->Class;
+                offer.itemSubclass = proto->SubClass;
+                offer.requiredLevel = proto->RequiredLevel;
+                offer.stackPrice = proto->BuyPrice;
+                offer.vendorEntry = vendorEntry;
+                result.push_back(offer);
+            }
+            return result;
+        }();
+        return offers;
+    }
+}
+
+std::vector<int32> ai::HunterAmmoVendorEntries(PlayerbotAI* ai)
+{
+    Player* bot = ai->GetBot();
+    if (!bot || bot->getClass() != CLASS_HUNTER)
+        return {};
+
+    // HUNTER_AMMO_FIX_C2_20261018 (level): no vendor is a possible travel
+    // destination below level 5 (RpgTravelDestination::IsPossible), so the
+    // search could only fail. See AmmoRestockPolicy.h.
+    if (!AmmoRestock::MayTravelForAmmo(bot->GetLevel()))
+        return {};
+
+    // HUNTER_AMMO_FIX_C2_20261018 (back-off): ten minutes after a search that
+    // found no usable vendor (set in ChooseTravelTargetAction::Execute).
+    AiObjectContext* context = ai->GetAiObjectContext();
+    int32 const searchFailedAt = AI_VALUE2(int32, "manual int", AmmoRestock::SearchFailedAtValue);
+    if (AmmoRestock::SearchBackoffActive(searchFailedAt > 0 ? uint32(searchFailedAt) : 0u, uint32(time(nullptr))))
+        return {};
+
+    Item* ranged = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_RANGED);
+    uint32 const ammoSubclass = ranged ?
+        AmmoRestock::AmmoSubclassForWeapon(ranged->GetProto()->Class, ranged->GetProto()->SubClass) : 0;
+    bool const itemCheat = ai->HasCheat(BotCheatMask::item);
+
+    if (!AmmoRestock::NeedsRestock(true, itemCheat, ammoSubclass, 0))
+        return {};
+
+    uint32 count = 0;
+    for (Item* item : ai->GetInventoryItems())
+    {
+        ItemPrototype const* proto = item ? item->GetProto() : nullptr;
+        if (proto && proto->Class == ITEM_CLASS_PROJECTILE && proto->SubClass == ammoSubclass)
+            count += item->GetCount();
+    }
+
+    if (!AmmoRestock::NeedsRestock(true, itemCheat, ammoSubclass, count))
+        return {};
+
+    uint32 const ammoMoney = AI_VALUE2(uint32, "free money for", (uint32)NeedMoneyFor::ammo);
+    uint32 const gearMoney = AI_VALUE2(uint32, "free money for", (uint32)NeedMoneyFor::gear);
+
+    // Only offers the existing buy path will actually take: the same item
+    // usage and budget as VendorHasUsefulItemValue / BuyAction. AMMO uses the
+    // ammo budget; a different ammunition than the equipped one is EQUIP and
+    // uses the gear budget. Anything else is skipped, so the bot is never
+    // sent to a vendor it would then leave without buying.
+    std::unordered_map<uint32, bool> buyable;
+    std::vector<AmmoRestock::Offer> offers;
+    for (AmmoRestock::Offer const& offer : AmmoOffers())
+    {
+        if (!AmmoRestock::IsUsableAmmo(offer, ammoSubclass, bot->GetLevel()))
+            continue;
+
+        auto known = buyable.find(offer.itemId);
+        if (known == buyable.end())
+        {
+            ItemUsage const usage = AI_VALUE2(ItemUsage, "item usage", offer.itemId);
+            bool ok = false;
+            if (usage == ItemUsage::ITEM_USAGE_AMMO)
+                ok = offer.stackPrice <= ammoMoney;
+            else if (usage == ItemUsage::ITEM_USAGE_EQUIP)
+                ok = offer.stackPrice <= gearMoney;
+            known = buyable.emplace(offer.itemId, ok).first;
+        }
+
+        if (known->second)
+            offers.push_back(offer);
+    }
+
+    std::vector<int32_t> const vendors = AmmoRestock::SelectVendors(offers, ammoSubclass, bot->GetLevel(), std::max(ammoMoney, gearMoney));
+    return std::vector<int32>(vendors.begin(), vendors.end());
+}
 
 EntryGuidps EntryGuidpsValue::Calculate()
 {
@@ -30,6 +165,26 @@ EntryGuidps EntryGuidpsValue::Calculate()
             aGuidP.FetchArea();
             guidps[-((int32)aGuidP.GetEntry())].push_back(aGuidP);
         }
+    }
+
+    // EXPLORATION_QUEST_TRAVEL_FIX_20261106: positions for areatrigger quest
+    // objectives (same EntryForAreaTrigger keys as EntryQuestRelationMapValue).
+    // EXPLORATION_QUEST_TRAVEL_FIX2_20261106: not HIGHGUID_GAMEOBJECT (that
+    // made QuestGameObjectPointReady treat triggers as missing GOs). Synthetic
+    // non-GO raw, unique per triggerId; coords unchanged for navigation.
+    for (auto const& atPair : sObjectMgr.GetAreaTriggersMap())
+    {
+        uint32 const triggerId = atPair.first;
+        if (!exploration_quest_travel::TriggerIdFitsEntry(triggerId))
+            continue;
+        if (!sObjectMgr.GetQuestForAreaTrigger(triggerId))
+            continue;
+        AreaTriggerEntry const& at = atPair.second;
+        WorldPosition pos(at.mapid, at.x, at.y, at.z, 0.0f);
+        AsyncGuidPosition aGuidP(GuidPosition(
+            exploration_quest_travel::TravelGuidRawForAreaTrigger(triggerId), pos));
+        aGuidP.FetchArea();
+        guidps[exploration_quest_travel::EntryForAreaTrigger(triggerId)].push_back(aGuidP);
     }
 
     return guidps;
@@ -66,7 +221,20 @@ EntryTravelPurposeMap EntryTravelPurposeMapValue::Calculate()
         { UNIT_NPC_FLAG_AUCTIONEER, TravelDestinationPurpose::AH }
     };
 
-    for (uint32 entry = 0; entry < sCreatureStorage.GetMaxEntry(); ++entry)
+    // TEMPLATE_RANGE_C1_20261025: the default map walks the legacy RNDBOT range
+    // exactly as before (same ids, same order); the extension walks only the
+    // existing templates at or above that threshold.
+    std::vector<uint32> creatureEntries;
+    if (!extension)
+    {
+        creatureEntries.reserve(sCreatureStorage.GetLegacyMaxEntry());
+        for (uint32 entry = 0; entry < sCreatureStorage.GetLegacyMaxEntry(); ++entry)
+            creatureEntries.push_back(entry);
+    }
+    else
+        creatureEntries = template_range::ExtensionEntries(sCreatureStorage.GetEntries(), sCreatureStorage.GetLegacyMaxEntry());
+
+    for (uint32 entry : creatureEntries)
     {
         CreatureInfo const* cInfo = sCreatureStorage.LookupEntry<CreatureInfo>(entry);
 
@@ -157,8 +325,21 @@ EntryTravelPurposeMap EntryTravelPurposeMapValue::Calculate()
             entryPurposeMap[entry] = purpose;
     }
 
-    for (uint32 entry = 0; entry < sGOStorage.GetMaxEntry(); ++entry)
+    std::vector<uint32> goEntries;
+    if (!extension)
     {
+        goEntries.reserve(sGOStorage.GetLegacyMaxEntry());
+        for (uint32 entry = 0; entry < sGOStorage.GetLegacyMaxEntry(); ++entry)
+            goEntries.push_back(entry);
+    }
+    else
+        goEntries = template_range::ExtensionEntries(sGOStorage.GetEntries(), sGOStorage.GetLegacyMaxEntry());
+
+    for (uint32 entry : goEntries)
+    {
+        if (entry > uint32(std::numeric_limits<int32>::max()))
+            continue;
+
         GameObjectInfo const* gInfo = sObjectMgr.GetGameObjectInfo(entry);
 
         if (!gInfo)
@@ -245,6 +426,55 @@ uint32 EntryTravelPurposeMapValue::SkillIdToGatherEntry(int32 entry)
     return 0;
 }
 
+// REPAIR_CHECK_DIAG_20261030: logging only, no behaviour. In 15 hours of
+// live logs (29/30 Oct) no TESTBOT repaired (0 RepairAllAction, 0 Repair
+// trips) while deaths and spirit healers cost durability. Which gate stops
+// it is not visible in any log, so an organic TESTBOT writes one
+// bot_events.csv line with every value the repair path reads: every 10
+// minutes while "should repair" is true, otherwise once per hour (so the
+// durability spread and the fact that this check runs at all are visible).
+// bot_events.csv is used because the LOG_BOT_DIAG file was not written in
+// the current runs.
+static void LogRepairCheck(PlayerbotAI* ai, Player* bot)
+{
+    if (!sPlayerbotAIConfig.repairCheckLog || !bot->GetSession())
+        return;
+
+    AiObjectContext* context = ai->GetAiObjectContext();
+    uint32 const now = WorldTimer::getMSTime();
+    uint32 const last = uint32(AI_VALUE2(int32, "manual int", "repair check ms"));
+    uint32 const elapsed = last ? WorldTimer::getMSTimeDiff(last, now) : 0xFFFFFFFFu;
+    if (elapsed < 10 * MINUTE * IN_MILLISECONDS)
+        return;
+
+    bool const shouldRepair = AI_VALUE(bool, "should repair");
+    if (!shouldRepair && elapsed < HOUR * IN_MILLISECONDS)
+        return;
+
+    if (!sPlayerbotAIConfig.IsOrganicCreateBotAccount(bot->GetSession()->GetAccountId()))
+        return;
+
+    SET_AI_VALUE2(int32, "manual int", "repair check ms", int32(now ? now : 1));
+
+    std::ostringstream gates;
+    gates << "dur=" << uint32(AI_VALUE(uint8, "durability"))
+          << " low=" << uint32(AI_VALUE(uint8, "lowest durability"))
+          << " inv=" << uint32(AI_VALUE(uint8, "durability inventory"))
+          << " money=" << bot->GetMoney()
+          << " mincost=" << AI_VALUE(uint32, "min repair cost")
+          << " free=" << AI_VALUE2(uint32, "free money for", (uint32)NeedMoneyFor::repair);
+
+    std::ostringstream result;
+    result << "should=" << shouldRepair
+           << " can=" << AI_VALUE(bool, "can repair")
+           << " maint=" << AI_VALUE2(bool, "has strategy", "rpg maintenance")
+           << " freestrat=" << AI_VALUE2(bool, "has strategy", "free")
+           << " following=" << AI_VALUE(bool, "following party")
+           << " groupor=" << AI_VALUE2(bool, "group or", "should repair,can repair,following party");
+
+    sPlayerbotAIConfig.logEvent(ai, "RepairCheck", gates.str(), result.str());
+}
+
 bool NeedTravelPurposeValue::Calculate()
 {
     TravelDestinationPurpose purpose = TravelDestinationPurpose(stoi(getQualifier()));
@@ -261,6 +491,7 @@ bool NeedTravelPurposeValue::Calculate()
     switch (purpose)
     {
     case TravelDestinationPurpose::Repair:
+        LogRepairCheck(ai, bot); // REPAIR_CHECK_DIAG_20261030 (logging only)
         if (AI_VALUE2(bool, "group or", "should repair,can repair,following party"))
             return true;
         if (AI_VALUE2(bool, "has strategy", "free") && AI_VALUE(bool, "should repair") && AI_VALUE(bool, "can repair"))
@@ -343,6 +574,29 @@ bool ShouldTravelNamedValue::Calculate()
 
         if (AI_VALUE2(bool, "manual bool", "is travel refresh"))
             return false;
+
+        // QUEST_CITY_GATE_R7_20261024 (OrganicQuestCycle.h): organic TESTBOT
+        // without a real player master. Below the level nothing else is read;
+        // the quest log (20 slots) only when no hand-in is waiting.
+        if (!ai->HasRealPlayerMaster() && bot->GetSession() &&
+            sPlayerbotAIConfig.IsOrganicCreateBotAccount(bot->GetSession()->GetAccountId()))
+        {
+            uint32 const level = bot->GetLevel();
+            bool const turnIn = level >= organic_quest::ORGANIC_CITY_MIN_LEVEL && AI_VALUE(bool, "has quest to turn in");
+            bool openWork = false;
+            if (level >= organic_quest::ORGANIC_CITY_MIN_LEVEL && !turnIn &&
+                !AI_VALUE2(bool, "no active travel destinations", "quest"))
+            {
+                for (uint16 slot = 0; slot < MAX_QUEST_LOG_SIZE && !openWork; ++slot)
+                {
+                    uint32 const questId = bot->GetQuestSlotQuestId(slot);
+                    openWork = questId && bot->GetQuestStatus(questId) == QUEST_STATUS_INCOMPLETE;
+                }
+            }
+
+            if (!organic_quest::AllowCityTrip(true, level, turnIn, openWork))
+                return false;
+        }
 
         return true;
     }
@@ -430,6 +684,10 @@ bool ShouldTravelNamedValue::Calculate()
     {
         return AI_VALUE(bool, "needs profession reagents");
     }
+    else if (name == "ammo vendor")
+    {
+        return !HunterAmmoVendorEntries(ai).empty();
+    }
     else if (name == "mount")
     {
         if (AI_VALUE(bool, "can buy mount"))
@@ -461,6 +719,19 @@ bool ShouldTravelNamedValue::Calculate()
             budgetType = NeedMoneyFor::anything;
         }
 
+        // FACILITY_TRAVEL_LIMIT_20261030: "train cost" counts the spells of every
+        // trainer in the world. When the last search (within
+        // FacilityTravel.MaxDistance) found no trainer for them, a low organic
+        // bot does not want this trip again before the back-off ends.
+        if (sPlayerbotAIConfig.facilityTravel.enabled && bot->GetSession() &&
+            facility_travel::LimitApplies(sPlayerbotAIConfig.IsOrganicCreateBotAccount(bot->GetSession()->GetAccountId()),
+                ai->HasActivePlayerMaster(), bot->GetLevel(), facility_travel::EffectiveConfig(bot->GetLevel(), sPlayerbotAIConfig.facilityTravel))) // TESTBOT_LEVELING_V1_20261031
+        {
+            int32 const failedAt = AI_VALUE2(int32, "manual int", facility_travel::BackoffValueName(name));
+            if (facility_travel::BackoffActive(failedAt > 0 ? uint32(failedAt) : 0u, uint32(time(nullptr)), sPlayerbotAIConfig.facilityTravel))
+                return false;
+        }
+
         if (AI_VALUE2(uint32, "train cost", trainerType) == 0) //Has nothing to train
             return false;
 
@@ -488,10 +759,51 @@ bool TravelTargetTravelingValue::Calculate()
     return AI_VALUE(TravelTarget*, "leader travel target")->GetStatus() == TravelStatus::TRAVEL_STATUS_TRAVEL;
 };
 
+bool TravelTargetTimedOutValue::Calculate()
+{
+    TravelTarget* target = AI_VALUE(TravelTarget*, "travel target");
+    if (!target)
+        return false;
+
+    TravelStatus const status = target->GetStatus();
+    if (travel_work_recovery::IsExpiredTimedStatus(
+        status == TravelStatus::TRAVEL_STATUS_WORK || status == TravelStatus::TRAVEL_STATUS_COOLDOWN,
+        target->GetTimeLeft()))
+        return true;
+
+    // TRAVEL_COOLDOWN_STUCK_FIX_20261121: spent-retry COOLDOWN with an active
+    // destination needs TravelAction at 6.97, same as an expired timer.
+    if (status == TravelStatus::TRAVEL_STATUS_COOLDOWN && target->IsMaxRetry(true) &&
+        SpentRetryActiveCooldownNeedsExpire(true,
+            target->GetDestination() && target->IsDestinationActive(), true))
+        return true;
+
+    // Inactive READY, or a READY/TRAVEL MoveTo will not finish. Other
+    // statuses stay the two field reads above.
+    return target->NeedsReadyRelease() || target->NeedsLeashedRelease();
+}
+
 bool TravelTargetWorkingValue::Calculate()
 {
     return AI_VALUE(TravelTarget*, "leader travel target")->GetStatus() == TravelStatus::TRAVEL_STATUS_WORK;
 };
+
+bool ClassTrainerTravelValue::Calculate()
+{
+    if (!sRandomPlayerbotMgr.IsFreeBot(bot) || ai->HasRealPlayerMaster())
+        return false;
+
+    TravelTarget* target = AI_VALUE(TravelTarget*, "travel target");
+    if (!target || !target->IsClassTrainerTravel())
+        return false;
+
+    TravelStatus const status = target->GetStatus();
+    // WORK stays included so follow does not pull the bot off the NPC
+    // before TrainerAction buys the spells. The move action itself stops.
+    return status == TravelStatus::TRAVEL_STATUS_TRAVEL
+        || status == TravelStatus::TRAVEL_STATUS_READY
+        || status == TravelStatus::TRAVEL_STATUS_WORK;
+}
 
 bool QuestStageActiveValue::Calculate()
 {
@@ -533,9 +845,27 @@ bool QuestStageActiveValue::Calculate()
         break;
     }
 
-    if(objective)
-        if (!AI_VALUE2(bool, "need quest objective", "{" + std::to_string(questId) + "," + std::to_string(objective - 1) + "}"))
-            return false;
+    if (objective)
+    {
+        // NEED_QUEST_OBJECTIVE_SPLIT_20261106: QuestObjective1 stays active for
+        // AT destinations while !m_explored even when concrete need is false.
+        bool const needIndex = AI_VALUE2(bool, "need quest objective",
+            "{" + std::to_string(questId) + "," + std::to_string(objective - 1) + "}");
+        if (!needIndex)
+        {
+            if (purpose != TravelDestinationPurpose::QuestObjective1)
+                return false;
+            Quest const* quest = sObjectMgr.GetQuestTemplate(questId);
+            auto const st = bot->getQuestStatusMap().find(questId);
+            if (!quest || st == bot->getQuestStatusMap().end() ||
+                !exploration_quest_travel::FetchQuestObjective1ForExplore(
+                    exploration_quest_travel::NeedsExploreObjective(
+                        quest->HasSpecialFlag(QUEST_SPECIAL_FLAG_EXPLORATION_OR_EVENT),
+                        st->second.m_status == QUEST_STATUS_INCOMPLETE,
+                        st->second.m_explored)))
+                return false;
+        }
+    }
 
     return true;
 }

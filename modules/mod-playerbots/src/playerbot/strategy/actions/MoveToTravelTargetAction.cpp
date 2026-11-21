@@ -1,35 +1,87 @@
 
 #include "playerbot/playerbot.h"
 #include "MoveToTravelTargetAction.h"
+#include "playerbot/QuestLevelingDiag.h"
+#include "playerbot/TravelTurnInDiag.h"
 #include "playerbot/PlayerbotAIConfig.h"
 #include "playerbot/ServerFacade.h"
 #include "playerbot/LootObjectStack.h"
 #include "Maps/PathFinder.h"
+#include "playerbot/NpcLosFix.h" // NPC_LOS_FIX_20261101
 #include "playerbot/TravelMgr.h"
+#include "playerbot/TravelMovePolicy.h" // TRAVEL_COOLDOWN_STUCK_FIX_20261121
 #include "playerbot/strategy/values/FreeMoveValues.h"
 #include "StableTargetPosition.h"
+#include "playerbot/QuestGoTravel.h"
+#include "playerbot/strategy/values/QuestValues.h"
+#include "EnvHazardEndpoint.h" // ENV_HAZARD_ENDPOINT_20261020
+#include "playerbot/DeeprunTransitionDiag.h" // TEMP DRT-DIAG
+#include "playerbot/QuestProbeDiag.h"
+#include "playerbot/strategy/actions/UseItemAction.h"
+#include "playerbot/GuidPosition.h"
+#include "playerbot/ExplorationQuestTravel.h" // EXPLORATION_AT_GENERIC_20261106
 #include <iomanip>
 
 using namespace ai;
 
+namespace
+{
+    // TRAVEL_STEP_DIAG_20261015: records why isUseful() refused (focus bots
+    // only) and returns false, so every refusal keeps its native result.
+    bool MttUseless(Player* bot, bool diag, char const* reason)
+    {
+        if (diag)
+            QuestLevelingDiag::NoteMttUseless(bot, reason);
+
+        // TEMP DRT-DIAG: why the travel move action does not run (log only).
+        if (drtdiag::Active(bot))
+        {
+            uint32 code = 2166136261u; // FNV-1a over the reason literal
+            for (char const* c = reason; *c; ++c)
+                code = (code ^ uint32(uint8(*c))) * 16777619u;
+            if (drtdiag::Allow(bot, drtdiag::EV_TRAVEL_USELESS, drtdiag::STEADY_INTERVAL_MS, code))
+                drtdiag::Out(bot, "travel_useless", "TRAVEL_ACTION_NOT_RUN", "reason=%s", reason);
+        }
+        return false;
+    }
+}
+
 bool MoveToTravelTargetAction::Execute(Event& event)
 {
     TravelTarget* target = AI_VALUE(TravelTarget*, "travel target");
+    bool const diag = QuestLevelingDiag::IsFocusBot(bot->GetGUIDLow()); // TRAVEL_STEP_DIAG_20261015
 
     if (target->GetStatus() == TravelStatus::TRAVEL_STATUS_READY)
     {
         ai->TellDebug(ai->GetMaster(), "The target is ready to travel start now.", "debug travel");
+        QuestLevelingDiag::TravelStatusReason why(diag, "move_to_travel_target", "start_travel");
         target->SetStatus(TravelStatus::TRAVEL_STATUS_TRAVEL);
     }
 
-    target->CheckStatus();
+    target->CheckStatus("move_to_travel_target");
 
     if (target->GetStatus() != TravelStatus::TRAVEL_STATUS_TRAVEL)
+    {
+        // Native result kept: the action reports success without moving.
+        if (diag)
+            QuestLevelingDiag::NoteTravelMove(bot, "no_move_status_not_travel",
+                target->GetPosition() ? target->Distance(bot) : -1.f, target->GetRetryCount(true));
         return true;
+    }
 
     WorldPosition botLocation(bot);
     WorldPosition location = *target->GetPosition();
-    
+
+    // EXPLORATION_AT_GENERIC_20261106: near an areatrigger destination the
+    // move point is the nearest walkable navmesh point inside the trigger
+    // volume (the centre may be under ground or off the mesh). Far away the
+    // route still aims at the trigger point itself; the lookup needs the
+    // nearby tile and is cached per point.
+    bool const areaTriggerDest = target->GetDestination() &&
+        exploration_quest_travel::IsAreaTriggerQuestEntry(target->GetDestination()->GetEntry());
+    if (areaTriggerDest && botLocation.getMapId() == location.getMapId() && botLocation.sqDistance2d(location) < 10000.0f)
+        location = target->ExplorationApproachPoint();
+
     Group* group = bot->GetGroup();
     if (ai->IsGroupLeader() && !urand(0, 1) && !bot->IsInCombat())
     {        
@@ -90,6 +142,16 @@ bool MoveToTravelTargetAction::Execute(Event& event)
 
             SetDuration(randomDelay);
 
+            if (diag)
+            {
+                QuestLevelingDiag::NoteTravelMove(bot, "wait_group_member", location.distance(botLocation), target->GetRetryCount(true));
+                // JARVEN_DIAG_20261102
+                QuestLevelingDiag::LogTravelMoveResult(bot, target, true, "wait_group_member",
+                    std::string("member=") + member->GetName() + " member_dist=" + std::to_string(int32(memberDistance)) +
+                    " delay_ms=" + std::to_string(randomDelay),
+                    location.getX(), location.getY(), location.getZ(), false, false);
+            }
+
             // Occasionally face the member and perform an emote
             if (urand(0, 3) == 0) { // 25% chance to emote
                 bot->SetFacingToObject(member);
@@ -115,10 +177,18 @@ bool MoveToTravelTargetAction::Execute(Event& event)
     float y = location.getY();
     float z = location.getZ();
     float mapId = location.getMapId();
+    // NPC_LOS_FIX_20261101: approach point chosen with line of sight.
+    bool npcLosChosen = false;
+    bool npcLosAtNpc = false;
+    float npcLosAngle = 0.0f;
 
     if (botLocation.getMapId() == location.getMapId() && botLocation.sqDistance2d(location) < 10000.0f)
     {
-        float maxDistance = target->GetDestination()->GetRadiusMin();
+        float const travelRadius = target->GetDestination()->GetRadiusMin();
+        float const useRange = QuestUseRange(bot, target->GetEntry());
+        // Inside both the arrival radius and the spell range. scale < 1
+        // keeps the point nearer than the distance that starts work.
+        float const maxDistance = quest_go_travel::ApproachDistance(travelRadius, useRange, 0.6f);
 
         // Re-entering this action must keep the same approach point. The old
         // random roll on every evaluation made bots visibly shuttle back and
@@ -129,8 +199,30 @@ bool MoveToTravelTargetAction::Execute(Event& event)
         float const angle = offset.angle;
         float const mod = offset.scale;
 
-        x += cos(angle) * maxDistance * mod;
-        y += sin(angle) * maxDistance * mod;
+        // EXPLORATION_AT_GENERIC_20261106: the areatrigger approach point is
+        // already inside the volume; a ring offset could leave it.
+        if (!areaTriggerDest)
+        {
+            x += cos(angle) * maxDistance * mod;
+            y += sin(angle) * maxDistance * mod;
+        }
+
+        // NPC_LOS_FIX_20261101: the approach point must see the NPC and walk
+        // to it directly (not from behind a wall); else another angle, else
+        // the NPC position. Quest item use (useRange) is unchanged.
+        if (useRange <= 0.0f && npc_los_fix::IsNpcInteractionDestination(target->GetDestination()) &&
+            npc_los_fix::Applies(ai, bot))
+        {
+            float lx, ly, lz, la;
+            bool atNpc = false;
+            npc_los_fix::ChooseApproach(bot, m_npcLosCache, static_cast<uint32>(target->GetEntry()),
+                location.getX(), location.getY(), location.getZ(), angle, maxDistance * mod,
+                lx, ly, lz, la, atNpc);
+            x = lx; y = ly; z = lz;
+            npcLosAngle = la;
+            npcLosAtNpc = atNpc;
+            npcLosChosen = true;
+        }
 
         if (ai->HasStrategy("debug move", BotState::BOT_STATE_NON_COMBAT))
         {
@@ -151,23 +243,94 @@ bool MoveToTravelTargetAction::Execute(Event& event)
         }
     }
 
+    // ENV_HAZARD_ENDPOINT_20261020: the final end point, for both branches
+    // above (stable offset inside 100 yd, exact destination point beyond),
+    // stays out of harmful traps and the bot's hazard memory, within the
+    // destination radius. Off / nothing near / already safe: unchanged.
+    // NPC_LOS_FIX_20261101: the NPC position fallback stays as is.
+    if (env_hazard::Enabled() && botLocation.getMapId() == location.getMapId() && !npcLosAtNpc)
+    {
+        float const ringRadius = quest_go_travel::ApproachDistance(
+            target->GetDestination()->GetRadiusMin(), QuestUseRange(bot, target->GetEntry()), 0.6f);
+        StableTargetOffset const hzOffset = GetStableTargetOffset(
+            bot->GetGUIDLow(), static_cast<uint32>(target->GetEntry()),
+            location.getX(), location.getY());
+        env_hazard::Point const hzCenter = { location.getX(), location.getY(), location.getZ() };
+        env_hazard::Point const hzNative = { x, y, z };
+        uint64 const hzKey = (uint64(uint32(target->GetEntry())) << 2) | 1u;
+        float hx, hy, hz;
+        // NPC_LOS_FIX_20261101: ring search starts at the line-of-sight angle.
+        float const hzAngle = npcLosChosen ? npcLosAngle : hzOffset.angle;
+        if (env_hazard::AdjustEndPoint(bot, AI_VALUE(std::list<HazardPosition>, "hazards"), m_envHazardCache,
+            hzKey, hzCenter, hzNative, hzAngle, ringRadius * hzOffset.scale, ringRadius, hx, hy, hz))
+        {
+            x = hx; y = hy; z = hz;
+        }
+    }
+
+    if (diag)
+        QuestLevelingDiag::NoteMoveTo2(bot, nullptr); // JARVEN_DIAG_20261102: clear
+    playerDirectedMovement = target->IsPlayerTravelOrder();
     bool canMove = MoveTo(mapId, x, y, z, false, false);
 
     if (!canMove)
     {
-        target->IncRetry(true);
+        float const attemptDistance = target->GetPosition() ? target->Distance(bot) : -1.f;
+        if (!target->NoteMoveProgress(attemptDistance))
+            target->IncRetry(true);
 
         if (target->IsMaxRetry(true))
         {
-            ai->TellDebug(ai->GetMaster(), "The target is cooling down because we failed to move to it a few times in a row.", "debug travel");
-            target->SetStatus(TravelStatus::TRAVEL_STATUS_COOLDOWN);      
+            // TRAVEL_COOLDOWN_STUCK_FIX_20261121: expire (inactive) rather than
+            // COOLDOWN. Recovery memory already skips this point; COOLDOWN would
+            // keep travel target active with traveling=false until the timer.
+            ai->TellDebug(ai->GetMaster(), "The target expired because we failed to move to it a few times in a row.", "debug travel");
+            QuestLevelingDiag::TravelStatusReason why(diag, "move_to_travel_target", "move_retry_max",
+                diag ? "move_retry=" + std::to_string(target->GetRetryCount(true)) : std::string());
+            // QUEST_TRAVEL_RECOVERY_20261016: repeated MoveTo failures on this
+            // destination are a real route failure (a successful MoveTo resets
+            // the count, see below). Counted before forced is cleared, so a
+            // forced trip is never remembered against the bot.
+            target->NoteQuestTravelFailure(quest_travel_recovery::Failure::Unreachable, "unreachable");
+            // RouteFailureShouldExpire(true): always expire when retries are spent.
+            static_assert(RouteFailureShouldExpire(true), "spent move retries must expire the travel target");
+            target->SetStatus(TravelStatus::TRAVEL_STATUS_EXPIRED);
             target->SetForced(false);
+            if (auto* questDest = dynamic_cast<QuestTravelDestination*>(target->GetDestination()))
+                quest_probe::Note(bot, questDest->GetQuestId(), quest_probe::MoveStop,
+                    target->GetPosition() ? target->Distance(bot) : -1.f, questDest->GetEntry(),
+                    "MoveToTravelTarget");
         }
     }
     else
         // A successful movement command proves the route is making progress;
         // do not carry failures from an older route leg into this one.
         target->SetRetry(true);
+
+    // TEMP DRT-DIAG: move result and retry counter after the (unchanged)
+    // bookkeeping above. COOLDOWN here means the retry limit was just hit.
+    if (drtdiag::Active(bot))
+    {
+        uint32 const retry = target->GetRetryCount(true);
+        uint32 const status = uint32(target->GetStatus());
+        bool const cooldown = target->GetStatus() == TravelStatus::TRAVEL_STATUS_COOLDOWN;
+        uint32 const code = canMove ? 1000u + status : retry * 16u + status;
+        if (drtdiag::Allow(bot, drtdiag::EV_TRAVEL, drtdiag::STEADY_INTERVAL_MS, code))
+            drtdiag::Out(bot, "travel_move", canMove ? "MOVE_OK" : (cooldown ? "TRAVEL_COOLDOWN" : "MOVE_FAILED"),
+                "can_move=%u move_retry=%u max_retry=%u status=%u forced=%u target=%u:%.2f,%.2f,%.2f",
+                unsigned(canMove), retry, unsigned(target->IsMaxRetry(true)), status,
+                unsigned(target->IsForced()), uint32(mapId), x, y, z);
+    }
+
+    // TRAVEL_STEP_DIAG_20261015: dist is to the approach point given to MoveTo.
+    if (diag)
+    {
+        QuestLevelingDiag::NoteTravelMove(bot, canMove ? "move_ok" : "move_failed",
+            botLocation.distance(WorldPosition(uint32(mapId), x, y, z)), target->GetRetryCount(true));
+        // JARVEN_DIAG_20261102: MoveTo2 return point, approach point, LOS, path probe.
+        QuestLevelingDiag::LogTravelMoveResult(bot, target, canMove, nullptr, std::string(),
+            x, y, z, npcLosChosen, npcLosAtNpc);
+    }
 
     if (ai->HasStrategy("debug move", BotState::BOT_STATE_NON_COMBAT))
     {
@@ -199,26 +362,38 @@ bool MoveToTravelTargetAction::Execute(Event& event)
 
 bool MoveToTravelTargetAction::isUseful()
 {
-    if (!ai->AllowActivity(TRAVEL_ACTIVITY))
-        return false;
+    bool const diag = QuestLevelingDiag::IsFocusBot(bot->GetGUIDLow()); // TRAVEL_STEP_DIAG_20261015
 
-    if (!AI_VALUE(bool, "travel target traveling") && AI_VALUE(TravelTarget*, "travel target")->GetStatus() != TravelStatus::TRAVEL_STATUS_READY)
-        return false;
+    if (!ai->AllowActivity(TRAVEL_ACTIVITY))
+        return MttUseless(bot, diag, "activity_not_allowed");
+
+    bool const classTrainerTravel = AI_VALUE(bool, "class trainer travel");
+    TravelTarget* ownTravelTarget = AI_VALUE(TravelTarget*, "travel target");
+
+    // At the NPC the rpg trainer action has to run. Follow stays suppressed
+    // because the value remains true through WORK.
+    if (classTrainerTravel && ownTravelTarget->GetStatus() == TravelStatus::TRAVEL_STATUS_WORK)
+        return MttUseless(bot, diag, "class_trainer_working");
+
+    if (!classTrainerTravel && !AI_VALUE(bool, "travel target traveling") && ownTravelTarget->GetStatus() != TravelStatus::TRAVEL_STATUS_READY)
+        return MttUseless(bot, diag, "not_traveling_or_ready");
 
     if (bot->IsTaxiFlying())
-        return false;
+        return MttUseless(bot, diag, "taxi_flying");
 
-    if (MEM_AI_VALUE(WorldPosition, "current position")->LastChangeDelay() < 10)
+    // Grind movement would otherwise keep this false until the travel clock
+    // expires. The class-trainer path replaces that movement.
+    if (!classTrainerTravel && MEM_AI_VALUE(WorldPosition, "current position")->LastChangeDelay() < 10)
 #ifndef MANGOSBOT_ZERO
         if (bot->IsMovingIgnoreFlying())
-            return false;
+            return MttUseless(bot, diag, "moving");
 #else
         if (bot->IsMoving())
-            return false;
+            return MttUseless(bot, diag, "moving");
 #endif
 
     if (!AI_VALUE(bool, "can move around"))
-        return false;
+        return MttUseless(bot, diag, "cannot_move_around");
 
     TravelTarget* travelTarget = AI_VALUE(TravelTarget*, "travel target");
 
@@ -228,34 +403,140 @@ bool MoveToTravelTargetAction::isUseful()
         for (auto& cond : conditions)
         {
             if (cond == "should travel named::guild order")
-                return false;
+                return MttUseless(bot, diag, "guild_order_follow");
         }
     }
 
-    if (bot->GetGroup() && !bot->GetGroup()->IsLeader(bot->GetObjectGuid()))
+    if (!classTrainerTravel && bot->GetGroup() && !bot->GetGroup()->IsLeader(bot->GetObjectGuid()))
         if (ai->HasStrategy("follow", BotState::BOT_STATE_NON_COMBAT) ||
             ai->HasStrategy("wander", BotState::BOT_STATE_NON_COMBAT) ||
             ai->HasStrategy("stay", BotState::BOT_STATE_NON_COMBAT) ||
             ai->HasStrategy("guard", BotState::BOT_STATE_NON_COMBAT))
             if (!travelTarget->IsForced())
-                return false;
+            {
+                std::string const reason = TravelGroupBlockReason(
+                    ai->HasStrategy("follow", BotState::BOT_STATE_NON_COMBAT),
+                    ai->HasStrategy("stay", BotState::BOT_STATE_NON_COMBAT),
+                    ai->HasStrategy("wander", BotState::BOT_STATE_NON_COMBAT),
+                    ai->HasStrategy("guard", BotState::BOT_STATE_NON_COMBAT));
+                float const dist = travelTarget->GetPosition() ? travelTarget->Distance(bot) : -1.f;
+                QuestLevelingDiag::LogTravelMoveTarget(bot, reason.c_str(), dist);
+                return MttUseless(bot, diag, "group_member");
+            }
 
     WorldPosition travelPos(*travelTarget->GetPosition());
 
     if (travelPos.isDungeon() && bot->GetGroup() && bot->GetGroup()->IsLeader(bot->GetObjectGuid()) && sTravelMgr.MapTransDistance(bot, travelPos, true) < sPlayerbotAIConfig.sightDistance && !AI_VALUE2(bool, "group and", "near leader"))
-        return false;
+        return MttUseless(bot, diag, "dungeon_wait_group");
      
+    // LOOT_PENDING_MOVEMENT_GUARD_20261002
+    // Pending attempts are deliberately hidden from "has available loot".
+    // Keep voluntary movement stopped until the attempt is resolved/released.
+    if (AI_VALUE(LootObjectStack*, "available loot")->IsPendingActive())
+    {
+        float const dist = travelTarget->GetPosition() ? travelTarget->Distance(bot) : -1.f;
+        QuestLevelingDiag::LogTravelMoveTarget(bot, "loot_pending", dist);
+        return MttUseless(bot, diag, "loot_pending");
+    }
+
     if (AI_VALUE(bool, "has available loot"))
     {
         LootObject lootObject = AI_VALUE(LootObjectStack*, "available loot")->GetLoot(sPlayerbotAIConfig.lootDistance);
         if (lootObject.IsLootPossible(bot))
-            return false;
+        {
+            float const dist = travelTarget->GetPosition() ? travelTarget->Distance(bot) : -1.f;
+            QuestLevelingDiag::LogTravelMoveTarget(bot, "loot", dist);
+            return MttUseless(bot, diag, "loot");
+        }
     }
 
-    if (!travelTarget->IsForced())
+    if (!classTrainerTravel && !travelTarget->IsForced())
         if (!CanFreeMoveValue::CanFreeMoveTo(ai, *travelTarget->GetPosition()))
-            return false;
+        {
+            float const dist = travelTarget->GetPosition() ? travelTarget->Distance(bot) : -1.f;
+            QuestLevelingDiag::LogTravelMoveTarget(bot, "free_move", dist);
+            return MttUseless(bot, diag, "free_move");
+        }
 
     return true;
+}
+
+bool UseQuestItemAction::Execute(Event& event)
+{
+    TravelTarget* target = AI_VALUE(TravelTarget*, "travel target");
+    if (!target || target->GetStatus() != TravelStatus::TRAVEL_STATUS_WORK || !target->GetPosition())
+        return false;
+
+    auto* dest = dynamic_cast<QuestObjectiveTravelDestination*>(target->GetDestination());
+    if (!dest)
+        return false;
+
+    float const useRange = QuestUseRange(bot, dest->GetEntry());
+    if (!(useRange > 0.f))
+        return false;
+
+    // A move already underway has to finish. Stopping here used to report
+    // success without casting.
+    if (bot->IsInCombat() || sServerFacade.isMoving(bot))
+        return false;
+
+    WorldPosition const point(*target->GetPosition());
+    float const pointDistance = target->Distance(bot);
+    if (pointDistance > useRange)
+    {
+        MoveTo(point.getMapId(), point.getX(), point.getY(), point.getZ(), false, false);
+        return false;
+    }
+
+    float const search = useRange + INTERACTION_DISTANCE;
+    Unit* unit = nullptr;
+    GameObject* go = nullptr;
+    int32 const entry = dest->GetEntry();
+    if (entry > 0)
+        unit = bot->FindNearestCreature(uint32(entry), search, true);
+    else if (entry < 0)
+        go = bot->FindNearestGameObject(quest_go_travel::GameObjectEntryFromSigned(entry), search);
+
+    WorldObject* object = unit ? static_cast<WorldObject*>(unit) : static_cast<WorldObject*>(go);
+    if (!object || point.distance(WorldPosition(object)) > search)
+        return false;
+
+    if (bot->GetDistance(object) > useRange)
+    {
+        MoveTo(object->GetMapId(), object->GetPositionX(), object->GetPositionY(), object->GetPositionZ(), false, false);
+        return false;
+    }
+
+    UseAction* use = dynamic_cast<UseAction*>(ai->GetAiObjectContext()->GetAction("use"));
+    if (!use)
+        return false;
+
+    Player* requester = event.getOwner() ? event.getOwner() : GetMaster();
+    std::list<Item*> questItems = AI_VALUE2(std::list<Item*>, "inventory items", "quest");
+    GuidPosition objectGuid(object);
+    quest_probe::Note(bot, dest->GetQuestId(), quest_probe::ItemAttempt, bot->GetDistance(object), entry, "use quest item");
+
+    bool used = false;
+    for (Item* item : questItems)
+    {
+        if (!item || !item->GetProto())
+            continue;
+        std::string const qualifier = Qualified::MultiQualify(
+            { std::to_string(item->GetProto()->ItemId), objectGuid.to_string() }, ",");
+        if (!AI_VALUE2(bool, "can use item on", qualifier))
+            continue;
+        used = use->UseCarriedItem(requester, item->GetEntry(), unit, go);
+        if (used)
+            break;
+    }
+
+    quest_probe::Note(bot, dest->GetQuestId(), used ? quest_probe::ItemSuccess : quest_probe::ItemFail,
+        bot->GetDistance(object), entry, "use quest item");
+    // GO_DRY_VISIT_G1_20261024: an item cast on the quest gameobject started;
+    // its credit may land after the cast. No-op unless organic own GO work.
+    if (used)
+        target->NoteQuestGoInteraction();
+    SetDuration(sPlayerbotAIConfig.globalCoolDown);
+    return used;
 }
 
