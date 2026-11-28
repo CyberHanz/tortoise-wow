@@ -11,7 +11,7 @@ namespace ai
 
     private:
         void TellGossipMenus(Player* requester);
-        bool ProcessGossip(Player* requester, ObjectGuid creatureGuid, int menuToSelect);
+        bool ProcessGossip(Player* requester, ObjectGuid creatureGuid, int menuToSelect, bool feedback = true);
         void TellGossipText(Player* requester, uint32 textId);
     };
 }

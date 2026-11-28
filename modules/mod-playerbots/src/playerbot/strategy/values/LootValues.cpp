@@ -1,6 +1,9 @@
 #include "playerbot/playerbot.h"
+#include <limits>
 #include "SharedValueContext.h"
 #include "LootValues.h"
+#include "playerbot/QuestGoTravel.h"
+#include "playerbot/TemplateRangeGate.h" // TEMPLATE_RANGE_C1_20261025
 #include "playerbot/strategy/actions/LootAction.h"
 
 using namespace ai;
@@ -45,7 +48,7 @@ LootItemList const& LootAccess::lootItems() const
 	return loot->items;
 }
 
-std::vector<LootItem*> LootAccess::GetLootContentFor(Player* /*player*/) const
+std::vector<LootItem*> LootAccess::GetLootContentFor(Player* player) const
 {
 	std::vector<LootItem*> retvec;
 	if (!loot)
@@ -56,7 +59,45 @@ std::vector<LootItem*> LootAccess::GetLootContentFor(Player* /*player*/) const
 	for (auto const& item : loot->items)
 		retvec.push_back(const_cast<LootItem*>(&item));
 
+	// QUEST_LOOT_VISIBLE_20261024: the player's own quest drops are part of what they can loot.
+	if (player)
+		for (LootItem const* questItem : QuestLootFor(player))
+			retvec.push_back(const_cast<LootItem*>(questItem));
+
 	return retvec;
+}
+
+// QUEST_LOOT_VISIBLE_20261024: Loot::FillLoot -> FillNotNormalLootFor fills the per-player quest
+// list at kill time (LootMgr.cpp). Read-only; at most MAX_NR_QUEST_ITEMS entries.
+std::vector<LootItem const*> LootAccess::QuestLootFor(Player const* player) const
+{
+	std::vector<LootItem const*> result;
+	if (!loot || !player)
+		return result;
+
+	QuestItemMap const& perPlayer = loot->GetPlayerQuestItems();
+	QuestItemMap::const_iterator itr = perPlayer.find(player->GetGUIDLow());
+	if (itr == perPlayer.end() || !itr->second)
+		return result;
+
+	for (QuestItem const& questItem : *itr->second)
+	{
+		if (questItem.is_looted || questItem.index >= loot->m_questItems.size())
+			continue;
+
+		LootItem const& item = loot->m_questItems[questItem.index];
+		// AllowedForPlayer re-checks the quest (needs_quest -> HasQuestForItem), so a drop the
+		// bot no longer needs does not keep the corpse "lootable".
+		if (!item.is_looted && item.AllowedForPlayer(player, loot->GetLootTarget()))
+			result.push_back(&item);
+	}
+
+	return result;
+}
+
+bool LootAccess::HasQuestLootFor(Player const* player) const
+{
+	return !QuestLootFor(player).empty();
 }
 
 // Get loot status for a specified player.
@@ -175,7 +216,8 @@ DropMap* ItemDropMapValue::Calculate()
 {
 	DropMap* dropMap = new DropMap;
 
-	for (uint32 itemId = 0; itemId < sItemStorage.GetMaxEntry(); itemId++)
+	// TEMPLATE_RANGE_C1_20261025: legacy RNDBOT range; items above it are in "drop map extension".
+	for (uint32 itemId = 0; itemId < sItemStorage.GetLegacyMaxEntry(); itemId++)
 	{
 		ItemPrototype const* proto = sItemStorage.LookupEntry<ItemPrototype>(itemId);
 
@@ -212,7 +254,8 @@ DropMap* DropMapValue::Calculate()
 
 	int32 sEntry;
 
-	for (uint32 entry = 0; entry < sCreatureStorage.GetMaxEntry(); entry++)
+	// TEMPLATE_RANGE_C1_20261025: legacy RNDBOT range; templates above it are in "drop map extension".
+	for (uint32 entry = 0; entry < sCreatureStorage.GetLegacyMaxEntry(); entry++)
 	{
 		sEntry = entry;
 
@@ -234,7 +277,7 @@ DropMap* DropMapValue::Calculate()
 		}
 	}
 
-	for (uint32 entry = 0; entry < sGOStorage.GetMaxEntry(); entry++)
+	for (uint32 entry = 0; entry < sGOStorage.GetLegacyMaxEntry(); entry++)
 	{
 		sEntry = entry;
 
@@ -318,18 +361,160 @@ std::list<uint32> EntryLootListValue::Calculate()
 	return items;
 }
 
+// TEMPLATE_RANGE_C1_20261025 ------------------------------------------------
+namespace
+{
+	void AddLootPairs(DropMap* map, LootTemplateAccess const* lTemplateA, int32 source)
+	{
+		if (!lTemplateA)
+			return;
+
+		for (LootStoreItem const& lItem : lTemplateA->Entries)
+			map->insert(std::make_pair(lItem.itemid, source));
+
+		for (LootLootGroupAccess const& group : lTemplateA->Groups)
+		{
+			for (LootStoreItem const& lItem : group.ExplicitlyChanced)
+				map->insert(std::make_pair(lItem.itemid, source));
+
+			for (LootStoreItem const& lItem : group.EqualChanced)
+				map->insert(std::make_pair(lItem.itemid, source));
+		}
+	}
+}
+
+// Same pairs DropMapValue/ItemDropMapValue build, for the existing templates at
+// or above the legacy thresholds only. One pass at startup (shared value);
+// creatures 80, gameobjects ~12k, items ~140 templates on Tortoise.
+DropMap* DropMapExtensionValue::Calculate()
+{
+	DropMap* ext = new DropMap;
+
+	for (uint32 entry : template_range::ExtensionEntries(sCreatureStorage.GetEntries(), sCreatureStorage.GetLegacyMaxEntry()))
+	{
+		if (entry > uint32(std::numeric_limits<int32>::max()))
+			continue;
+		AddLootPairs(ext, DropMapValue::GetLootTemplate(ObjectGuid(HIGHGUID_UNIT, entry, uint32(1)), LOOT_CORPSE), int32(entry));
+	}
+
+	for (uint32 entry : template_range::ExtensionEntries(sGOStorage.GetEntries(), sGOStorage.GetLegacyMaxEntry()))
+	{
+		if (entry > uint32(std::numeric_limits<int32>::max()))
+			continue;
+		AddLootPairs(ext, DropMapValue::GetLootTemplate(ObjectGuid(HIGHGUID_GAMEOBJECT, entry, uint32(1)), LOOT_CORPSE), -int32(entry));
+	}
+
+	// Item containers above the legacy item threshold.
+	DropMap extItemDrops;
+	for (uint32 itemId : template_range::ExtensionEntries(sItemStorage.GetEntries(), sItemStorage.GetLegacyMaxEntry()))
+	{
+		ItemPrototype const* proto = sItemStorage.LookupEntry<ItemPrototype>(itemId);
+		if (!proto || !(proto->Flags & ITEM_FLAG_HAS_LOOT))
+			continue;
+		AddLootPairs(&extItemDrops, DropMapValue::GetLootTemplate(ObjectGuid(HIGHGUID_ITEM, itemId, uint32(1)), LOOT_CORPSE), int32(itemId));
+	}
+
+	// Items that drop from items, as DropMapValue does, but only the pairs the
+	// legacy map does not already have: legacy containers dropped by an
+	// extension source, and extension containers dropped by any source.
+	DropMap* legacy = GAI_VALUE(DropMap*, "drop map");
+	DropMap* legacyItemDrops = GAI_VALUE(DropMap*, "item drop map");
+
+	std::vector<std::pair<uint32, int32>> staged;
+	if (legacyItemDrops)
+	{
+		for (auto& [lootItemId, sourceItemId] : *legacyItemDrops)
+		{
+			auto range = ext->equal_range(sourceItemId);
+			for (auto itr = range.first; itr != range.second; ++itr)
+				staged.emplace_back(lootItemId, itr->second);
+		}
+	}
+
+	for (auto& [lootItemId, sourceItemId] : extItemDrops)
+	{
+		if (legacy)
+		{
+			auto range = legacy->equal_range(sourceItemId);
+			for (auto itr = range.first; itr != range.second; ++itr)
+				staged.emplace_back(lootItemId, itr->second);
+		}
+		auto range = ext->equal_range(sourceItemId);
+		for (auto itr = range.first; itr != range.second; ++itr)
+			staged.emplace_back(lootItemId, itr->second);
+	}
+
+	for (auto& drop : staged)
+		ext->insert(drop);
+
+	return ext;
+}
+
+std::list<int32> ItemDropListFullValue::Calculate()
+{
+	uint32 itemId = stoi(getQualifier());
+
+	std::list<int32> extension;
+	if (DropMap* ext = GAI_VALUE(DropMap*, "drop map extension"))
+	{
+		auto range = ext->equal_range(itemId);
+		for (auto itr = range.first; itr != range.second; ++itr)
+			extension.push_back(itr->second);
+	}
+
+	return template_range::Concat(GAI_VALUE2(std::list<int32>, "item drop list", int32(itemId)), extension);
+}
+
+std::list<uint32> EntryLootListFullValue::Calculate()
+{
+	int32 entry = stoi(getQualifier());
+
+	std::list<uint32> extension;
+	if (DropMap* ext = GAI_VALUE(DropMap*, "drop map extension"))
+	{
+		for (auto it = ext->begin(); it != ext->end(); ++it)
+			if (it->second == entry)
+				extension.push_back(it->first);
+	}
+
+	return template_range::Concat(GAI_VALUE2(std::list<uint32>, "entry loot list", entry), extension);
+}
+
+bool template_range::SeesTemplateExtension(Player* bot)
+{
+	return bot && bot->GetSession() && sPlayerbotAIConfig.IsOrganicCreateBotAccount(bot->GetSession()->GetAccountId());
+}
+
+std::list<int32> template_range::ItemDropSources(Player* bot, uint32 itemId)
+{
+	if (SeesTemplateExtension(bot))
+		return GAI_VALUE2(std::list<int32>, "item drop list full", int32(itemId));
+	return GAI_VALUE2(std::list<int32>, "item drop list", int32(itemId));
+}
+
+std::list<uint32> template_range::EntryLootItems(Player* bot, int32 entry)
+{
+	if (SeesTemplateExtension(bot))
+		return GAI_VALUE2(std::list<uint32>, "entry loot list full", entry);
+	return GAI_VALUE2(std::list<uint32>, "entry loot list", entry);
+}
+// ---------------------------------------------------------------------------
+
 //What is the item's loot chance?
 float LootChanceValue::Calculate()
 {
 	int32 entry = getMultiQualifierInt(getQualifier(), 0, " ");
 	uint32 itemId = getMultiQualifierInt(getQualifier(), 1, " ");
 
-	LootTemplateAccess const* lTemplateA;
+	LootTemplateAccess const* lTemplateA = nullptr;
 
+	// QUEST_GO_TRAVEL_20261021: drop-map gameobject entries are negative.
+	// The guid constructor takes the entry as uint32 and keeps 24 bits, so
+	// the signed value has to be made positive first.
 	if (entry > 0)
-		lTemplateA = DropMapValue::GetLootTemplate(ObjectGuid(HIGHGUID_UNIT, entry, uint32(1)), LOOT_CORPSE);
-	else
-		lTemplateA = DropMapValue::GetLootTemplate(ObjectGuid(HIGHGUID_GAMEOBJECT, entry, uint32(1)), LOOT_CORPSE);
+		lTemplateA = DropMapValue::GetLootTemplate(ObjectGuid(HIGHGUID_UNIT, uint32(entry), uint32(1)), LOOT_CORPSE);
+	else if (uint32 goEntry = quest_go_travel::GameObjectEntryFromSigned(entry))
+		lTemplateA = DropMapValue::GetLootTemplate(ObjectGuid(HIGHGUID_GAMEOBJECT, goEntry, uint32(1)), LOOT_CORPSE);
 
 	if (lTemplateA)
 	{
@@ -358,7 +543,9 @@ itemUsageMap EntryLootUsageValue::Calculate()
 {
 	itemUsageMap items;
 
-	for (auto itemId : GAI_VALUE2(std::list<uint32>, "entry loot list", getQualifier()))
+	// TEMPLATE_RANGE_C1_20261025: organic TESTBOTs also see templates above the legacy range.
+	char const* const lootListName = template_range::SeesTemplateExtension(bot) ? "entry loot list full" : "entry loot list";
+	for (auto itemId : GAI_VALUE2(std::list<uint32>, lootListName, getQualifier()))
 	{
 		items[AI_VALUE2(ItemUsage, "item usage", itemId)].push_back(itemId);
 	}
@@ -368,7 +555,9 @@ itemUsageMap EntryLootUsageValue::Calculate()
 
 bool HasUpgradeValue::Calculate()
 {
-	for (auto itemId : GAI_VALUE2(std::list<uint32>, "entry loot list", getQualifier()))
+	// TEMPLATE_RANGE_C1_20261025: organic TESTBOTs also see templates above the legacy range.
+	char const* const lootListName = template_range::SeesTemplateExtension(bot) ? "entry loot list full" : "entry loot list";
+	for (auto itemId : GAI_VALUE2(std::list<uint32>, lootListName, getQualifier()))
 	{
 		ForceItemUsage forceUsage = AI_VALUE2_EXISTS(ForceItemUsage, "force item usage", itemId, ForceItemUsage::FORCE_USAGE_NONE);
 
@@ -404,6 +593,18 @@ uint32 StackSpaceForItem::Calculate()
 	
 	if (AI_VALUE(uint8, "bag space") <= 80)
 		return maxValue;
+
+	// QUEST_LOOT_BAGPOLICY_20261024: the anti-hoarding brake below is policy, not capacity. It
+	// must not hold back an item an incomplete quest still needs (required or source item).
+	// Use the real inventory instead. When even one does not fit, fall through: the brake then
+	// reports 0 and StoreLootAction's full-bag recovery (LootAction.cpp) may free a trash slot.
+	// Only reached above 80% bag use without a real master, so RNDBOT looting is unchanged below.
+	if (bot->HasQuestForItem(itemId) || ItemUsageValue::IsNeededForQuest(bot, itemId))
+	{
+		ItemPosCountVec dest;
+		if (bot->CanStoreNewItem(NULL_BAG, NULL_SLOT, dest, itemId, 1) == EQUIP_ERR_OK)
+			return maxValue;
+	}
 
 	uint32 maxStack = proto->GetMaxStackSize();
 	if (maxStack == 1)

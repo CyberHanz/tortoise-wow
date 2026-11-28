@@ -1,5 +1,6 @@
 
 #include "playerbot/playerbot.h"
+#include "playerbot/DisableProfessions.h" // DISABLE_PROFESSIONS_20261104
 #include "playerbot/PerformanceMonitor.h"
 #include "BuyAction.h"
 #include "playerbot/strategy/ItemVisitors.h"
@@ -7,6 +8,7 @@
 #include "playerbot/strategy/values/BudgetValues.h"
 #include "playerbot/strategy/values/MountValues.h"
 #include "playerbot/strategy/values/GuildValues.h"
+#include "playerbot/GearProgress.h" // GEAR_PROGRESS_W1_20261026
 
 using namespace ai;
 
@@ -45,10 +47,8 @@ bool BuyAction::Execute(Event& event)
             //Bot will buy until no useful items are left.
 
             VendorItemData const* tItems = pCreature->GetVendorItems();
-            VendorItemData const* vItems = {};
-#ifndef MANGOSBOT_ZERO                
-            vItems = pCreature->GetVendorTemplateItems();
-#endif
+            // GEAR_PIPELINE_W1_20261124: Turtle Classic supports both lists.
+            VendorItemData const* vItems = pCreature->GetVendorTemplateItems();
             if (!tItems && !vItems)
                 continue;
             
@@ -93,9 +93,49 @@ bool BuyAction::Execute(Event& event)
                 }
 #endif
 
+                // GEAR_PROGRESS_W1_20261026 P: organic TESTBOTs judge vendor armor and weapons
+                // against what they wear now (an earlier piece may just have been bought).
+                if (IsOrganicGearBot(bot) && bot->GetLevel() < gear_progress::kMaxLevel && (proto->Class == ITEM_CLASS_ARMOR || proto->Class == ITEM_CLASS_WEAPON))
+                    RESET_AI_VALUE2(ItemUsage, "item usage", tItem->item);
+
                 for (uint32 n = 0; n < 10; ++n) //Buy 10 times or until no longer usefull/possible 
                 {
                     ItemUsage usage = AI_VALUE2(ItemUsage, "item usage", tItem->item);
+
+                    // QUEST_VENDOR_BUY_C2_20261025: organic TESTBOTs buy a still-needed quest
+                    // objective item when their total money covers the lots still needed (the
+                    // trip's rule). Re-evaluated every lot, so it stops at the needed count.
+                    // false for every other bot and item: the checks below are unchanged.
+                    bool const organicQuestBuy = OrganicQuestVendorBuyAllowed(bot, proto, price);
+
+                    // GEAR_PROGRESS_W1_20261026 P: organic TESTBOTs below level 20 buy vendor
+                    // armor and weapons only through OrganicGearBuyAllowed: a clear upgrade
+                    // for an empty or worse slot, never a second copy, price within the gear
+                    // budget (repair, ammo, AH, guild, class spells and quest items reserved).
+                    // One piece, then equip upgrades. Every other bot and item: unchanged.
+                    if (!organicQuestBuy && OrganicGearBuyApplies(bot, proto, usage))
+                    {
+#ifndef MANGOSBOT_ZERO
+                        if (iece)
+                            break;
+#endif
+                        if (!OrganicGearBuyAllowed(bot, proto, price, usage))
+                            break;
+
+                        bool gearBought = BuyItem(requester, tItems, vendorguid, proto, bought, usage);
+                        if (!gearBought)
+                            gearBought = BuyItem(requester, vItems, vendorguid, proto, bought, usage);
+
+                        result |= gearBought;
+                        if (gearBought)
+                        {
+                            RESET_AI_VALUE2(ItemUsage, "item usage", tItem->item);
+                            RESET_AI_VALUE2(std::list<Item*>, "inventory items", ChatHelper::formatItem(proto));
+                            ai->DoSpecificAction("equip upgrades", event, true);
+                            RESET_AI_VALUE2(ItemUsage, "item usage", tItem->item);
+                        }
+                        break;
+                    }
 
                     uint32 moneyKey = 0;
                     bool usageAllowed = true;
@@ -103,7 +143,10 @@ bool BuyAction::Execute(Event& event)
                     {
                         case ItemUsage::ITEM_USAGE_EQUIP: moneyKey = (uint32)NeedMoneyFor::gear; break;
                         case ItemUsage::ITEM_USAGE_USE: moneyKey = (uint32)NeedMoneyFor::consumables; break;
-                        case ItemUsage::ITEM_USAGE_SKILL: moneyKey = (uint32)NeedMoneyFor::tradeskill; break;
+                        case ItemUsage::ITEM_USAGE_SKILL:
+                            moneyKey = (uint32)NeedMoneyFor::tradeskill;
+                            usageAllowed = !disable_professions::Active(ai); // DISABLE_PROFESSIONS_20261104
+                            break;
                         case ItemUsage::ITEM_USAGE_AMMO: moneyKey = (uint32)NeedMoneyFor::ammo; break;
                         case ItemUsage::ITEM_USAGE_QUEST:
                         case ItemUsage::ITEM_USAGE_FORCE_NEED:
@@ -114,14 +157,17 @@ bool BuyAction::Execute(Event& event)
                             break;
                         default: usageAllowed = false; break;
                     }
-                    if (!usageAllowed)
+                    if (!usageAllowed && !organicQuestBuy)
                         break;
 
                     // Gold affordability 
+                    if (!organicQuestBuy)
+                    {
                     RESET_AI_VALUE2(uint32, "free money for", moneyKey);
                     uint32 money = AI_VALUE2(uint32, "free money for", moneyKey);
                     if (price > money)
                         break;
+                    }
 
 #ifndef MANGOSBOT_ZERO
                     // ExtendedCost check
@@ -150,11 +196,11 @@ bool BuyAction::Execute(Event& event)
                     }
 #endif
 
-                    if (usage == ItemUsage::ITEM_USAGE_USE && ItemUsageValue::CurrentStacks(ai, proto) >= 1)
+                    if (!organicQuestBuy && usage == ItemUsage::ITEM_USAGE_USE && ItemUsageValue::CurrentStacks(ai, proto) >= 1)
                         break;
 
                     // Stop buying reagents/recipes once we have 1 stack
-                    if (usage == ItemUsage::ITEM_USAGE_SKILL && ItemUsageValue::CurrentStacks(ai, proto) >= 1)
+                    if (!organicQuestBuy && usage == ItemUsage::ITEM_USAGE_SKILL && ItemUsageValue::CurrentStacks(ai, proto) >= 1)
                         break;
 
                     bool didBuy = false;
@@ -180,7 +226,7 @@ bool BuyAction::Execute(Event& event)
             }
 
             // Exception for crafting bots with guild order - Buy profession reagents from vendor first for more efficient crafting.
-            if (AI_VALUE(bool, "needs profession reagents"))
+            if (!disable_professions::Active(ai) && AI_VALUE(bool, "needs profession reagents")) // DISABLE_PROFESSIONS_20261104
             {
                 std::vector<uint32> missingReagents = NeedsProfessionReagentsValue::GetMissingReagents(ai);
 

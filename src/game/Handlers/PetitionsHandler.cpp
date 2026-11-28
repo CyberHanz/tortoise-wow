@@ -286,17 +286,26 @@ void WorldSession::HandlePetitionSignOpcode(WorldPacket & recv_data)
     recv_data >> itemGuid;                              // item guid
     recv_data >> unk;
 
+    TrySignPetition(itemGuid);
+}
+
+bool WorldSession::TrySignPetition(ObjectGuid itemGuid, ObjectGuid expectedOwner)
+{
+    // GUILD_PETITION_DUPLICATE_FIX_20261109: share the native outcome with bot callers.
     Petition* petition = sGuildMgr.GetPetitionByCharterGuid(itemGuid);
 
     if (!petition)
     {
         sLog.outError("[PetitionHandler] No petition exists for charter with guid %u for signer %s",
             itemGuid.GetCounter(), _player->GetGuidStr().c_str());
-        return;
+        return false;
     }
 
+    if (expectedOwner && petition->GetOwnerGuid() != expectedOwner)
+        return false;
+
     if (petition->IsComplete()) // reached maximum number of signatures for this petition
-        return;
+        return false;
 
     if (petition->GetOwnerGuid() == _player->GetObjectGuid())
     {
@@ -305,32 +314,32 @@ void WorldSession::HandlePetitionSignOpcode(WorldPacket & recv_data)
         data << ObjectGuid(_player->GetObjectGuid());
         data << uint32(PETITION_SIGN_CANT_SIGN_OWN);
         SendPacket(&data);
-        return;
+        return false;
     }
 
     // not let enemies sign guild charter
     if (!sWorld.getConfig(CONFIG_BOOL_ALLOW_TWO_SIDE_INTERACTION_GUILD) && GetPlayer()->GetTeam() != petition->GetTeam())
     {
         SendGuildCommandResult(GUILD_CREATE_S, "", ERR_GUILD_NOT_ALLIED);
-        return;
+        return false;
     }
 
     if (_player->GetGuildId())
     {
         SendGuildCommandResult(GUILD_INVITE_S, _player->GetName(), ERR_ALREADY_IN_GUILD_S);
-        return;
+        return false;
     }
     if (_player->GetGuildIdInvited())
     {
         SendGuildCommandResult(GUILD_INVITE_S, _player->GetName(), ERR_ALREADY_INVITED_TO_GUILD_S);
-        return;
+        return false;
     }
 
     uint8 signs = petition->GetSignatureCount();
 
     // Client hard limit at 9 signatures
     if (signs >= 9)
-        return;
+        return false;
 
     //client doesn't allow to sign petition two times by one character, but not check sign by another character from same account
     //not allow sign another player from already sign player account
@@ -348,7 +357,7 @@ void WorldSession::HandlePetitionSignOpcode(WorldPacket & recv_data)
         // but sending SMSG_PETITION_SIGN_RESULTS does nothing for the owner here
         if (Player *owner = sObjectMgr.GetPlayer(petition->GetOwnerGuid()))
             owner->GetSession()->SendGuildCommandResult(GUILD_INVITE_S, _player->GetName(), ERR_ALREADY_INVITED_TO_GUILD_S);
-        return;
+        return false;
     }
 
     // Before signing a new signature, delete any previous existing one.
@@ -378,7 +387,10 @@ void WorldSession::HandlePetitionSignOpcode(WorldPacket & recv_data)
         // update for owner if online
         if (Player *owner = sObjectMgr.GetPlayer(petition->GetOwnerGuid()))
             owner->GetSession()->SendPacket(&data);
+        return true;
     }
+
+    return false;
 }
 
 void WorldSession::HandlePetitionDeclineOpcode(WorldPacket & recv_data)

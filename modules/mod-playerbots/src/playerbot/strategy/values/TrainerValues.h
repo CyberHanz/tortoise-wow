@@ -42,5 +42,17 @@ namespace ai
 
         virtual uint32 Calculate() override;
     };
+
+    // CLASS_QUEST_TRAINER_PLAN_20261121: green spells of this trainer type
+    // whose listed cost is within moneyAfterReserves. cheapest is the
+    // smallest of those costs, or 0 when the only affordable spell is free.
+    void CountAffordableTrainerSpells(PlayerbotAI* ai, TrainerType type, uint32 moneyAfterReserves, uint32& affordableCount, uint32& cheapestCost);
+
+    class NearbyClassTrainerValue : public BoolCalculatedValue
+    {
+    public:
+        NearbyClassTrainerValue(PlayerbotAI* ai) : BoolCalculatedValue(ai, "nearby class trainer", 30) {}
+        virtual bool Calculate() override;
+    };
 }
 

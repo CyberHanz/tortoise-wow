@@ -49,12 +49,14 @@ bool GuildShareItemAction::Execute(Event& event)
                 return false;
             }
 
+            ItemPrototype const* givenProto = item->GetProto(); // UAF_MOVEITEM_RETURN_20261026: read before the move, a stack merge may delete item
             bot->MoveItemFromInventory(item->GetBagSlot(), item->GetSlot(), true);
             item->SetOwnerGuid(receiver->GetObjectGuid());
-            receiver->MoveItemToInventory(dest, item, true);
+            Item* stored = // UAF_MOVEITEM_RETURN_20261026: returned stack (item itself or merge target); item may be deleted
+            receiver->MoveItemToInventory(dest, item, true, true); // INV_SAVE_DUPKEY_20261026: item already in character_inventory -> CHANGED (UPDATE), not NEW (INSERT); same as core Trade
 
             std::ostringstream receiverOut;
-            receiverOut << "Got " << chat->formatItem(item, giveCount) << " from guild member " << bot->GetName();
+            receiverOut << "Got " << (stored ? chat->formatItem(stored, giveCount) : chat->formatItem(givenProto, giveCount)) << " from guild member " << bot->GetName(); // UAF_MOVEITEM_RETURN_20261026
             receiverAi->TellPlayerNoFacing(receiverAi->GetMaster(), receiverOut.str(), PlayerbotSecurityLevel::PLAYERBOT_SECURITY_ALLOW_ALL, false);
         }
         else

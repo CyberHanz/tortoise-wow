@@ -1,5 +1,6 @@
 
 #include "playerbot/playerbot.h"
+#include "BgAiMeasure.h" // AI_BATCH_PROFILE_20261105
 #include "Value.h"
 #include "playerbot/PerformanceMonitor.h"
 #include "playerbot/ChatHelper.h"
@@ -59,7 +60,10 @@ Unit* UnitCalculatedValue::Get()
     {
         lastCheckTime = now;
 
-        auto pmo = sPerformanceMonitor.start(PERF_MON_VALUE, AiNamedObject::getName(), ai);
+        // AI_ENGINE_BOOKKEEPING_20261108: the name is copied only for an active monitor/profiler.
+        auto pmo = sPerformanceMonitor.startLazy(PERF_MON_VALUE, [this] { return AiNamedObject::getName(); }, ai);
+        BgAi::ValueScope bgValue(BgAi::Current() ? AiNamedObject::getName() : std::string()); // AI_BATCH_PROFILE_20261105
+        ai::engine_cost_diag::ValueCalc<UnitCalculatedValue> diagValue(this); // AI_ENGINE_COST_DIAG_20261108
         value = Calculate();
         m_guid = value ? value->GetObjectGuid() : ObjectGuid();
         return value;

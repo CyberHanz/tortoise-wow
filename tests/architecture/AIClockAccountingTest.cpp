@@ -16,6 +16,12 @@ class PlayerbotAI : public PlayerbotAIBase
 {
 public:
     bool pending = false;
+    // Stand-ins for the atomics on PlayerbotAI. Ambient chatReplyInFlight
+    // must not force a tick; only a player-directed reply or in-flight
+    // player-directed generation does.
+    bool chatReplyInFlight = false;
+    bool playerDirectedReplyWake = false;
+    bool playerDirectedChatReplyInFlight = false;
     bool HasPendingTransition() const { return pending; }
 };
 struct Player
@@ -23,9 +29,27 @@ struct Player
     uint32 m_lastAIUpdateMs = 1000;
     PlayerbotAI* ai = nullptr;
 #include "AIClock.inc"
+    void* m_groupInvite = nullptr;
+    void* GetGroupInvite() { return m_groupInvite; }
 };
 struct { bool enabled = true; } sPlayerbotAIConfig;
 PlayerbotAI* GetBotAI(Player* player) { return player->ai; }
+// Same predicate as PlayerbotInteractionWake::ShouldForceUpdate. The
+// extracted IsAIUpdateDue calls it before advancing a not-yet-due delay.
+class PlayerbotInteractionWake
+{
+public:
+    static bool IsActive(PlayerbotAI const* ai)
+    {
+        return ai && (ai->playerDirectedReplyWake || ai->playerDirectedChatReplyInFlight);
+    }
+    static bool ShouldForceUpdate(Player* player, PlayerbotAI* ai)
+    {
+        if (!player || !ai)
+            return false;
+        return player->GetGroupInvite() || IsActive(ai);
+    }
+};
 struct ScriptBase { virtual bool IsAIUpdateDue(Player*, uint32) = 0; };
 struct Script : ScriptBase
 {
@@ -88,5 +112,51 @@ int main()
     Require(!Tick(p, script, 11000, true));
     sPlayerbotAIConfig.enabled = true;
     Require(Tick(p, script, 11100, false, false, true)); // foreground bypasses idle budget
+
+    // A not-yet-due bot becomes due for a group invite or a player-directed
+    // wake. Due work is left for the AI call: a missed budget keeps the delay
+    // and the clock. Ambient chat does not wake. A disabled module ignores it.
+    static int groupInvite;
+    p.m_lastAIUpdateMs = 1000; p.m_groupInvite = nullptr;
+    ai.aiInternalUpdateDelay = 500; ai.pending = false;
+    ai.chatReplyInFlight = true;
+    ai.playerDirectedReplyWake = false; ai.playerDirectedChatReplyInFlight = false;
+    Require(!PlayerbotInteractionWake::ShouldForceUpdate(nullptr, &ai));
+    Require(!PlayerbotInteractionWake::ShouldForceUpdate(&p, nullptr));
+    Require(!PlayerbotInteractionWake::ShouldForceUpdate(&p, &ai));
+    Require(!Tick(p, script, 1100, true));
+    Require(ai.aiInternalUpdateDelay == 400 && p.m_lastAIUpdateMs == 1100);
+
+    p.m_lastAIUpdateMs = 1000; ai.aiInternalUpdateDelay = 500; ai.chatReplyInFlight = false;
+    ai.playerDirectedReplyWake = true;
+    Require(PlayerbotInteractionWake::ShouldForceUpdate(&p, &ai));
+    Require(Tick(p, script, 1100, true));
+    Require(ai.aiInternalUpdateDelay == 400 && p.m_lastAIUpdateMs == 1100);
+
+    p.m_lastAIUpdateMs = 1000; ai.aiInternalUpdateDelay = 500;
+    ai.playerDirectedReplyWake = false; ai.playerDirectedChatReplyInFlight = true;
+    Require(Tick(p, script, 1100, true));
+    Require(ai.aiInternalUpdateDelay == 400 && p.m_lastAIUpdateMs == 1100);
+
+    p.m_lastAIUpdateMs = 1000; ai.aiInternalUpdateDelay = 500;
+    ai.playerDirectedChatReplyInFlight = false; p.m_groupInvite = &groupInvite;
+    Require(PlayerbotInteractionWake::ShouldForceUpdate(&p, &ai));
+    Require(Tick(p, script, 1100, true));
+    Require(ai.aiInternalUpdateDelay == 400 && p.m_lastAIUpdateMs == 1100);
+
+    p.m_lastAIUpdateMs = 1000; ai.aiInternalUpdateDelay = 500; p.m_groupInvite = nullptr;
+    ai.playerDirectedReplyWake = true;
+    Require(!Tick(p, script, 1100, false));
+    Require(ai.aiInternalUpdateDelay == 500 && p.m_lastAIUpdateMs == 1000);
+
+    sPlayerbotAIConfig.enabled = false;
+    Require(!Tick(p, script, 1200, true));
+    Require(ai.aiInternalUpdateDelay == 500);
+    sPlayerbotAIConfig.enabled = true;
+    ai.playerDirectedReplyWake = false;
+    Require(!Tick(p, script, 1300, true));
+    Require(ai.aiInternalUpdateDelay == 400 && p.m_lastAIUpdateMs == 1300);
+
     std::cout << "Native elapsed accounting: deferral, not-due, stale, wrap, cap, transition passed\n";
+    std::cout << "Interaction wake: invite, player-directed reply, missed budget, disabled module passed\n";
 }

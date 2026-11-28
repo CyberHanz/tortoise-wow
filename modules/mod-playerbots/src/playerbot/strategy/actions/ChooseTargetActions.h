@@ -20,8 +20,9 @@ namespace ai
     {
     public:
         DpsAssistAction(PlayerbotAI* ai) : AttackAction(ai, "dps assist") {}
-        std::string GetTargetName() override { return "dps target"; } 
+        std::string GetTargetName() override { return "dps target"; }
         bool isUseful() override;
+        bool Execute(Event& event) override;
     };
 
     class TankAssistAction : public AttackAction

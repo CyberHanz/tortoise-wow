@@ -1396,6 +1396,11 @@ struct SpellScript
 {
     virtual ~SpellScript() = default;
 
+    // Gameobject the spell looks for around the caster. 0 means it does not.
+    virtual uint32 RequiredNearbyGameObject() const { return 0; }
+    // Yards that object must be within. 0 means the spell range is enough.
+    virtual float RequiredNearbyRange() const { return 0.f; }
+
     virtual void OnInit(Spell* /*spell*/) {}
     virtual void OnSuccessfulStart(Spell* /*spell*/) const {}
     virtual void OnSuccessfulFinish(Spell* /*spell*/) const {}
@@ -1608,6 +1613,12 @@ class ScriptMgr
         SpellScript* GetSpellScript(SpellEntry const* pSpell);
         AuraScript* GetAuraScript(SpellEntry const* pSpell);
 
+        // Extra target rule a spell enforces outside the spell template
+        // (a creature aura the effect checks). No entry means no extra rule.
+        typedef bool (*SpellExtraTargetCheck)(Unit* target);
+        void RegisterSpellExtraTargetCheck(uint32 spellId, SpellExtraTargetCheck check);
+        bool SpellExtraTargetAllows(uint32 spellId, Unit* target) const;
+
         bool OnGossipHello(Player* pPlayer, Creature* pCreature);
         bool OnGossipHello(Player* pPlayer, GameObject* pGameObject);
         bool OnGossipSelect(Player* pPlayer, Creature* pCreature, uint32 sender, uint32 action, const char* code);
@@ -1632,6 +1643,9 @@ class ScriptMgr
 
         typedef std::unordered_map<uint32, Script*> QuestScriptMap;
         QuestScriptMap m_questScripts;
+
+        typedef std::unordered_map<uint32, SpellExtraTargetCheck> SpellExtraTargetMap;
+        SpellExtraTargetMap m_spellExtraTarget;
 
     private:
         bool OnQuestAcceptByScript(Player* pPlayer, Quest const* pQuest);

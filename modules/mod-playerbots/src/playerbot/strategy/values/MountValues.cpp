@@ -210,7 +210,7 @@ std::vector<MountValue> FullMountListValue::Calculate()
 {
     std::vector<MountValue> mounts;
 
-    for (uint32 id = 0; id < sItemStorage.GetMaxEntry(); ++id)
+    for (uint32 id = 0; id < sItemStorage.GetLegacyMaxEntry(); ++id) // TEMPLATE_RANGE_C1_20261025: legacy RNDBOT/shared range (not an organic limit)
     {
         ItemPrototype const* pProto = sItemStorage.LookupEntry<ItemPrototype>(id);
         if (!pProto)

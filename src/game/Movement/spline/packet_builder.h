@@ -31,7 +31,7 @@ namespace Movement
             static void WriteCommonMonsterMovePart(const MoveSpline& mov, WorldPacket& data);
         public:
 
-            static int WriteMonsterMove(const MoveSpline& mov, WorldPacket& data, int firstPoint = 1);
+            static int WriteMonsterMove(const MoveSpline& mov, WorldPacket& data);
             static void WriteCreate(const MoveSpline& mov, ByteBuffer& data);
     };
 }

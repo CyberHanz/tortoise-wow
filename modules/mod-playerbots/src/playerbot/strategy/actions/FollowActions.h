@@ -10,7 +10,6 @@ namespace ai
 		FollowAction(PlayerbotAI* ai, std::string name = "follow") : MovementAction(ai, name) {}
 		virtual bool Execute(Event& event) override;
         virtual bool isUseful() override;
-        virtual bool CanDeadFollow(Unit* target);
 	};
 
 	class StopFollowAction : public MovementAction {

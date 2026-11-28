@@ -22,7 +22,7 @@ namespace ai
 #endif
 
     protected:
-        void DestroyItem(FindItemVisitor* visitor, Player* requester);
+        void DestroyItem(FindItemVisitor* visitor, Player* requester, bool automatic = true);
     };
 
     class SmartDestroyItemAction : public DestroyItemAction 

@@ -36,11 +36,11 @@ class WorldPacket : public ByteBuffer
         }
         explicit WorldPacket(uint16 opcode, size_t res=200) : ByteBuffer(res), m_opcode(opcode), m_recvdTime(0) { }
                                                             // copy constructor
-        WorldPacket(const WorldPacket &packet)              : ByteBuffer(packet), m_opcode(packet.m_opcode), m_recvdTime(0)
+        WorldPacket(const WorldPacket &packet)              : ByteBuffer(packet), m_opcode(packet.m_opcode), m_recvdTime(0), m_lootContextVersion(packet.m_lootContextVersion), m_finishConsumableLoot(packet.m_finishConsumableLoot)
         {
         }
 
-        WorldPacket(WorldPacket &&packet) : ByteBuffer(std::move(packet)), m_opcode(packet.m_opcode), m_recvdTime(packet.m_recvdTime)
+        WorldPacket(WorldPacket &&packet) : ByteBuffer(std::move(packet)), m_opcode(packet.m_opcode), m_recvdTime(packet.m_recvdTime), m_lootContextVersion(packet.m_lootContextVersion), m_finishConsumableLoot(packet.m_finishConsumableLoot)
         {
         }
 
@@ -48,6 +48,8 @@ class WorldPacket : public ByteBuffer
         {
             m_opcode = rhs.m_opcode;
             m_recvdTime = rhs.m_recvdTime;
+            m_lootContextVersion = rhs.m_lootContextVersion;
+            m_finishConsumableLoot = rhs.m_finishConsumableLoot;
             ByteBuffer::operator=(std::move(rhs));
             return *this;
         }
@@ -57,6 +59,8 @@ class WorldPacket : public ByteBuffer
             clear();
             _storage.reserve(newres);
             m_opcode = opcode;
+            m_lootContextVersion = 0;
+            m_finishConsumableLoot = false;
         }
 
         uint16 GetOpcode() const { return m_opcode; }
@@ -65,8 +69,16 @@ class WorldPacket : public ByteBuffer
         uint32 GetPacketTime() const { return m_recvdTime; }
         void FillPacketTime(uint32 t) { m_recvdTime = t; }
 
+        // BOT_LOOT_LIFECYCLE_FIX_20261115: metadata for server-side bot packet copies.
+        uint32 GetLootContextVersion() const { return m_lootContextVersion; }
+        void SetLootContextVersion(uint32 version) { m_lootContextVersion = version; }
+        bool ShouldFinishConsumableLoot() const { return m_finishConsumableLoot; }
+        void SetFinishConsumableLoot(bool finish) { m_finishConsumableLoot = finish; }
+
     protected:
         uint16 m_opcode;
         uint32 m_recvdTime;
+        uint32 m_lootContextVersion = 0;
+        bool m_finishConsumableLoot = false; // Server-only response routing.
 };
 #endif

@@ -58,7 +58,8 @@ namespace ai
             return true;
         }
 
-        bool HandlePacket(std::map<uint16, std::string> &handlers, const WorldPacket &packet, Player* owner = NULL)
+        bool HandlePacket(std::map<uint16, std::string> &handlers, const WorldPacket &packet, Player* owner = NULL,
+            bool* delivered = nullptr)
         {
             uint16 opcode = packet.GetOpcode();
             std::string name = handlers[opcode];
@@ -75,6 +76,8 @@ namespace ai
                         
             WorldPacket p(packet);
             trigger->ExternalEvent(p, owner);
+            if (delivered)
+                *delivered = true;
 
             return true;
         }

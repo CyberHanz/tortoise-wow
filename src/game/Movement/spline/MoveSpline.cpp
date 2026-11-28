@@ -19,8 +19,10 @@
 #include "MoveSpline.h"
 #include <cmath>
 #include <sstream>
+#include <limits>
 #include "Log.h"
 #include "Unit.h"
+#include "Timer.h"
 
 namespace Movement
 {
@@ -144,6 +146,8 @@ void MoveSpline::Initialize(const MoveSplineInitArgs& args)
     m_Id = args.splineId;
     point_Idx_offset = args.path_Idx_offset;
     time_passed = 0;
+    m_lastUpdateMs = WorldTimer::getMSTime();
+    m_velocity = args.velocity;
     transportGuid = args.transportGuid;
     last_point_sent_Idx = -1;
     m_uninterruptible = args.uninterruptible;
@@ -151,9 +155,32 @@ void MoveSpline::Initialize(const MoveSplineInitArgs& args)
     init_spline(args);
 }
 
-MoveSpline::MoveSpline() : m_Id(0), transportGuid(0), time_passed(0), point_Idx(0), last_point_sent_Idx(-1), point_Idx_offset(0), mvtOrigin("Unknown"), m_uninterruptible(false)
+MoveSpline::MoveSpline() : m_Id(0), transportGuid(0), time_passed(0), m_lastUpdateMs(0), m_velocity(0.f), point_Idx(0), last_point_sent_Idx(-1), point_Idx_offset(0), m_uninterruptible(false), mvtOrigin("Unknown")
 {
     splineflags.done = true;
+}
+
+int32 MoveSpline::UpdateFromTime(uint32 now, float timeRate)
+{
+    // Done also covers an interrupted spline; it is not a natural arrival.
+    if (Finalized())
+        return -1;
+
+    // Movement packets carry a real duration. AI scheduling may cap its logical
+    // diff or switch to foreground cadence, but must not discard spline time.
+    uint32 const elapsed = now - m_lastUpdateMs;
+    m_lastUpdateMs = now;
+    double diff = double(elapsed) * timeRate;
+    int32 arrivalIdle = -1;
+    if (!isCyclic() && diff >= double(timeElapsed()))
+        arrivalIdle = int32(std::min(diff - double(timeElapsed()),
+            double(std::numeric_limits<int32>::max())));
+    if (isCyclic())
+        diff = std::fmod(diff, double(Duration()));
+    else
+        diff = std::min(diff, double(timeElapsed()));
+    updateState(int32(diff));
+    return Finalized() ? arrivalIdle : -1;
 }
 
 /// ============================================================================================

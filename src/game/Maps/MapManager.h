@@ -231,6 +231,9 @@ class MapManager : public MaNGOS::Singleton<MapManager, MaNGOS::ClassLevelLockab
         std::unique_ptr<MapTaskExecutor> m_objectBuild;
         std::unique_ptr<MapTaskExecutor> m_idleBotAI;
         bool asyncMapUpdating = false;
+        // AI_MAP_SLACK_BUDGET_20261106: critical-path state, world thread only.
+        AiSlackBudget::PhaseState m_aiSlackPhase;
+        void UpdateAiSlackGrants(std::vector<Map*> const& maps);
 
         // Instanced continent zones
         const static int LAST_CONTINENT_ID = 2;

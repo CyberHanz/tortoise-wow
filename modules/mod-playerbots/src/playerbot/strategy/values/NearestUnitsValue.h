@@ -29,7 +29,9 @@ namespace ai
             for(std::list<Unit *>::iterator i = targets.begin(); i!= targets.end(); ++i)
             {
                 Unit* unit = *i;
-                if(ai->IsSafe(unit))
+                // AI_VALUE_COST_20261106: PreAcceptUnit (a cheap, pure part of
+                // AcceptUnit) before the line-of-sight raycast; same result.
+                if(ai->IsSafe(unit) && PreAcceptUnit(unit))
                 {
                     if ((ignoreLos || sServerFacade.IsWithinLOSInMap(bot, unit)) && AcceptUnit(unit))
                         results.push_back(unit->GetObjectGuid());
@@ -41,6 +43,8 @@ namespace ai
     protected:
         virtual void FindUnits(std::list<Unit*> &targets) = 0;
         virtual bool AcceptUnit(Unit* unit) = 0;
+        // AI_VALUE_COST_20261106: must only reject units AcceptUnit rejects.
+        virtual bool PreAcceptUnit(Unit* /*unit*/) { return true; }
 
     protected:
         float range;

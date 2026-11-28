@@ -7,6 +7,7 @@
 
 #include "Ai/Dungeon/DungeonClear/DcPullContext.h"
 #include "Ai/Dungeon/DungeonClear/DcValueKeys.h"
+#include "Ai/Dungeon/DungeonClear/Util/DcSameInstance.h"
 #include "Ai/Dungeon/DungeonClear/Settings/DcSettings.h"
 #include "Ai/Dungeon/DungeonClear/Util/DcCombatFlag.h"
 #include "Ai/Dungeon/DungeonClear/Util/DcLeaderSignal.h"
@@ -76,7 +77,7 @@ namespace
         for (GroupReference* ref = group->GetFirstMember(); ref; ref = ref->next())
         {
             Player* member = ref->GetSource();
-            if (!member || member->GetMapId() != bot->GetMapId())
+            if (!member || !DcSameInstance(bot, member))
                 continue;
             add(member);
         }
@@ -114,7 +115,7 @@ namespace
         for (GroupReference* ref = group->GetFirstMember(); ref; ref = ref->next())
         {
             Player* member = ref->GetSource();
-            if (!member || member->GetMapId() != bot->GetMapId())
+            if (!member || !DcSameInstance(bot, member))
                 continue;
             if (DcCombatFlag::IsEngaged(member))
                 return true;
@@ -350,7 +351,7 @@ namespace DcRezRecovery
         for (GroupReference* ref = group->GetFirstMember(); ref; ref = ref->next())
         {
             Player* member = ref->GetSource();
-            if (!member || member->GetMapId() != leaderTank->GetMapId())
+            if (!member || !DcSameInstance(leaderTank, member))
                 continue;
             if (member->isDead())
                 return true;
@@ -368,7 +369,7 @@ namespace DcRezRecovery
         for (GroupReference* ref = group->GetFirstMember(); ref; ref = ref->next())
         {
             Player* member = ref->GetSource();
-            if (!member || member->GetMapId() != bot->GetMapId())
+            if (!member || !DcSameInstance(bot, member))
                 continue;
             if (member->IsAlive() && IsRezClass(member))
                 return true;

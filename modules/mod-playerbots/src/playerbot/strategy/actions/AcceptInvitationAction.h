@@ -3,6 +3,7 @@
 #include "playerbot/strategy/Action.h"
 
 #include "playerbot/BotSlots.h"
+#include "playerbot/TestbotLevelingWiring.h" // TESTBOT_LEVELING_V1_20261031
 namespace ai
 {
     class AcceptInvitationAction : public Action 
@@ -10,6 +11,7 @@ namespace ai
     public:
         AcceptInvitationAction(PlayerbotAI* ai) : Action(ai, "accept invitation") {}
 
+        // DISABLE_INVITE_THANKS_20261115: Keep group acceptance silent.
         virtual bool Execute(Event& event) override
         {
             Group* grp = bot->GetGroupInvite();
@@ -20,6 +22,15 @@ namespace ai
             if (!inviter)
                 return false;
 
+            if (grp->IsRaidGroup() && !IsRealPlayer(inviter) && inviter->GetLevel() < 60)
+            {
+                WorldPacket data(SMSG_GROUP_DECLINE, 10);
+                data << bot->GetName();
+                sServerFacade.SendPacket(inviter, data);
+                bot->UninviteFromGroup();
+                return false;
+            }
+
 			if (!ai->GetSecurity()->CheckLevelFor(PlayerbotSecurityLevel::PLAYERBOT_SECURITY_INVITE, false, inviter))
             {
                 WorldPacket data(SMSG_GROUP_DECLINE, 10);
@@ -28,7 +39,29 @@ namespace ai
                 bot->UninviteFromGroup();
                 return false;
             }
-            
+
+            // TESTBOT_LEVELING_V1_20261031 (TestbotLeveling.h): an organic
+            // TESTBOT that just left a bot group (LeaveFarAwayAction) declines
+            // invitations from bots without a real master for
+            // FollowerRejoinMinutes. Real players and their bots: unchanged.
+            if (testbot_leveling::AppliesTo(ai))
+            {
+                PlayerbotAI* inviterAi = GetBotAI(inviter);
+                bool const inviterIsBot = inviterAi && !inviterAi->HasRealPlayerMaster();
+                std::time_t const leftAt = testbot_leveling::StateOf(ai)->LeftGroupAt();
+                std::time_t const now = time(nullptr);
+                if (testbot_leveling::RejoinBlocked(true, sPlayerbotAIConfig.testbotLeveling, inviterIsBot, leftAt, now))
+                {
+                    testbot_leveling::Log(ai, testbot_leveling::LogKind::RejoinDeclined, inviter->GetName(),
+                        "left_s_ago=" + std::to_string(uint32(now - leftAt)));
+                    WorldPacket data(SMSG_GROUP_DECLINE, 10);
+                    data << bot->GetName();
+                    sServerFacade.SendPacket(inviter, data);
+                    bot->UninviteFromGroup();
+                    return false;
+                }
+            }
+
             if (bot->isAFK())
                 bot->ToggleAFK();
 
@@ -59,31 +92,10 @@ namespace ai
 
             if (GetBotAI(master)) //Copy formation from bot master.
             {
-                if (sPlayerbotAIConfig.inviteChat && (sRandomPlayerbotMgr.IsFreeBot(bot) || !ai->HasActivePlayerMaster()))
-                {
-                    std::map<std::string, std::string> placeholders;
-                    placeholders["%name"] = master->GetName();
-                    std::string reply;
-                    if (urand(0, 3))
-                        reply = BOT_TEXT2("Send me an invite %name!", placeholders);
-                    else
-                        reply = BOT_TEXT2("Sure I will join you.", placeholders);
-
-                    Guild* guild = sGuildMgr.GetGuildById(bot->GetGuildId());
-
-                    if (guild && master->IsInGuild(bot->GetGuildId()))
-                        guild->BroadcastToGuild(bot->GetSession(), reply, LANG_UNIVERSAL);
-                    else if (sServerFacade.GetDistance2d(bot, master) < sPlayerbotAIConfig.spellDistance * 1.5)
-                        bot->Say(reply, (bot->GetTeam() == ALLIANCE ? LANG_COMMON : LANG_ORCISH));
-                }
-
                 Formation* masterFormation = MAI_VALUE(Formation*, "formation");
                 FormationValue* value = (FormationValue*)context->GetValue<Formation*>("formation");
                 value->Load(masterFormation->getName());
             }
-
-            if (!ai->IsLlmChatCapable())
-                ai->TellPlayer(inviter, BOT_TEXT("hello"), PlayerbotSecurityLevel::PLAYERBOT_SECURITY_ALLOW_ALL, false);
 
             ai->DoSpecificAction("reset raids", event, true);
             ai->DoSpecificAction("update gear", event, true);

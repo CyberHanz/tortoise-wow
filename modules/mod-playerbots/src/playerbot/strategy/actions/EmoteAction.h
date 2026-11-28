@@ -14,10 +14,9 @@ namespace ai
         bool Emote(Unit* target, uint32 type, bool textEmote = false);
         bool ReceiveEmote(Player* requester, Player* source, uint32 emote, bool verbal = false);
         Unit* GetTarget() override;
-        void InitEmotes();
-        static std::map<std::string, uint32> emotes;
-        static std::map<std::string, uint32> textEmotes;
 
+    private:
+        static void InitEmotes();
     };
 
     class EmoteAction : public EmoteActionBase, public Qualified

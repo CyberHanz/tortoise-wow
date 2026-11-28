@@ -209,6 +209,9 @@ RollVote RollAction::CalculateRollVote(ItemQualifier& itemQualifier)
     case ItemUsage::ITEM_USAGE_FORCE_GREED:
         needVote = ROLL_GREED;
         break;
+    case ItemUsage::ITEM_USAGE_FUTURE: // FUTURE_GEAR_20261022: greed, never need. Force-keep stays PASS.
+        needVote = ItemUsageValue::FutureGearWantsAnother(ai, itemQualifier.GetId()) ? ROLL_GREED : ROLL_PASS;
+        break;
     case ItemUsage::ITEM_USAGE_DISENCHANT:
 #ifndef MANGOSBOT_TWO
         needVote = ROLL_GREED;

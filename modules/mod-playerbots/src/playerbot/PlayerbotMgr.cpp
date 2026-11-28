@@ -13,6 +13,7 @@
 #include "playerbot/PlayerbotAIConfig.h"
 #include "PlayerbotDbStore.h"
 #include "playerbot/PlayerbotFactory.h"
+#include "playerbot/QuestLevelingDiag.h"
 #include "playerbot/RandomPlayerbotFactory.h"
 #include "playerbot/RandomPlayerbotMgr.h"
 #include "playerbot/ServerFacade.h"
@@ -25,6 +26,7 @@
 #include "AccountMgr.h"
 #include "strategy/actions/ChangeTalentsAction.h"
 #include "strategy/actions/InviteToGroupAction.h"
+#include "playerbot/ComeToSpeakerCommand.h"
 #include "AiFactory.h"
 #include "Guild/GuildMgr.h"
 #include "World.h"
@@ -218,9 +220,19 @@ void PlayerbotHolder::HandlePlayerBotLoginCallback(QueryResult* /*dummy*/, SqlQu
     if (this == &sRandomPlayerbotMgr && !sPlayerbotAIConfig.asyncBotLogin)
     {
         // A failed/rejected completion must not leave a permanent "login" event.
-        sRandomPlayerbotMgr.SetValue(info.botGuid.GetCounter(), "login", 0);
+        uint32 const guidLow = info.botGuid.GetCounter();
+        sRandomPlayerbotMgr.SetValue(guidLow, "login", 0);
+        // A batch queued before this wave was the frontier must not enter the
+        // world. The character is not deleted or reset.
+        if (!sRandomPlayerbotMgr.IsExternallyManaged(guidLow) &&
+            sRandomPlayerbotMgr.TestbotWaveRejectsLogin(guidLow))
+        {
+            sLog.outDetail("PLAYERBOT_TESTBOT_WAVE_LOGIN_REJECT guid=%u", guidLow);
+            delete holder;
+            return;
+        }
         uint32 const target = sRandomPlayerbotMgr.GetValue(uint32(0), "bot_count");
-        if (GetPlayerbotsAmount() >= target && !sRandomPlayerbotMgr.IsExternallyManaged(info.botGuid.GetCounter()))
+        if (GetPlayerbotsAmount() >= target && !sRandomPlayerbotMgr.IsExternallyManaged(guidLow))
         {
             delete holder;
             return;
@@ -515,6 +527,8 @@ void PlayerbotHolder::UpdateSessions(uint32 elapsed)
             // the old pointer after dispatch without checking holder ownership.
             if (GetPlayerBot(guid) != bot)
                 return;
+            ai::ComeToSpeakerCommand::ProcessPendingGroupRequest(bot);
+            ai::ComeToSpeakerCommand::ProcessPendingLeaveRequest(bot);
         }
         else if (isGhost)
         {
@@ -984,7 +998,8 @@ void PlayerbotHolder::OnBotLogin(Player * const bot)
         else
             GetBotAI(bot)->SetPlayerFriend(false);
 
-        if (sPlayerbotAIConfig.instantRandomize && !sPlayerbotAIConfig.disableRandomLevels && !bot->GetTotalPlayedTime())
+        if (sPlayerbotAIConfig.instantRandomize && !sPlayerbotAIConfig.disableRandomLevels && !bot->GetTotalPlayedTime() &&
+            sPlayerbotAIConfig.AllowsRandomizeOrRelevel(bot->GetSession()->GetAccountId(), bot->GetGUIDLow()))
         {
             sRandomPlayerbotMgr.InstaRandomize(bot);
         }
@@ -1270,7 +1285,22 @@ std::list<std::string> PlayerbotHolder::HandlePlayerbotCommand(const std::string
         std::ostringstream out;
         out << command << ": " << bot << " - ";
 
-        ObjectGuid member = sObjectMgr.GetPlayerGuidByName(bot);
+        // Character names are not unique in this database, and a name always
+        // resolves to the same one of its duplicates. An all-digit token can
+        // not be a character name, so for the debug command it selects the
+        // character by player GUID low instead: ".rndbot debug 12109 stuck".
+        // Every other command keeps resolving its target by name only.
+        ObjectGuid member;
+        if (command == "debug" && bot.find_first_not_of("0123456789") == std::string::npos)
+        {
+            ObjectGuid const byGuid(HIGHGUID_PLAYER, uint32(std::strtoul(bot.c_str(), nullptr, 10)));
+            std::string guidName;
+            if (sObjectMgr.GetPlayerNameByGUID(byGuid, guidName))
+                member = byGuid;
+        }
+        else
+            member = sObjectMgr.GetPlayerGuidByName(bot);
+
         if (!member)
         {
             out << "character not found";
@@ -1861,6 +1891,12 @@ std::string PlayerbotHolder::HandleBotDebug(Player* bot, Player* master, const s
     PlayerbotAI* ai = GetBotAI(bot);
     if (!ai)
         return "Bot has no AI";
+
+    // STUCK_ARMORY_DIAG_20261122: Only the exact, non-reset "stuck" command
+    // uses the dedicated capture path. All other debug commands retain their
+    // original behavior. Broker must still enforce its own command allowlist.
+    if (param == "stuck")
+        return ai->CaptureStuckDiagnostic();
 
     ai->RecordMessages(true, true);
 
@@ -2623,6 +2659,7 @@ void PlayerbotHolder::CreateBot(Player* master, const std::string param, std::li
 
         if (level > 1)
         {
+            QuestLevelingDiag::LogFactoryLevel(newBot, "create", level, newBot->GetUInt32Value(PLAYER_XP), true);
             newBot->SetLevel(level);
             newBot->SetUInt32Value(PLAYER_XP, 0);
             newBot->InitStatsForLevel(true);
@@ -3068,6 +3105,14 @@ void PlayerbotHolder::OnBotDeleted(uint32 botGuid, uint32 accountId)
 
 bool PlayerbotHolder::DeleteBot(ObjectGuid guid, bool allowInstant)
 {
+    // ProtectedBotGuids: the last line of defence for every bot delete path
+    // (.bot delete, rndbot purge-*).
+    if (sPlayerbotAIConfig.IsProtectedBot(guid.GetCounter()))
+    {
+        sLog.outString("DeleteBot: guid %u is in ProtectedBotGuids, not deleted", guid.GetCounter());
+        return false;
+    }
+
     uint32 botAccount = sObjectMgr.GetPlayerAccountIdByGUID(guid);
 
     if (Player* player = sObjectMgr.GetPlayer(guid, true))
@@ -3111,7 +3156,8 @@ std::string PlayerbotHolder::HandleBotDelete(Player* bot, Player* master, const 
     if (isRandomAccount && mgr == this)
         return "Not your bot";
 
-    DeleteBot(guid);
+    if (!DeleteBot(guid))
+        return "Protected bot, not deleted";
 
     return "ok";
 }

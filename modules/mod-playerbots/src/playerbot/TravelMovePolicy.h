@@ -21,7 +21,22 @@ namespace ai
     // During WORK only. Above grind (5.0), below the travel move (5.5),
     // food and loot. Combat runs in its own engine and is not displaced.
     constexpr float QuestItemUseRelevance = 5.2f;
+    // QUEST_ITEM_USE_20261122: starting a quest from a carried item. Instant
+    // (no cast, no move). Above every quest / trainer / city request (<= 6.89)
+    // so the new quest is in the log before the next travel search; below the
+    // vendor / repair / guild requests (6.93+), choose (6.98) and loot.
+    constexpr float QuestStartItemRelevance = 6.92f;
+    static_assert(QuestStartItemRelevance > 6.89f && QuestStartItemRelevance < 6.93f, "start items sit between the quest requests and the vendor band");
     constexpr float TravelMountCheckRelevance = 5.6f;
+    // QUESTTAKER_WORK_FOCUS_20261122: the hand-in at the own quest taker in
+    // WORK ("turn in at travel taker"). Above routine and rpg actions (check
+    // values 1.0, rpg 1.0-5.0), the travel move, food and the timed-out check
+    // (6.97); below choose (6.98), reset (6.99), loot and the packet / player
+    // interaction actions (100, incl. a check mail that processed mail).
+    // Combat and death run in their own engines and are not displaced.
+    constexpr float QuestTakerTurnInRelevance = 6.975f;
+    static_assert(QuestTakerTurnInRelevance > 6.97f && QuestTakerTurnInRelevance < 6.98f, "turn-in sits between the timed-out check and choose travel target");
+    static_assert(QuestTakerTurnInRelevance < LootSelectRelevance, "loot target choice stays above the turn-in");
 
     // DispatchMovement treats a path whose end is already on the bot as
     // arrival and does not move. That is only success when the requested

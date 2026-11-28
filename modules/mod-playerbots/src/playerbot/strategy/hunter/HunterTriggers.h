@@ -353,23 +353,20 @@ private:
         }
     };
 
-    class HunterNoPet : public Trigger 
+    class HunterNoPet : public Trigger
     {
     public:
         HunterNoPet(PlayerbotAI* ai) : Trigger(ai, "no pet", 1) {}
-        virtual bool IsActive() override
-        {
-            if (AI_VALUE2(bool, "mounted", "self target"))
-            return false;
+        virtual bool IsActive() override;
+    };
 
-            if (bot->GetPetGuid())
-            return false;
-
-            if (ai->CanCastSpell("call pet", bot, 0))
-            return false;
-
-            return ai->CanCastSpell("tame beast", bot, 0);
-        }
+    // Dismissed or dead-but-unsummoned hunter pet. Separate from "no pet":
+    // that trigger also starts Tame Beast, which must not replace a stored pet.
+    class HunterCallPetTrigger : public Trigger
+    {
+    public:
+        HunterCallPetTrigger(PlayerbotAI* ai) : Trigger(ai, "call pet needed", 1) {}
+        virtual bool IsActive() override;
     };
 
     class StealthedNearbyTrigger : public Trigger 

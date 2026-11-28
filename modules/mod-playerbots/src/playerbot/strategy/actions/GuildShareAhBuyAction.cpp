@@ -1,4 +1,5 @@
 #include "playerbot/playerbot.h"
+#include "playerbot/DisableProfessions.h" // DISABLE_PROFESSIONS_20261104
 #include "GuildShareAhBuyAction.h"
 #include "playerbot/strategy/values/BudgetValues.h"
 #include "playerbot/strategy/values/ItemUsageValue.h"
@@ -11,6 +12,12 @@ using namespace ai;
 
 bool GuildShareAhBuyAction::isUseful()
 {
+    if (disable_professions::Active(ai)) // DISABLE_PROFESSIONS_20261104: no AH reagent buying for guild crafts
+        return false;
+
+    if (bot->GetSession() && !sPlayerbotAIConfig.AllowsAuctionBuy(bot->GetSession()->GetAccountId()))
+        return false;
+
     if (!bot->GetGuildId())
         return false;
 
@@ -179,6 +186,9 @@ std::map<uint32, uint32> GuildShareAhBuyAction::GetNeededItems()
 
 bool GuildShareAhBuyAction::Execute(Event& event)
 {
+    if (bot->GetSession() && !sPlayerbotAIConfig.AllowsAuctionBuy(bot->GetSession()->GetAccountId()))
+        return false;
+
     Unit* auctioneer = FindNearbyAuctioneer();
     if (!auctioneer)
         return false;

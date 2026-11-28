@@ -113,7 +113,16 @@ bool SpeakAction::Execute(Event& event)
 
     std::string text = event.getParam();
     if (text.find("/y ") == 0)
-        ai->Yell(text.substr(3), botsTalkLikePlayers);
+    {
+        // NO_BOT_YELL_20261018: "speak /y" typed by a real player is an
+        // explicit order and still yells; from anyone else it is autonomous.
+        Player* owner = event.getOwner();
+        bool const ordered = owner && owner != bot && owner->GetSession() &&
+            owner->GetSession()->GetRemoteAddress() != "disconnected/bot" &&
+            owner->GetSession()->GetRemoteAddress() != "<BOT>";
+        ai->Yell(text.substr(3), botsTalkLikePlayers,
+            ordered ? ai::bot_yell::Origin::ORDERED : ai::bot_yell::Origin::AUTONOMOUS);
+    }
     else if (text.find("/p ") == 0)
         ai->SayToParty(text.substr(3), botsTalkLikePlayers);
     else if (text.find("/r ") == 0)

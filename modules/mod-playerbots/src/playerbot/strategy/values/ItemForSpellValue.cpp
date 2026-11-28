@@ -27,18 +27,16 @@ Item* ItemForSpellValue::Calculate()
     Player* trader = bot->GetTrader();
     if (trader)
     {
-        itemForSpell = trader->GetTradeData()->GetItem(TRADE_SLOT_NONTRADED);
-        if (itemForSpell && itemForSpell->IsFitToSpellRequirements(spellInfo))
-            return itemForSpell;
-    }
-
-    Player* master = ai->GetMaster();
-    if (master)
-    {
-        trader = master->GetTrader();
-        if (trader)
+        // A spell cast by this bot may use the non-traded item offered by its
+        // own trade partner. Do not follow ai->GetMaster()->GetTrader() here:
+        // ItemForSpellValue can be evaluated through PAI_VALUE2 from another
+        // bot's AI context, outside this AI's UpdateAI() revalidation path.
+        // Besides the stale-master lifetime hazard, a master's unrelated trade
+        // is not a valid item source for a spell cast by this bot.
+        TradeData* trade = trader->GetTradeData();
+        if (trade)
         {
-            itemForSpell = trader->GetTradeData()->GetItem(TRADE_SLOT_NONTRADED);
+            itemForSpell = trade->GetItem(TRADE_SLOT_NONTRADED);
             if (itemForSpell && itemForSpell->IsFitToSpellRequirements(spellInfo))
                 return itemForSpell;
         }

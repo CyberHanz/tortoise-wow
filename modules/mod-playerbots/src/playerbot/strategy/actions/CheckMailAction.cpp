@@ -4,6 +4,7 @@
 #include "Mail/Mail.h"
 
 #include "playerbot/PlayerbotAIConfig.h"
+#include "playerbot/QuestTakerWorkFocus.h" // QUESTTAKER_WORK_FOCUS_20261122 (C)
 using namespace ai;
 
 bool CheckMailAction::Execute(Event& event)
@@ -48,7 +49,11 @@ bool CheckMailAction::Execute(Event& event)
         bot->RemoveMail(id);
     }
 
-    return true;
+    // QUESTTAKER_WORK_FOCUS_20261122 (C): success only when a mail was
+    // processed. Mail that is skipped (offline or random-account sender, NPC,
+    // auction) stays exactly as before; a false result only lets the engine
+    // go on to the next action in the same update instead of ending it here.
+    return questtaker_work::CheckMailSucceeded(ids.size());
 }
 
 bool CheckMailAction::isUseful()

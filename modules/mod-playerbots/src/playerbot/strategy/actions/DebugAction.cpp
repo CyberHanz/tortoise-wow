@@ -9,6 +9,7 @@
 #include "playerbot/LootObjectStack.h"
 #include "GameEventMgr.h"
 #include "playerbot/TravelMgr.h"
+#include "playerbot/TravelMovePolicy.h"
 #include "playerbot/PlayerbotHelpMgr.h"
 #include "Transports/Transport.h"
 #include "Maps/PathFinder.h"
@@ -26,6 +27,7 @@
 
 #include <iomanip>
 #include "PlayerbotChatAI.h"
+#include "playerbot/TravelPrepareDiag.h" // TRAVEL_PREPARE_DIAG_20261122
 #ifdef GenerateBotTests
 #include "playerbot/strategy/tests/TestRegistry.h"
 #endif
@@ -1226,6 +1228,9 @@ bool DebugAction::HandleArea(Event& event, Player* requester, const std::string&
     std::ostringstream out;
     out << point.getAreaName(true, false); 
     out << "," << area->team << " (" << (area->team != FACTION_GROUP_MASK_ALLIANCE ? (area->team != FACTION_GROUP_MASK_HORDE ? "neutral" : "horde") : "alliance") << ")";
+    // What the travel level guard sees at this position, for this bot.
+    out << " | level guard: area " << point.getAreaLevel() << ", hostile spawns " << uint32(sTravelMgr.GetMobLevel(point))
+        << ", clearly too high for level " << bot->GetLevel() << ": " << (TravelMgr::IsLocationClearlyTooHigh(point, bot->GetLevel()) ? "yes" : "no");
     ai->TellPlayerNoFacing(requester, out, PlayerbotSecurityLevel::PLAYERBOT_SECURITY_ALLOW_ALL, true, false);
     return true;
 }
@@ -1595,10 +1600,67 @@ bool DebugAction::HandleMotion(Event& event, Player* requester, const std::strin
 
 bool DebugAction::HandleTransport(Event& event, Player* requester, const std::string& text)
 {
+    uint32 entry = 0;
+
+    if (text.size() > std::string("transport").size())
+    {
+        std::string param = text.substr(std::string("transport").size());
+
+        while (!param.empty() && param.front() == ' ')
+            param.erase(param.begin());
+
+        if (!param.empty())
+        {
+            try
+            {
+                entry = std::stoul(param);
+            }
+            catch (...)
+            {
+                entry = 0;
+            }
+        }
+    }
+
     std::vector<GenericTransport*> transports;
 
-    for (auto trans : WorldPosition(bot).getTransports())
+    for (auto trans : WorldPosition(bot).getTransports(entry))
         transports.push_back(trans);
+
+    if (transports.empty())
+    {
+        ai->TellPlayer(requester, "No transports found for entry " + std::to_string(entry));
+
+        uint32 candidates = 0;
+        for (auto gopair : WorldPosition(bot).getGameObjectsNear(0.0f, entry))
+        {
+            ++candidates;
+
+            ObjectGuid guid(HIGHGUID_GAMEOBJECT, gopair->second.id, gopair->first);
+            GameObject* direct = bot->GetMap()->GetGameObject(guid);
+
+            GuidPosition gp(gopair);
+            GameObject* viaGuidPosition = gp.GetGameObject(bot->GetInstanceId());
+
+            std::ostringstream d;
+            d << "candidate spawn=" << gopair->first
+              << " entry=" << gopair->second.id
+              << " direct=" << (direct ? "YES" : "NO")
+              << " guidpos=" << (viaGuidPosition ? "YES" : "NO");
+
+            if (direct)
+            {
+                d << " goType=" << uint32(direct->GetGoType())
+                  << " genericTransport="
+                  << (dynamic_cast<GenericTransport*>(direct) ? "YES" : "NO");
+            }
+
+            ai->TellPlayer(requester, d.str());
+        }
+
+        ai->TellPlayer(requester, "candidate count=" + std::to_string(candidates));
+        return true;
+    }
 
     WorldPosition botPos(bot);
 
@@ -1987,6 +2049,12 @@ bool DebugAction::HandlePathable(Event& event, Player* requester, const std::str
                 bot->SetTransport(nullptr);
 
             Creature* wpCreature = bot->SummonCreature(2334, pos.getX(), pos.getY(), pos.getZ(), 0, TEMPSPAWN_TIMED_DESPAWN, 10000.0f);
+            if (!wpCreature) // SummonCreature refuses beyond the player's active summon limit.
+            {
+                bot->SetTransport(botTrans); // same restore as at the end of the iteration
+                continue;
+            }
+
             ai->AddAura(wpCreature, 246);
 
             if (onTrans)
@@ -4913,8 +4981,347 @@ bool DebugAction::HandleSound(Event& event, Player* requester, const std::string
     return true;
 }
 
+// ---- TRAVEL_WORK_RECOVERY_20261018 (F8): helpers for "debug stuck" ----
+namespace
+{
+    char const* StuckTravelStatusName(TravelStatus status)
+    {
+        switch (status)
+        {
+            case TravelStatus::TRAVEL_STATUS_NONE: return "NONE";
+            case TravelStatus::TRAVEL_STATUS_PREPARE: return "PREPARE";
+            case TravelStatus::TRAVEL_STATUS_READY: return "READY";
+            case TravelStatus::TRAVEL_STATUS_TRAVEL: return "TRAVEL";
+            case TravelStatus::TRAVEL_STATUS_WORK: return "WORK";
+            case TravelStatus::TRAVEL_STATUS_COOLDOWN: return "COOLDOWN";
+            case TravelStatus::TRAVEL_STATUS_EXPIRED: return "EXPIRED";
+            default: return "UNKNOWN";
+        }
+    }
+
+    bool IsNullTravelDestination(TravelDestination* destination)
+    {
+        return !destination || dynamic_cast<NullTravelDestination*>(destination) != nullptr;
+    }
+
+    // "<short> | <title> | purpose=<name> entry=<id> quest=<id>", or the
+    // placeholder text for an empty target.
+    std::string DescribeTravelDestination(TravelDestination* destination)
+    {
+        if (IsNullTravelDestination(destination))
+            return "none (empty target; its position 0,0,0 on map 0 is a placeholder)";
+
+        std::ostringstream out;
+        out << destination->GetShortName() << " | " << destination->GetTitle();
+
+        auto purpose = TravelDestinationPurposeName.find(destination->GetPurpose());
+        out << " | purpose=" << (purpose != TravelDestinationPurposeName.end() ? purpose->second : std::to_string(uint32(destination->GetPurpose())));
+        out << " entry=" << destination->GetEntry();
+
+        if (QuestTravelDestination* quest = dynamic_cast<QuestTravelDestination*>(destination))
+            out << " quest=" << quest->GetQuestId();
+
+        return out.str();
+    }
+}
+
+static char const* ActivePriorityName(ActivePiorityType type)
+{
+    switch (type)
+    {
+        case ActivePiorityType::IS_REAL_PLAYER: return "real player";
+        case ActivePiorityType::HAS_REAL_PLAYER_MASTER: return sPlayerbotAIConfig.disableActivityPriorities ?
+            "activity priorities disabled" : "real player master"; // GENERIC_DANGER_ESCAPE_FIX_20261115
+        case ActivePiorityType::IN_GROUP_WITH_REAL_PLAYER: return "grouped with real player";
+        case ActivePiorityType::IS_RUNNING_TEST: return "running test";
+        case ActivePiorityType::IN_BATTLEGROUND: return "battleground";
+        case ActivePiorityType::IN_INSTANCE: return "instance";
+        case ActivePiorityType::VISIBLE_FOR_PLAYER: return "visible to player";
+        case ActivePiorityType::IS_ALWAYS_ACTIVE: return "always active";
+        case ActivePiorityType::IN_COMBAT: return "combat";
+        case ActivePiorityType::IN_BG_QUEUE: return "battleground queue";
+        case ActivePiorityType::IN_LFG: return "lfg";
+        case ActivePiorityType::NEARBY_PLAYER: return "near player";
+        case ActivePiorityType::PLAYER_FRIEND: return "friend";
+        case ActivePiorityType::PLAYER_GUILD: return "guild";
+        case ActivePiorityType::NO_PATH: return "no path";
+        case ActivePiorityType::IN_ACTIVE_AREA: return "active area";
+        case ActivePiorityType::IN_ACTIVE_MAP: return "active map";
+        case ActivePiorityType::IN_INACTIVE_MAP: return "inactive map";
+        case ActivePiorityType::IN_EMPTY_SERVER: return "empty server";
+        default: return "unknown";
+    }
+}
+
 bool DebugAction::HandleStuck(Event& event, Player* requester, const std::string& text)
 {
+    // Global read-only scan for bots stuck in the same way as Ravanne:
+    // they have a real travel target, are allowed to travel, want/can move,
+    // have already accumulated movement failures, but have not changed
+    // position for more than 60 seconds.
+    if (text.find("all") != std::string::npos)
+    {
+        struct StuckTravelRow
+        {
+            std::string name;
+            std::string area;
+            uint32 level = 0;
+            uint32 still = 0;
+            uint32 retry = 0;
+            uint32 distance = 0;
+        };
+
+        std::vector<StuckTravelRow> rows;
+
+        uint32 scanned = 0;
+        uint32 travelActive = 0;
+        uint32 stalled60 = 0;
+        uint32 inactiveTravel = 0;
+        uint32 band60 = 0;
+        uint32 band150 = 0;
+        uint32 bandLong = 0;
+
+        // TRAVEL_WORK_RECOVERY_20261018 (F8): WORK, COOLDOWN and PREPARE that
+        // do not move on, which the TRAVEL/READY scan below never saw.
+        struct StuckStatusRow
+        {
+            std::string name;
+            std::string kind;
+            std::string destination;
+            uint32 level = 0;
+            uint32 mapId = 0;
+            int32 timeLeft = 0;
+            uint32 still = 0;
+        };
+        std::vector<StuckStatusRow> statusRows;
+        uint32 workNoProgress = 0, cooldownExpired = 0, prepareLong = 0, onMap369 = 0;
+        std::map<uint32, uint32> statusRowsPerMap;
+
+        sRandomPlayerbotMgr.ForEachPlayerbot([&](Player* candidate)
+        {
+            if (!candidate || !candidate->IsInWorld())
+                return;
+
+            ++scanned;
+
+            PlayerbotAI* botAi = GetBotAI(candidate);
+            if (!botAi)
+                return;
+
+            AiObjectContext* ctx = botAi->GetAiObjectContext();
+            if (!ctx)
+                return;
+
+            TravelTarget* target = ctx->GetValue<TravelTarget*>("travel target")->Get();
+            if (!target || !target->GetPosition())
+                return;
+
+            TravelStatus status = target->GetStatus();
+
+            // TRAVEL_WORK_RECOVERY_20261018 (F8): O(1) checks per bot.
+            if (status == TravelStatus::TRAVEL_STATUS_WORK ||
+                status == TravelStatus::TRAVEL_STATUS_COOLDOWN ||
+                status == TravelStatus::TRAVEL_STATUS_PREPARE)
+            {
+                if (!botAi->AllowActivity(TRAVEL_ACTIVITY))
+                    return;
+
+                uint32 const stillFor =
+                    ctx->GetValue<uint32>("time since last change", "current position")->Get();
+                int32 const left = target->GetTimeLeft();
+                char const* kind = nullptr;
+
+                if (status == TravelStatus::TRAVEL_STATUS_WORK && stillFor > 120 &&
+                    !candidate->IsInCombat() && candidate->IsAlive())
+                {
+                    kind = "work_no_progress";
+                    ++workNoProgress;
+                }
+                else if (status == TravelStatus::TRAVEL_STATUS_COOLDOWN && left <= -30000)
+                {
+                    kind = "cooldown_expired";
+                    ++cooldownExpired;
+                }
+                else if (status == TravelStatus::TRAVEL_STATUS_PREPARE && target->GetExpiredTime() > 30000)
+                {
+                    kind = "prepare_long";
+                    ++prepareLong;
+                }
+
+                if (kind)
+                {
+                    StuckStatusRow row;
+                    row.name = candidate->GetName();
+                    row.kind = kind;
+                    row.destination = IsNullTravelDestination(target->GetDestination()) ? "none" : target->GetDestination()->GetTitle();
+                    row.level = candidate->GetLevel();
+                    row.mapId = candidate->GetMapId();
+                    row.timeLeft = left / 1000;
+                    row.still = stillFor;
+                    statusRows.push_back(row);
+                    ++statusRowsPerMap[row.mapId];
+                    if (row.mapId == 369)
+                        ++onMap369;
+                }
+                return;
+            }
+
+            if (status != TravelStatus::TRAVEL_STATUS_TRAVEL &&
+                status != TravelStatus::TRAVEL_STATUS_READY)
+                return;
+
+            ++travelActive;
+
+            // Hibernating/inactive bots are intentionally stationary and must
+            // not be reported as movement failures.
+            if (!botAi->AllowActivity(TRAVEL_ACTIVITY))
+            {
+                ++inactiveTravel;
+                return;
+            }
+
+            uint32 still =
+                ctx->GetValue<uint32>("time since last change", "current position")->Get();
+
+            if (still <= 60)
+                return;
+
+            ++stalled60;
+
+            // Match the interesting Ravanne case, not legitimate waiting.
+            if (candidate->IsMoving() ||
+                !candidate->IsAlive() ||
+                candidate->IsInCombat() ||
+                candidate->IsTaxiFlying())
+                return;
+
+            if (!ctx->GetValue<bool>("can move around")->Get())
+                return;
+
+            if (target->GetRetryCount(true) == 0)
+                return;
+
+            WorldPosition here(candidate);
+            WorldPosition* destination = target->GetPosition();
+
+            if (destination->getMapId() != candidate->GetMapId())
+                return;
+
+            if (!CanFreeMoveValue::CanFreeMoveTo(botAi, *destination))
+                return;
+
+            uint32 distance = uint32(here.distance(*destination));
+
+            StuckTravelRow row;
+            row.name = candidate->GetName();
+            row.area = here.getAreaName();
+            row.level = candidate->GetLevel();
+            row.still = still;
+            row.retry = target->GetRetryCount(true);
+            row.distance = distance;
+            rows.push_back(row);
+
+            if (distance <= 60)
+                ++band60;
+            else if (distance <= 150)
+                ++band150;
+            else
+                ++bandLong;
+        });
+
+        std::sort(rows.begin(), rows.end(),
+            [](StuckTravelRow const& a, StuckTravelRow const& b)
+            {
+                if (a.retry != b.retry)
+                    return a.retry > b.retry;
+                return a.still > b.still;
+            });
+
+        ai->TellPlayer(requester, "=== Global stuck travel scan ===");
+
+        uint32 shown = 0;
+        constexpr uint32 maxShown = 50;
+
+        for (StuckTravelRow const& row : rows)
+        {
+            if (shown >= maxShown)
+                break;
+
+            std::ostringstream line;
+            line << row.name
+                 << " lvl " << row.level
+                 << " | " << row.area
+                 << " | " << row.distance << "y"
+                 << " | retry=" << row.retry
+                 << " | still=" << row.still << "s";
+
+            ai->TellPlayer(requester, line.str());
+            ++shown;
+        }
+
+        if (rows.size() > maxShown)
+            ai->TellPlayer(requester,
+                "... " + std::to_string(rows.size() - maxShown) +
+                " more not shown");
+
+        ai->TellPlayer(requester, "");
+        ai->TellPlayer(requester,
+            "Ravanne-like stuck: " + std::to_string(rows.size()));
+
+        ai->TellPlayer(requester,
+            "Distance: <=60y=" + std::to_string(band60) +
+            " | 61-150y=" + std::to_string(band150) +
+            " | >150y=" + std::to_string(bandLong));
+
+        ai->TellPlayer(requester,
+            "Travel TRAVEL/READY: " + std::to_string(travelActive) +
+            " | inactive/hibernating=" + std::to_string(inactiveTravel) +
+            " | stalled >60s=" + std::to_string(stalled60));
+
+        // TRAVEL_WORK_RECOVERY_20261018 (F8)
+        ai->TellPlayer(requester, "");
+        ai->TellPlayer(requester, "=== WORK/COOLDOWN/PREPARE not moving on ===");
+        uint32 statusShown = 0;
+        for (StuckStatusRow const& row : statusRows)
+        {
+            if (statusShown >= maxShown)
+                break;
+
+            std::ostringstream line;
+            // TRAVEL_PREPARE_DIAG_20261122 (F3): PREPARE has no deadline; its
+            // destination is the one of the previous trip.
+            bool const prepareRow = std::string(row.kind) == "prepare_long";
+            line << row.name << " lvl " << row.level << " | map " << row.mapId
+                 << " | " << row.kind;
+            if (prepareRow)
+                line << " | elapsed=" << -row.timeLeft << "s (no deadline)";
+            else
+                line << " | left=" << row.timeLeft << "s";
+            line << " | still=" << row.still << "s | " << (prepareRow ? "previous: " : "") << row.destination;
+            ai->TellPlayer(requester, line.str());
+            ++statusShown;
+        }
+        if (statusRows.size() > maxShown)
+            ai->TellPlayer(requester, "... " + std::to_string(statusRows.size() - maxShown) + " more not shown");
+
+        ai->TellPlayer(requester,
+            "WORK still >120s=" + std::to_string(workNoProgress) +
+            " | COOLDOWN expired >30s ago=" + std::to_string(cooldownExpired) +
+            " | PREPARE >30s=" + std::to_string(prepareLong) +
+            " | of these on map 369=" + std::to_string(onMap369));
+
+        std::ostringstream perMap;
+        perMap << "Per map:";
+        for (auto const& [mapId, count] : statusRowsPerMap)
+            perMap << " " << mapId << "=" << count;
+        ai->TellPlayer(requester, perMap.str());
+
+        ai->TellPlayer(requester,
+            "Online random bots scanned: " + std::to_string(scanned));
+
+        return true;
+    }
+
     bool shouldReset = (text.find("reset") != std::string::npos);
 
     ai->TellPlayer(requester, "=== Stuck Bot Diagnostic ===");
@@ -4956,10 +5363,69 @@ bool DebugAction::HandleStuck(Event& event, Player* requester, const std::string
             case TravelStatus::TRAVEL_STATUS_COOLDOWN: ss << "COOLDOWN"; break;
             default: ss << "UNKNOWN"; break;
         }
-        ss << " (" << travelTarget->GetTimeLeft() / 1000 << "s left)";
+        // TRAVEL_PREPARE_DIAG_20261122 (F3): PREPARE has no deadline, a
+        // negative time left is the time since PREPARE began.
+        bool const prepareStatus = travelTarget->GetStatus() == TravelStatus::TRAVEL_STATUS_PREPARE;
+        if (prepareStatus)
+            ss << " (" << travel_prepare_diag::PrepareElapsedSec(travelTarget->GetTimeLeft()) << "s elapsed, no deadline)";
+        else
+            ss << " (" << travelTarget->GetTimeLeft() / 1000 << "s left)";
         ai->TellPlayer(requester, ss.str());
 
-        if (travelTarget->GetPosition())
+        // TRAVEL_WORK_RECOVERY_20261018 (F8): what the target is and why it
+        // is (not) moving on.
+        TravelDestination* destination = travelTarget->GetDestination();
+        bool const emptyTarget = IsNullTravelDestination(destination);
+        ai->TellPlayer(requester, travel_prepare_diag::DestinationLabel(prepareStatus, emptyTarget) + DescribeTravelDestination(destination));
+
+        {
+            TravelStatus const status = travelTarget->GetStatus();
+            int32 const left = travelTarget->GetTimeLeft();
+
+            if (travel_work_recovery::IsExpiredTimedStatus(
+                    status == TravelStatus::TRAVEL_STATUS_WORK || status == TravelStatus::TRAVEL_STATUS_COOLDOWN, left))
+                ai->TellPlayer(requester, std::string(StuckTravelStatusName(status)) + " ran out " + std::to_string(-left / 1000) +
+                    "s ago; waiting for TravelAction/CheckStatus to end it.");
+
+            if (status == TravelStatus::TRAVEL_STATUS_WORK)
+                ai->TellPlayer(requester, "WORK time left: " + std::to_string(std::max(0, left) / 1000) + "s of " +
+                    std::to_string(destination ? destination->GetExpireDelay() / 1000 : 0) + "s");
+
+            // TRAVEL_PREPARE_DIAG_20261122 (F3): running / ready / consumed.
+            {
+                FutureDestinations const& future = *AI_VALUE(FutureDestinations*, "future travel destinations");
+                travel_prepare_diag::SearchState const search = travel_prepare_diag::ClassifySearch(
+                    future.valid(), future.valid() && !IsTravelSearchPending(future));
+                std::string line = std::string("Destination search: ") + travel_prepare_diag::SearchStateText(search);
+                if (status == TravelStatus::TRAVEL_STATUS_PREPARE)
+                    line += ", PREPARE began " + std::to_string(travelTarget->GetExpiredTime() / 1000) + "s ago";
+                ai->TellPlayer(requester, line);
+            }
+        }
+
+        if (!emptyTarget)
+        {
+            bool const destinationActive = travelTarget->IsDestinationActive();
+            bool const conditionsActive = travelTarget->IsConditionsActive();
+            std::string line = std::string(prepareStatus ? "Previous destination active: " : "Destination active: ") + (destinationActive ? "yes" : "NO") +
+                " | conditions: " + (conditionsActive ? "yes" : "NO");
+            if (!conditionsActive && !travelTarget->GetLastFailedCondition().empty())
+                line += " (failed: " + travelTarget->GetLastFailedCondition() + ")";
+            ai->TellPlayer(requester, line);
+
+            if (uint32 const suppressMs = travelTarget->GetWorkSuppressRemainingMs(destination))
+                ai->TellPlayer(requester, "Skipped after failed WORK: " + std::to_string(suppressMs / 1000) + "s left, failures=" +
+                    std::to_string(travelTarget->GetWorkFailures(destination)));
+
+            ai->TellPlayer(requester, std::string("Group copy: ") + (travelTarget->IsGroupCopy() ? "yes" : "no") +
+                " | forced: " + (travelTarget->IsForced() ? "yes" : "no"));
+        }
+
+        if (travelTarget->GetPosition() && emptyTarget)
+        {
+            ai->TellPlayer(requester, "Target: none (placeholder position, no real destination)");
+        }
+        else if (travelTarget->GetPosition())
         {
             std::ostringstream ss2;
             ss2 << "Target: " << travelTarget->GetPosition()->getX() << "," 
@@ -4974,8 +5440,67 @@ bool DebugAction::HandleStuck(Event& event, Player* requester, const std::string
         }
 
         std::ostringstream ss4;
-        ss4 << "Retry: " << travelTarget->GetRetryCount(true) << " (move), " << travelTarget->GetRetryCount(false) << " (target)";
+        ss4 << "Retry: " << travelTarget->GetRetryCount(true) << "/10 (move), " << travelTarget->GetRetryCount(false) << "/5 (refresh)";
         ai->TellPlayer(requester, ss4.str());
+
+        // TRAVEL_WORK_RECOVERY_20261018 (F8): why no new destination is chosen.
+        {
+            std::ostringstream gates;
+            bool const groupFollower = bot->GetGroup() && !bot->GetGroup()->IsLeader(bot->GetObjectGuid());
+            bool const followLike = ai->HasStrategy("follow", BotState::BOT_STATE_NON_COMBAT) ||
+                ai->HasStrategy("stay", BotState::BOT_STATE_NON_COMBAT) || ai->HasStrategy("guard", BotState::BOT_STATE_NON_COMBAT);
+            time_t const nextCheck = AI_VALUE2(time_t, "manual time", "next travel check");
+            gates << "TravelAction gates: group follower with follow/stay/guard=" << (groupFollower && followLike ? "BLOCKS" : "no")
+                  << " | moving=" << (bot->IsMoving() ? "BLOCKS" : "no")
+                  << " | next check in " << std::max<int64>(0, int64(nextCheck - time(nullptr))) << "s"
+                  << " | travel activity allowed=" << (ai->AllowActivity(TRAVEL_ACTIVITY) ? "yes" : "NO")
+                  << " | has travel strategy=" << (ai->HasStrategy("travel", BotState::BOT_STATE_NON_COMBAT) ? "yes" : "NO");
+            ai->TellPlayer(requester, gates.str());
+
+            std::ostringstream none;
+            none << "No destinations found for:";
+            bool anyNone = false;
+            if (AI_VALUE2(bool, "no active travel destinations", "quest"))
+            {
+                none << " quest";
+                anyNone = true;
+            }
+            for (auto const& [purpose, name] : TravelDestinationPurposeName)
+            {
+                if (purpose == TravelDestinationPurpose::None || purpose == TravelDestinationPurpose::QuestAllObjective || purpose == TravelDestinationPurpose::MaxFlag)
+                    continue;
+                if (AI_VALUE2(bool, "no active travel destinations", std::to_string(uint32(purpose))))
+                {
+                    none << " " << name;
+                    anyNone = true;
+                }
+            }
+            if (!anyNone)
+                none << " (none marked)";
+            ai->TellPlayer(requester, none.str());
+
+            if (Group* group = bot->GetGroup())
+            {
+                Player* leader = sObjectMgr.GetPlayer(group->GetLeaderGuid());
+                std::ostringstream groupOut;
+                groupOut << "Group: leader=" << (leader ? leader->GetName() : "?") << " (" << group->GetLeaderGuid().GetCounter() << ")"
+                         << " | me leader=" << (group->IsLeader(bot->GetObjectGuid()) ? "yes" : "no")
+                         << " | members=" << group->GetMembersCount()
+                         << " | follow=" << (ai->HasStrategy("follow", BotState::BOT_STATE_NON_COMBAT) ? "yes" : "no")
+                         << " wander=" << (ai->HasStrategy("wander", BotState::BOT_STATE_NON_COMBAT) ? "yes" : "no");
+                ai->TellPlayer(requester, groupOut.str());
+
+                if (leader && leader != bot && GetBotAI(leader))
+                {
+                    TravelTarget* leaderTarget = GetBotAI(leader)->GetAiObjectContext()->GetValue<TravelTarget*>("travel target")->Get();
+                    if (leaderTarget)
+                        ai->TellPlayer(requester, std::string("Leader target: ") + StuckTravelStatusName(leaderTarget->GetStatus()) +
+                            " (" + std::to_string(leaderTarget->GetTimeLeft() / 1000) + "s left) " + DescribeTravelDestination(leaderTarget->GetDestination()));
+                }
+            }
+            else
+                ai->TellPlayer(requester, "Group: none");
+        }
 
         canFreeMove = CanFreeMoveValue::CanFreeMoveTo(ai, travelTarget->GetPosStr());
     }
@@ -4987,7 +5512,8 @@ bool DebugAction::HandleStuck(Event& event, Player* requester, const std::string
     ai->TellPlayer(requester, std::string("travel target active: ") + (travelTargetActive ? "true" : "false"));
 
     bool travelTargetTraveling = AI_VALUE(bool, "travel target traveling");
-    ai->TellPlayer(requester, std::string("travel target traveling: ") + (travelTargetTraveling ? "true" : "FALSE!"));
+    bool const travelReady = travelTarget && travelTarget->GetStatus() == TravelStatus::TRAVEL_STATUS_READY;
+    ai->TellPlayer(requester, std::string("travel target traveling: ") + TravelingStatusText(travelReady, travelTargetTraveling));
 
     if (travelTarget && travelTarget->GetPosition())
     {
@@ -5059,16 +5585,52 @@ bool DebugAction::HandleStuck(Event& event, Player* requester, const std::string
     }
 
     ai->TellPlayer(requester, "");
+    ai->TellPlayer(requester, "=== AI Decision ===");
+    bool const activityAllowed = ai->AllowActivity();
+    bool const travelActivityAllowed = ai->AllowActivity(TRAVEL_ACTIVITY);
+    std::ostringstream activity;
+    activity << "AI activity: " << (activityAllowed ? "allowed" : "MINIMAL - actions below relevance 100 are skipped");
+    activity << " (" << ActivePriorityName(ai->GetPriorityType()) << ")";
+    ai->TellPlayer(requester, activity.str());
+    ai->TellPlayer(requester, std::string("travel activity: ") + (travelActivityAllowed ? "allowed" : "denied"));
+
+    Action* lastAction = nullptr;
+    if (Engine* engine = ai->GetCurrentEngine())
+        lastAction = engine->GetLastExecutedAction();
+    if (lastAction)
+    {
+        std::ostringstream lastOut;
+        lastOut << std::fixed << std::setprecision(2);
+        lastOut << "last action: " << lastAction->getName() << " (relevance " << lastAction->getRelevance() << ")";
+        ai->TellPlayer(requester, lastOut.str());
+    }
+    else
+        ai->TellPlayer(requester, "last action: none");
+
+    ai->TellPlayer(requester, "");
     ai->TellPlayer(requester, "=== Path/Rout e Status ===");
     LastMovement& lastMove = *context->GetValue<LastMovement&>("last movement");
     bool pathEmpty = lastMove.lastPath.empty();
     ai->TellPlayer(requester, std::string("lastPath empty: ") + (pathEmpty ? "YES" : "no"));
     if (!pathEmpty)
     {
+        float const pathEndDistance = lastMove.lastPath.getBack().distance(botPos);
         ai->TellPlayer(requester, "lastPath points: " + std::to_string(lastMove.lastPath.getPath().size()));
         ai->TellPlayer(requester, "lastPath end: " + std::to_string(lastMove.lastPath.getBack().getX()) + "," + 
             std::to_string(lastMove.lastPath.getBack().getY()) + "," + 
             std::to_string(lastMove.lastPath.getBack().getZ()));
+        std::ostringstream pathDist;
+        pathDist << "lastPath end distance: " << uint32(pathEndDistance) << "y";
+        if (travelTarget && travelTarget->GetPosition())
+        {
+            float const goalDistance = botPos.distance(*travelTarget->GetPosition());
+            pathDist << ", travel goal: " << uint32(goalDistance) << "y";
+            ai->TellPlayer(requester, pathDist.str());
+            if (CollapsedTravelPathIsNotProgress(pathEndDistance, goalDistance, sPlayerbotAIConfig.targetPosRecalcDistance))
+                ai->TellPlayer(requester, ">>> lastPath ends on the bot while the travel goal is still away");
+        }
+        else
+            ai->TellPlayer(requester, pathDist.str());
     }
 
     ai->TellPlayer(requester, "");
@@ -5098,7 +5660,9 @@ bool DebugAction::HandleStuck(Event& event, Player* requester, const std::string
     }
     if (posLastChange > 120)
     {
-        ai->TellPlayer(requester, "- Bot may need teleportation: .rndbot debug <bot> position teleport");
+        // TRAVEL_WORK_RECOVERY_20261018: no teleport advice; the lines above
+        // name the blocker (gates, empty target, failed condition).
+        ai->TellPlayer(requester, "- Position unchanged >120s: see 'TravelAction gates' and 'Destination active' above.");
     }
     if (pathEmpty && travelTargetActive)
     {
@@ -5172,22 +5736,24 @@ bool DebugAction::HandleNodes(Event& event, Player* requester, const std::string
     }
 
     ai->TellPlayer(requester, "");
-    ai->TellPlayer(requester, "=== getRoute Step 1: Find START nodes (closest 5) ===");
+    ai->TellPlayer(requester, "=== getRoute Step 1: Find first reachable START node (max 20) ===");
 
     std::sort(allNodes.begin(), allNodes.end(), [pos](TravelNode* i, TravelNode* j) { 
         return i->getPosition()->sqDistance(pos) < j->getPosition()->sqDistance(pos); 
     });
 
     std::vector<TravelNode*> startNodes;
-    uint32 startNr = std::min(5u, (uint32)allNodes.size());
+    uint32 startNr = std::min(20u, (uint32)allNodes.size());
     for (uint32 i = 0; i < startNr; i++)
         startNodes.push_back(allNodes[i]);
 
-    ai->TellPlayer(requester, "Testing pathfinding to each of the 5 closest nodes:");
+    ai->TellPlayer(requester, "Testing closest nodes until the first reachable one (max 20):");
 
     int startNodesWithPath = 0;
+    uint32 testedStartNodes = 0;
     for (uint32 i = 0; i < startNodes.size(); i++)
     {
+        testedStartNodes = i + 1;
         auto& node = startNodes[i];
         
         TravelNodeMap::PathFindResult result = sTravelNodeMap.testPathToLoop(pos, *node->getPosition(), bot, 0, {}, "debug");
@@ -5209,12 +5775,16 @@ bool DebugAction::HandleNodes(Event& event, Player* requester, const std::string
         {
             ai->TellPlayer(requester, "  >>> FULL PATH to node");
             startNodesWithPath++;
+            ai->TellPlayer(requester, "  >>> FIRST REACHABLE START NODE: #" + std::to_string(i + 1));
+            break;
         }
         else
         {
             ai->TellPlayer(requester, "  >> NO FULL PATH");
         }
     }
+
+    startNodes.resize(testedStartNodes);
 
     ai->TellPlayer(requester, "");
     ai->TellPlayer(requester, "=== getRoute Step 2: Check network routes ===");
@@ -5233,12 +5803,14 @@ bool DebugAction::HandleNodes(Event& event, Player* requester, const std::string
         pathfinder->calculate(pos.getVector3(), startNode->getPosition()->getVector3(), false);
         
         PointsArray points = pathfinder->getPath();
+        PathType directType = pathfinder->getPathType();
         bool hasFullPath = false;
-        if (!points.empty())
+        if (!points.empty() &&
+            ((directType & PATHFIND_NORMAL) || (directType & PATHFIND_INCOMPLETE)))
         {
             Vector3 lastVec = points.back();
             WorldPosition lastPoint(bot->GetMapId(), lastVec.x, lastVec.y, lastVec.z);
-            if (dist - pos.distance(lastPoint) <= 1.0f)
+            if (startNode->getPosition()->isPathTo({lastPoint}, 1.0f))
                 hasFullPath = true;
         }
 
@@ -5300,7 +5872,7 @@ bool DebugAction::HandleNodes(Event& event, Player* requester, const std::string
 
     ai->TellPlayer(requester, "");
     ai->TellPlayer(requester, "=== Summary ===");
-    ai->TellPlayer(requester, "Start nodes with full path: " + std::to_string(startNodesWithPath) + "/5");
+    ai->TellPlayer(requester, "Start nodes with full path: " + std::to_string(startNodesWithPath) + "/" + std::to_string(testedStartNodes));
     ai->TellPlayer(requester, "Start nodes with network routes: " + std::to_string(nodesWithRoute));
 
     if (startNodesWithPath == 0)
@@ -5339,7 +5911,9 @@ bool DebugAction::HandleActivity(Event& event, Player* requester, const std::str
     switch (ai->GetPriorityType())
     {
         case ActivePiorityType::IS_REAL_PLAYER: priorityTypeName = "real_player"; break;
-        case ActivePiorityType::HAS_REAL_PLAYER_MASTER: priorityTypeName = "has_master"; break;
+        case ActivePiorityType::HAS_REAL_PLAYER_MASTER:
+            priorityTypeName = sPlayerbotAIConfig.disableActivityPriorities ? "activity_priorities_disabled" : "has_master";
+            break;
         case ActivePiorityType::IN_GROUP_WITH_REAL_PLAYER: priorityTypeName = "group_with_player"; break;
         case ActivePiorityType::IN_BATTLEGROUND: priorityTypeName = "battleground"; break;
         case ActivePiorityType::IN_INSTANCE: priorityTypeName = "instance"; break;

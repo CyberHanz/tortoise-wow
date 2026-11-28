@@ -15,7 +15,9 @@ enum Kind { Manager, Sessions, TeleportAck, GhostRecovery, Activity, Memory,
     BotPackets, BotCacheCleanup, BotNearby, BotRandomize, BotStrategy,
     TeleportPlan, TeleportFaction, TeleportShuffle, TeleportActive,
     TeleportArea, TeleportCommit, BotRefresh, BotEventRead,
-    RandomPath, SplineLaunch, PacketCompression, MovementDelivery, Count };
+    RandomPath, SplineLaunch, PacketCompression, MovementDelivery,
+    TransportScanZero, TransportScanEntry,
+    ResolvePathReuse, ResolvePathLong, ResolvePathNavmesh, Count };
 inline char const* const names[] = {"manager", "sessions", "teleport_ack", "ghost_recovery",
     "activity", "memory", "login_manager", "population", "maintenance_batch", "maintenance_bot",
     "free_bots", "location_log", "facing", "auction_mirror", "auctions", "random_lock",
@@ -24,7 +26,9 @@ inline char const* const names[] = {"manager", "sessions", "teleport_ack", "ghos
     "bot_packets", "bot_cache_cleanup", "bot_nearby", "bot_randomize", "bot_strategy",
     "teleport_plan", "teleport_faction", "teleport_shuffle", "teleport_active",
     "teleport_area", "teleport_commit", "bot_refresh", "bot_event_read",
-    "random_path", "spline_launch", "packet_compression", "movement_delivery"};
+    "random_path", "spline_launch", "packet_compression", "movement_delivery",
+    "transport_scan_zero", "transport_scan_entry",
+    "resolve_path_reuse", "resolve_path_long", "resolve_path_navmesh"};
 static_assert(sizeof(names) / sizeof(*names) == Count, "work diagnostic names");
 struct Sample
 {

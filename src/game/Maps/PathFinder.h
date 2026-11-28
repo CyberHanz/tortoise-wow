@@ -112,6 +112,22 @@ class PathInfo
         void CutPathWithDynamicLoS();
         float Length() const;
         void ExcludeSteepSlopes() { m_filter.setExcludeFlags(NAV_STEEP_SLOPES); }
+        // BOT_STEEP_SLOPES_C1_20261002: process-wide switch for the
+        // machine-driven steep-slope rule (see createFilter()). Off until a
+        // module turns it on; mod-playerbots sets it from
+        // AiPlayerbot.ExcludeSteepSlopes in PlayerbotAIConfig::Initialize().
+        static void SetMachineDrivenNoSteepSlopes(bool enable);
+        static bool IsMachineDrivenNoSteepSlopes();
+        // SWIM_TERRAIN_GUARD_20261026: process-wide predicate. When set and it
+        // returns true for the source unit, a straight swim line that runs
+        // more than 2 yd below ADT terrain needs native WMO liquid at those
+        // samples. A refused shortcut tries the surface route or navmesh.
+        // Null (the default) keeps legacy behaviour. mod-playerbots enables
+        // this for bots via AiPlayerbot.OrganicSwimTerrainGuard.
+        typedef bool (*SwimTerrainGuardPredicate)(Unit const* unit);
+        static void SetSwimTerrainGuard(SwimTerrainGuardPredicate predicate);
+        // True when the last calculate() declined a swim line under terrain.
+        bool SwimTerrainGuardHit() const { return m_swimTerrainGuardHit; }
         static dtPolyRef FindWalkPoly(dtNavMeshQuery const* query, float const* pointYZX, dtQueryFilter const& filter, float* closestPointYZX, float zSearchDist = 10.0f);
         void SetTransport(Transport* t) { m_transport = t; }
         Transport* GetTransport() const { return m_transport; }
@@ -136,6 +152,19 @@ class PathInfo
         const dtNavMesh*        m_navMesh;          // the nav mesh
         const dtNavMeshQuery*   m_navMeshQuery;     // the nav mesh query used to find the path
         uint32          m_targetAllowedFlags;
+        // BOT_STEEP_SLOPES_C1_20261002: set by createFilter() when the switch
+        // is on and the source unit is a machine-driven player
+        // (Script_IsMachineDriven) on a non-instanceable map and not on a
+        // transport. Never set for creatures or for a player with a client.
+        bool            m_machineDrivenNoSteep;
+        // SMOOTH_STALL_FALLBACK_20261014: set by findSmoothPath() when the
+        // smoothing loop stopped making progress (stagnation or oscillation).
+        // Only read in BuildPointPath() after findSmoothPath() failed.
+        bool            m_smoothPathStalled;
+        // SWIM_TERRAIN_GUARD_20261026: predicate result for the source unit,
+        // asked lazily on the first swim decision (0 unknown, 1 off, 2 on).
+        mutable uint8   m_swimGuardState;
+        bool            m_swimTerrainGuardHit;
 
         dtQueryFilter m_filter;                     // use single filter for all movements, update it when needed
 
@@ -152,16 +181,24 @@ class PathInfo
         static float dist3DSqr(Vector3 const& p1, Vector3 const& p2);
         static bool inRangeYZX(float const* v1, float const* v2, float r, float h);
 
-        dtPolyRef getPolyByLocation(const float* point, float *distance, uint32 flags = 0);
+        dtPolyRef getPolyByLocation(const float* point, float *distance, uint32 flags = 0, uint32 excludeFlags = 0);
         bool HaveTiles(const Vector3& p) const;
 
         void BuildPolyPath(const Vector3 &startPos, const Vector3 &endPos);
         void BuildPointPath(const float *startPoint, const float *endPoint, float distToStartPoly, float distToEndPoly);
         void BuildShortcut();
+        bool BuildStraightPathFallback(const float* startPoint, const float* endPoint, float* pathPoints, uint32& pointCount);
         void BuildUnderwaterPath();
 
         void createFilter();
         void updateFilter();
+        // BOT_STEEP_SLOPES_C1_20261002: the rule only applies to the map
+        // navmesh. A transport model navmesh keeps the legacy filter.
+        bool noSteepSlopes() const { return m_machineDrivenNoSteep && !m_transport; }
+        // SWIM_TERRAIN_GUARD_20261026
+        bool swimTerrainGuardActive() const;
+        bool swimLineCutsTerrain(Vector3 const& from, Vector3 const& to) const;
+        bool buildSurfaceSwimPath(Vector3 const& start, Vector3 const& end);
 
         // smooth path functions
         static uint32 fixupCorridor(dtPolyRef* path, uint32 const npath, uint32 const maxPath, dtPolyRef const* visited, uint32 const nvisited);

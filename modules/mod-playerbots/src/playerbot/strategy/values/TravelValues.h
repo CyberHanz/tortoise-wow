@@ -25,9 +25,15 @@ namespace ai
     class EntryTravelPurposeMapValue : public SingleCalculatedValue<EntryTravelPurposeMap>
     {
     public:
-        EntryTravelPurposeMapValue(PlayerbotAI* ai, std::string name = "entry travel purpose") : SingleCalculatedValue(ai, name) {};
+        // TEMPLATE_RANGE_C1_20261025: extension = only the existing templates at or
+        // above the legacy RNDBOT threshold ("entry travel purpose extension",
+        // organic TESTBOT destinations). The default map is unchanged.
+        EntryTravelPurposeMapValue(PlayerbotAI* ai, std::string name = "entry travel purpose", bool extension = false) : SingleCalculatedValue(ai, name), extension(extension) {};
 
         virtual EntryTravelPurposeMap Calculate() override;
+    private:
+        bool extension = false;
+    public:
 
         static uint32 SkillIdToGatherEntry(int32 entry);
     };
@@ -160,11 +166,33 @@ namespace ai
         virtual bool Calculate() override;
     };    
 
+    // TRAVEL_WORK_RECOVERY_20261018 (F3): WORK or COOLDOWN whose time is up
+    // and that still waits for TravelTarget::CheckStatus. Also a non-forced
+    // READY whose destination or conditions are already false, and a READY
+    // (or a retried-out TRAVEL) that MoveTo will not start.
+    class TravelTargetTimedOutValue : public BoolCalculatedValue
+    {
+    public:
+        TravelTargetTimedOutValue(PlayerbotAI* ai, std::string name = "travel target timed out", int checkInterval = 5) : BoolCalculatedValue(ai, name, checkInterval) {};
+        virtual bool Calculate() override;
+    };
+
     class TravelTargetWorkingValue : public BoolCalculatedValue
     {
     public:
         TravelTargetWorkingValue(PlayerbotAI* ai, std::string name = "travel target working", int checkInterval = 5) : BoolCalculatedValue(ai, name, checkInterval) {};
 
+        virtual bool Calculate() override;
+    };
+
+    // Free random bot whose own destination is a class trainer, from the
+    // walk through the visit. False for alts of a real player. WORK stays
+    // true so follow does not pull the bot off the NPC; the move action
+    // stops on its own so rpg training can buy the spells.
+    class ClassTrainerTravelValue : public BoolCalculatedValue
+    {
+    public:
+        ClassTrainerTravelValue(PlayerbotAI* ai) : BoolCalculatedValue(ai, "class trainer travel", 1) {}
         virtual bool Calculate() override;
     };
 
@@ -175,6 +203,11 @@ namespace ai
 
         virtual bool Calculate() override;
     };
+
+    // Fix C: vendor entries a hunter with fewer than 200 matching arrows or
+    // bullets should travel to. Empty when it needs no ammunition, has the
+    // item cheat, or cannot pay for one purchase. See AmmoRestockPolicy.h.
+    std::vector<int32> HunterAmmoVendorEntries(PlayerbotAI* ai);
 
     class ShouldTravelNamedValue : public BoolCalculatedValue, public Qualified
     {

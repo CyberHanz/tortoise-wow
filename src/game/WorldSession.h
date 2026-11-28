@@ -691,6 +691,9 @@ class WorldSession
         void HandleMoveWorldportAckOpcode(WorldPacket& recvPacket);
         void HandleMoveWorldportAckOpcode();                // for server-side calls
         void HandleMovementOpcodes(WorldPacket& recvPacket);
+        // TEMP REAL_PLAYER_MOVEMENT_DIAG_20261108: observation only, Karo + socket.
+        void LogRealPlayerMovementDiag(char const* event, char const* reason,
+            WorldPacket const* packet, MovementInfo const* movement = nullptr, Unit* packetMover = nullptr);
         void HandleSetActiveMoverOpcode(WorldPacket &recv_data);
         void HandleMoveNotActiveMoverOpcode(WorldPacket &recv_data);
         void HandleMoveTimeSkippedOpcode(WorldPacket &recv_data);
@@ -787,6 +790,7 @@ class WorldSession
         void HandlePetitionQueryOpcode(WorldPacket& recv_data);
         void HandlePetitionRenameOpcode(WorldPacket& recv_data);
         void HandlePetitionSignOpcode(WorldPacket& recv_data);
+        bool TrySignPetition(ObjectGuid charterGuid, ObjectGuid expectedOwner = ObjectGuid());
         void HandlePetitionDeclineOpcode(WorldPacket& recv_data);
         void HandleOfferPetitionOpcode(WorldPacket& recv_data);
         void HandleTurnInPetitionOpcode(WorldPacket& recv_data);
@@ -1032,6 +1036,10 @@ class WorldSession
         Player *_player;
         ObjectGuid m_clientMoverGuid;
         uint32 m_moveRejectTime;
+        // TEMP REAL_PLAYER_MOVEMENT_DIAG_20261108: session/map-owner-local sampling.
+        uint32 m_realMovementDiagLastSummary = 0;
+        uint32 m_realMovementDiagLastDeviation = 0;
+        uint32 m_realMovementDiagSamples = 0;
         WorldSocket *m_Socket;
         std::string m_Address;
         uint32 m_BinaryAddress = 0;

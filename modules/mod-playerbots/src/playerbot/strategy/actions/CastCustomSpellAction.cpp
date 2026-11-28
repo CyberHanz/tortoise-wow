@@ -5,6 +5,7 @@
 #include "playerbot/PlayerbotAIConfig.h"
 #include "playerbot/ServerFacade.h"
 #include "CheckMountStateAction.h"
+#include "playerbot/strategy/values/ItemUsageValue.h"
 
 using namespace ai;
 
@@ -627,6 +628,9 @@ bool CastRandomSpellAction::castSpell(uint32 spellId, WorldObject* wo, Player* r
 
 bool CraftRandomItemAction::Execute(Event& event)
 {
+    if (disable_professions::Active(ai)) // DISABLE_PROFESSIONS_20261104: no crafting
+        return false;
+
     std::vector<uint32> spellIds = AI_VALUE(std::vector<uint32>, "craft spells");
     std::shuffle(spellIds.begin(), spellIds.end(),*GetRandomGenerator());
 
@@ -751,6 +755,18 @@ bool DisenchantRandomItemAction::Execute(Event& event)
             continue;
         }
 
+        // GEAR_PIPELINE_W1_20261124: this legacy action selects by template,
+        // not physical GUID. A stale disenchant list must not select a better
+        // suffix/enchant variant sharing that template.
+        bool protectedVariant = false;
+        for (Item* owned : AI_VALUE2(std::list<Item*>, "inventory items", chat->formatQItem(item)))
+            if (!owned->IsEquipped() && ItemUsageValue::IsProtectedGear(bot, owned))
+            {
+                protectedVariant = true;
+                break;
+            }
+        if (protectedVariant)
+            continue;
         ItemQualifier itemQualifier(item);
 
         Event disenchantEvent = Event("disenchant random item", "13262 " + chat->formatQItem(item));

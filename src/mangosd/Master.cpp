@@ -40,6 +40,7 @@
 #include "MaNGOSsoap.h"
 #endif
 #include <memory>
+#include <optional> // BOT_GROUP_TEST_CLEANUP_20261111
 #include "World.h"
 #include "Log.h"
 #include "ScriptObjects.h"
@@ -575,7 +576,12 @@ int Master::Run()
     #endif
     //server loaded successfully => enable async DB requests
     //this is done to forbid any async transactions during server startup!
-    CharacterDatabase.AllowAsyncTransactions();
+    // BOT_GROUP_TEST_CLEANUP_20261111: defer character DB async writes only
+    // when the world thread must verify a pre-login maintenance operation.
+    std::string const cleanupMode = sConfig.GetStringDefault("BotGroupTestCleanup.Mode", "off");
+    bool const cleanupRequested = cleanupMode != "off";
+    if (!cleanupRequested)
+        CharacterDatabase.AllowAsyncTransactions();
     WorldDatabase.AllowAsyncTransactions();
     LoginDatabase.AllowAsyncTransactions();
     LogsDatabase.AllowAsyncTransactions();
@@ -586,7 +592,22 @@ int Master::Run()
    // sWorld.RestoreLostGOs();
 
     ///- Launch WorldRunnable thread
-    std::thread world_thread{WorldRunnable()};
+    std::optional<std::promise<bool>> cleanupDone;
+    if (cleanupRequested)
+        cleanupDone.emplace();
+    std::thread world_thread{WorldRunnable(), cleanupMode, cleanupDone ? &*cleanupDone : nullptr};
+    if (cleanupDone && !cleanupDone->get_future().get())
+    {
+        // The world thread takes the normal world shutdown path. The realm
+        // has not been advertised as online and no listeners were started.
+        world_thread.join();
+        _UnhookSignals();
+        CharacterDatabase.StopServer();
+        WorldDatabase.StopServer();
+        LoginDatabase.StopServer();
+        LogsDatabase.StopServer();
+        return ERROR_EXIT_CODE;
+    }
 
 #ifdef ENABLE_SOAP
     ///- Start the SOAP remote command interface (off unless SOAP.Enabled = 1)

@@ -1,6 +1,7 @@
 
 #include "playerbot/playerbot.h"
 #include "MoveToTravelTargetAction.h"
+#include "playerbot/strategy/values/MaintenanceValues.h" // GROUP_TRAVEL_SHARE_20261127: UnitOnOtherMap
 #include "playerbot/QuestLevelingDiag.h"
 #include "playerbot/TravelTurnInDiag.h"
 #include "playerbot/PlayerbotAIConfig.h"
@@ -9,6 +10,8 @@
 #include "Maps/PathFinder.h"
 #include "playerbot/NpcLosFix.h" // NPC_LOS_FIX_20261101
 #include "playerbot/TravelMgr.h"
+#include "playerbot/ResurrectionSickness.h" // RESURRECTION_SICKNESS_WAIT_20261121
+#include "playerbot/strategy/values/DeadValues.h"
 #include "playerbot/TravelMovePolicy.h" // TRAVEL_COOLDOWN_STUCK_FIX_20261121
 #include "playerbot/strategy/values/FreeMoveValues.h"
 #include "StableTargetPosition.h"
@@ -21,6 +24,7 @@
 #include "playerbot/GuidPosition.h"
 #include "playerbot/ExplorationQuestTravel.h" // EXPLORATION_AT_GENERIC_20261106
 #include <iomanip>
+#include <cstdio> // QUEST_ITEM_CAST_STOP_20261122
 
 using namespace ai;
 
@@ -371,6 +375,20 @@ bool MoveToTravelTargetAction::isUseful()
 {
     bool const diag = QuestLevelingDiag::IsFocusBot(bot->GetGUIDLow()); // TRAVEL_STEP_DIAG_20261015
 
+    // SICKNESS_GRAVEYARD_HOLD_20261121: every purpose, including one that was
+    // already TRAVEL or WORK. A refusal does not cancel a spline by itself.
+    if (ResurrectionSicknessBlocksActivity(bot))
+    {
+        if (resurrection_sickness::VoluntaryMoveSuppressed(true, bot->IsInCombat(),
+                !AI_VALUE(std::list<ObjectGuid>, "attackers targeting me").empty()))
+        {
+            MotionMaster* motion = bot->GetMotionMaster();
+            if (motion && motion->GetCurrentMovementGeneratorType() != IDLE_MOTION_TYPE)
+                ai->StopMoving();
+        }
+        return MttUseless(bot, diag, "resurrection_sickness");
+    }
+
     if (!ai->AllowActivity(TRAVEL_ACTIVITY))
         return MttUseless(bot, diag, "activity_not_allowed");
 
@@ -404,6 +422,19 @@ bool MoveToTravelTargetAction::isUseful()
 
     TravelTarget* travelTarget = AI_VALUE(TravelTarget*, "travel target");
 
+    // GROUP_TRAVEL_SHARE_20261127: a follower whose leader is on another map
+    // cannot follow it there; it walks its group copy of the leader's trip
+    // itself (the follow / free-move leash below is about the leader's spot,
+    // which is unreachable by following). Back on the leader's map the leash
+    // applies again and the follower follows as before.
+    // Only for a following/wandering bot without a real player master; stay
+    // and guard keep the bot where it was told to be.
+    bool const crossMapGroupCopy = travelTarget->IsGroupCopy() && bot->GetGroup() &&
+        !bot->GetGroup()->IsLeader(bot->GetObjectGuid()) && !ai->HasRealPlayerMaster() &&
+        (ai->HasStrategy("follow", BotState::BOT_STATE_NON_COMBAT) || ai->HasStrategy("wander", BotState::BOT_STATE_NON_COMBAT)) &&
+        !ai->HasStrategy("stay", BotState::BOT_STATE_NON_COMBAT) && !ai->HasStrategy("guard", BotState::BOT_STATE_NON_COMBAT) &&
+        UnitOnOtherMap(bot, ai->GetGroupMaster());
+
     if (ai->HasStrategy("follow", BotState::BOT_STATE_NON_COMBAT) || ai->HasStrategy("wander", BotState::BOT_STATE_NON_COMBAT))
     {
         auto conditions = travelTarget->GetConditions();
@@ -414,7 +445,7 @@ bool MoveToTravelTargetAction::isUseful()
         }
     }
 
-    if (!classTrainerTravel && bot->GetGroup() && !bot->GetGroup()->IsLeader(bot->GetObjectGuid()))
+    if (!classTrainerTravel && !crossMapGroupCopy && bot->GetGroup() && !bot->GetGroup()->IsLeader(bot->GetObjectGuid()))
         if (ai->HasStrategy("follow", BotState::BOT_STATE_NON_COMBAT) ||
             ai->HasStrategy("wander", BotState::BOT_STATE_NON_COMBAT) ||
             ai->HasStrategy("stay", BotState::BOT_STATE_NON_COMBAT) ||
@@ -457,7 +488,7 @@ bool MoveToTravelTargetAction::isUseful()
         }
     }
 
-    if (!classTrainerTravel && !travelTarget->IsForced())
+    if (!classTrainerTravel && !crossMapGroupCopy && !travelTarget->IsForced())
         if (!CanFreeMoveValue::CanFreeMoveTo(ai, *travelTarget->GetPosition()))
         {
             float const dist = travelTarget->GetPosition() ? travelTarget->Distance(bot) : -1.f;
@@ -471,7 +502,7 @@ bool MoveToTravelTargetAction::isUseful()
 bool UseQuestItemAction::Execute(Event& event)
 {
     TravelTarget* target = AI_VALUE(TravelTarget*, "travel target");
-    if (!target || target->GetStatus() != TravelStatus::TRAVEL_STATUS_WORK || !target->GetPosition())
+    if (!target || !target->GetPosition())
         return false;
 
     auto* dest = dynamic_cast<QuestObjectiveTravelDestination*>(target->GetDestination());
@@ -482,16 +513,33 @@ bool UseQuestItemAction::Execute(Event& event)
     if (!(useRange > 0.f))
         return false;
 
-    // A move already underway has to finish. Stopping here used to report
-    // success without casting.
-    if (bot->IsInCombat() || sServerFacade.isMoving(bot))
+    // QUEST_ITEM_USE_20261122: WORK as before. A group follower (bot leader)
+    // may use its item while READY/TRAVEL only inside the use range, and never
+    // moves for it: the follow logic keeps the leash. Failed item uses are
+    // checked per item below, so another item or kill route remains possible.
+    uint32 const questId = dest->GetQuestId();
+    uint8 const objective = dest->GetObjective();
+    // QUEST_ITEM_KILL_HANDOFF_20261122: the trigger may be cached or this
+    // action may be requested directly. Recheck authoritative counters.
+    if (!QuestItemUseObjectiveOpen(bot, questId, objective))
         return false;
+    bool const work = target->GetStatus() == TravelStatus::TRAVEL_STATUS_WORK;
+    float const pointDistance = target->Distance(bot);
+    if (!quest_item_use::ItemUseStatusAllowed(work, QuestItemUseGroupFollower(ai), ai->HasRealPlayerMaster(), pointDistance, useRange))
+        return false;
+    // QUEST_ITEM_CAST_STOP_20261122: combat and a cast in progress (the
+    // item's own cast time) are no attempt. A move toward the point still
+    // runs; at the use point a moving bot stops first and casts on a later
+    // tick (below).
+    if (bot->IsInCombat() || bot->IsNonMeleeSpellCasted(false))
+        return false;
+    bool const moving = quest_item_use::MustStopBeforeCast(sServerFacade.isMoving(bot), !bot->movespline->Finalized());
 
     WorldPosition const point(*target->GetPosition());
-    float const pointDistance = target->Distance(bot);
     if (pointDistance > useRange)
     {
-        MoveTo(point.getMapId(), point.getX(), point.getY(), point.getZ(), false, false);
+        if (!moving && quest_item_use::MayMoveForUse(work))
+            MoveTo(point.getMapId(), point.getX(), point.getY(), point.getZ(), false, false);
         return false;
     }
 
@@ -499,18 +547,62 @@ bool UseQuestItemAction::Execute(Event& event)
     Unit* unit = nullptr;
     GameObject* go = nullptr;
     int32 const entry = dest->GetEntry();
+    // QUEST_ITEM_USE_20261122: only uses that are the whole job at this point
+    // are remembered: a gameobject, or a corpse (spell_script_target DEAD).
+    // A living creature objective stays a normal kill when no item applies,
+    // so its failures never cool the kill down.
+    bool const wantsCorpse = entry > 0 && QuestScriptUseWantsCorpse(bot, entry);
+    bool const remember = quest_item_use::RememberFailures(entry, wantsCorpse);
+
+    // QUEST_ITEM_CAST_STOP_20261122: the kill objective of this slot is alive
+    // and free here (the item summoned it): kill it, no new cast. The trigger
+    // is off in this state; this covers a direct call.
+    if (QuestItemUseKillFirst(bot, questId, objective, entry, search + quest_item_use::kKillFirstExtraYards))
+    {
+        if (remember)
+            QuestItemUseRecord(bot, questId, objective, 0, quest_item_use::UseReason::SummonAlive, 0, work ? "work" : "follower");
+        return false;
+    }
+
     if (entry > 0)
-        unit = bot->FindNearestCreature(uint32(entry), search, true);
+    {
+        // A spell_script_target of type DEAD is used on the corpse; living
+        // spawns of the entry are killed first.
+        if (wantsCorpse)
+            unit = bot->FindNearestCreature(uint32(entry), search, false);
+        if (!unit)
+            unit = bot->FindNearestCreature(uint32(entry), search, true);
+    }
     else if (entry < 0)
         go = bot->FindNearestGameObject(quest_go_travel::GameObjectEntryFromSigned(entry), search);
 
     WorldObject* object = unit ? static_cast<WorldObject*>(unit) : static_cast<WorldObject*>(go);
     if (!object || point.distance(WorldPosition(object)) > search)
+    {
+        // A bot still walking in may see the target on a later tick.
+        if (moving)
+            return false;
+        // No cast was attempted. Existing destination availability / WORK
+        // recovery handles this empty spot; it is not a failure of every
+        // item and every other use point belonging to the objective.
         return false;
+    }
 
     if (bot->GetDistance(object) > useRange)
     {
-        MoveTo(object->GetMapId(), object->GetPositionX(), object->GetPositionY(), object->GetPositionZ(), false, false);
+        if (!moving && quest_item_use::MayMoveForUse(work))
+            MoveTo(object->GetMapId(), object->GetPositionX(), object->GetPositionY(), object->GetPositionZ(), false, false);
+        return false;
+    }
+
+    // QUEST_ITEM_CAST_STOP_20261122: in range but still moving (own walk,
+    // follow, a spline): stop now, cast on a later tick. Waiting, no strike.
+    if (moving)
+    {
+        ai->StopMoving();
+        if (remember)
+            QuestItemUseRecord(bot, questId, objective, 0, quest_item_use::UseReason::Moving, 0, work ? "work" : "follower");
+        SetDuration(sPlayerbotAIConfig.reactDelay);
         return false;
     }
 
@@ -521,29 +613,94 @@ bool UseQuestItemAction::Execute(Event& event)
     Player* requester = event.getOwner() ? event.getOwner() : GetMaster();
     std::list<Item*> questItems = AI_VALUE2(std::list<Item*>, "inventory items", "quest");
     GuidPosition objectGuid(object);
-    quest_probe::Note(bot, dest->GetQuestId(), quest_probe::ItemAttempt, bot->GetDistance(object), entry, "use quest item");
+    quest_probe::Note(bot, questId, quest_probe::ItemAttempt, bot->GetDistance(object), entry, "use quest item");
 
     bool used = false;
+    uint32 usedItem = 0;
+    uint32 triedItem = 0;
+    UseAction::ItemUseOutcome outcome;
+    quest_item_use::UseReason reason = quest_item_use::UseReason::NoItem;
+    // QUEST_ITEM_CAST_STOP_20261122: an item of this quest that the target
+    // check refused while it is on its item cooldown is waiting, not missing.
+    Quest const* const quest = sObjectMgr.GetQuestTemplate(questId);
+    auto questListsItem = [quest](uint32 itemId)
+    {
+        if (!quest)
+            return false;
+        if (quest->GetSrcItemId() == itemId)
+            return true;
+        for (uint32 i = 0; i < QUEST_OBJECTIVES_COUNT; ++i)
+            if (quest->ReqItemId[i] == itemId)
+                return true;
+        for (uint32 i = 0; i < QUEST_SOURCE_ITEM_IDS_COUNT; ++i)
+            if (quest->ReqSourceId[i] == itemId)
+                return true;
+        return false;
+    };
+    uint32 coolingItem = 0;
     for (Item* item : questItems)
     {
         if (!item || !item->GetProto())
             continue;
-        std::string const qualifier = Qualified::MultiQualify(
-            { std::to_string(item->GetProto()->ItemId), objectGuid.to_string() }, ",");
-        if (!AI_VALUE2(bool, "can use item on", qualifier))
+        uint32 const itemId = item->GetProto()->ItemId;
+        if (QuestItemUseCoolingDown(bot, questId, objective, itemId))
+        {
+            if (!coolingItem && questListsItem(itemId))
+                coolingItem = itemId;
             continue;
-        used = use->UseCarriedItem(requester, item->GetEntry(), unit, go);
+        }
+        std::string const qualifier = Qualified::MultiQualify(
+            { std::to_string(itemId), objectGuid.to_string() }, ",");
+        if (!AI_VALUE2(bool, "can use item on", qualifier))
+        {
+            if (!coolingItem && questListsItem(itemId) && use->ItemOnCooldown(itemId))
+                coolingItem = itemId;
+            continue;
+        }
+        triedItem = itemId;
+        used = use->UseCarriedItem(requester, itemId, unit, go);
+        outcome = use->LastItemUseOutcome();
         if (used)
+        {
+            usedItem = itemId;
+            reason = quest_item_use::UseReason::Cast;
             break;
+        }
+        reason = QuestItemUseReasonFor(outcome.itemCooldown, outcome.castResult);
     }
 
-    quest_probe::Note(bot, dest->GetQuestId(), used ? quest_probe::ItemSuccess : quest_probe::ItemFail,
+    // Every real item attempt is remembered. No eligible item is not a
+    // failed cast; existing WORK recovery handles the unproductive visit.
+    // QUEST_ITEM_CAST_STOP_20261122: classified. Cooldown, moving, a running
+    // cast and not-ready are waiting; an unfinished earlier cast counts once
+    // per kInterruptsPerStrike; only real refusals strike.
+    if (!triedItem && coolingItem)
+        reason = quest_item_use::UseReason::ItemCooldown;
+    uint32 const recordItem = used ? usedItem : (triedItem ? triedItem : coolingItem);
+    if (remember && recordItem)
+    {
+        char extra[48];
+        snprintf(extra, sizeof(extra), "spell_result=%d cast_ms=%u", outcome.castResult, outcome.castMs);
+        QuestItemUseRecord(bot, questId, objective, recordItem, reason, QuestItemCooldownSeconds(recordItem),
+            triedItem ? (work ? "work" : "follower") : "no_usable_item", extra);
+    }
+
+    quest_probe::Note(bot, questId, used ? quest_probe::ItemSuccess : quest_probe::ItemFail,
         bot->GetDistance(object), entry, "use quest item");
     // GO_DRY_VISIT_G1_20261024: an item cast on the quest gameobject started;
     // its credit may land after the cast. No-op unless organic own GO work.
     if (used)
         target->NoteQuestGoInteraction();
-    SetDuration(sPlayerbotAIConfig.globalCoolDown);
+    if (used)
+    {
+        // QUEST_ITEM_CAST_STOP_20261122: MoveTo2 leaves this cast running,
+        // and the action lasts the whole cast time (was always the global
+        // cooldown, so the next move broke a 5 s cast).
+        QuestItemCastStarted(bot, outcome.spellId);
+        SetDuration(quest_item_use::KeepCastDuration(outcome.castMs, sPlayerbotAIConfig.globalCoolDown));
+    }
+    else
+        SetDuration(sPlayerbotAIConfig.globalCoolDown);
     return used;
 }
 

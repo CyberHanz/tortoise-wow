@@ -1865,6 +1865,20 @@ SpellScript* ScriptMgr::GetSpellScript(SpellEntry const* pSpell)
     return pTempScript->GetSpellScript(pSpell);
 }
 
+void ScriptMgr::RegisterSpellExtraTargetCheck(uint32 spellId, SpellExtraTargetCheck check)
+{
+    if (spellId && check)
+        m_spellExtraTarget[spellId] = check;
+}
+
+bool ScriptMgr::SpellExtraTargetAllows(uint32 spellId, Unit* target) const
+{
+    SpellExtraTargetMap::const_iterator found = m_spellExtraTarget.find(spellId);
+    if (found == m_spellExtraTarget.end())
+        return true;
+    return found->second(target);
+}
+
 AuraScript* ScriptMgr::GetAuraScript(SpellEntry const* pSpell)
 {
     if (!pSpell->ScriptId || pSpell->ScriptId >= m_NPC_scripts.size())

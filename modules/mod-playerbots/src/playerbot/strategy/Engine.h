@@ -1,6 +1,10 @@
 #pragma once
 #include <atomic>
+#include <optional>
+#include <string>
+#include <utility>
 #include <unordered_map>
+#include <vector>
 
 #include "Action.h"
 #include "Queue.h"
@@ -79,6 +83,7 @@ namespace ai
         std::string ListStrategies();
         std::list<std::string_view> GetStrategies();
 		bool ContainsStrategy(StrategyType type);
+        StrategyType FindPreferredStrategyType(StrategyType preferred, StrategyType fallback);
 		void ChangeStrategy(const std::string& names);
 		void PrintStrategies(Player* requester, const std::string& engineType);
         std::string GetLastAction() { return lastAction; }
@@ -89,6 +94,8 @@ namespace ai
         static uint64 GetExpiredActionFailureEntries();
         static uint64 GetEvictedActionFailureEntries();
         const Action* GetLastExecutedAction() const { return lastExecutedAction; }
+        // Non-const overload: Action::getName()/getRelevance() are non-const.
+        Action* GetLastExecutedAction() { return lastExecutedAction; }
 
     public:
 	    virtual bool DoNextAction(Unit*, int depth, bool minimal, bool isStunned);
@@ -121,6 +128,21 @@ namespace ai
         virtual bool ListenAndExecute(Action* action, Event& event);
 
     private:
+        // AI_ACTIONNODE_CACHE_20261108: lookup metadata only; nodes remain
+        // independently allocated and owned by their caller/queue.
+        struct ActionNodeLookup
+        {
+            Strategy* strategy;
+            std::string nodeName;
+            uint64 generation;
+        };
+        uint64 strategyGeneration = 0;
+        std::unordered_map<std::string, ActionNodeLookup> actionNodeLookups;
+        // The engine owner publishes the OR of attached strategy types before
+        // callbacks. Only the mask lookup is atomic. The Engine still requires
+        // its existing map-thread ownership.
+        std::atomic<int> strategyTypeMask{STRATEGY_TYPE_GENERIC};
+        void InvalidateActionNodeLookups();
         void LogAction(const char* format, ...);
         void LogValues();
         std::string GetFailureKey(Action* action, const Event& event, ActionResult reason) const;
@@ -187,6 +209,16 @@ namespace ai
         // DoNextAction re-inits once the walk is over.
         bool inDoNextAction = false;
         bool reinitPending = false;
+        // Travel-request triggers pushed this tick. Diagnostic only.
+        std::vector<std::pair<std::string, float>> travelPickCandidates;
+        // AI_ENGINE_COST_DIAG_20261108: population of this bot for the
+        // diagnostics (resolved once, only while EngineCostDiag is on).
+        int8 diagPopulation = -1;
+        uint8 DiagPopulation();
+    public:
+        bool LogLineNeeded(char const* buf); // AI_ENGINE_COST_DIAG_20261108
+        bool LogLineWanted(const char* format); // AI_ENGINE_BOOKKEEPING_20261108
+    protected:
 
     public:
 		bool testMode;

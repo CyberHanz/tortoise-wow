@@ -39,6 +39,8 @@
 //#pragma comment(lib, "Winmm.lib")
 
 #include <map>
+#include <set>
+#include <string>
 
 //From Extractor
 #include "adtfile.h"
@@ -131,6 +133,122 @@ void strToLower(char* str)
     }
 }
 
+// WMO_NAME_COLLISION_FIX_20261105 (see vmapexport.h)
+static std::string NormalizeMpqPath(std::string const& path)
+{
+    std::string norm(path);
+    for (size_t i = 0; i < norm.size(); ++i)
+    {
+        if (norm[i] == '/')
+            norm[i] = '\\';
+        norm[i] = (char)tolower((unsigned char)norm[i]);
+    }
+    return norm;
+}
+
+static std::string LowerPlainName(std::string const& path)
+{
+    std::string norm = NormalizeMpqPath(path);
+    size_t pos = norm.rfind('\\');
+    return pos == std::string::npos ? norm : norm.substr(pos + 1);
+}
+
+// true for "<name>_NNN.wmo" group files (same rule as ExtractSingleWmo)
+static bool IsWmoGroupFileName(char const* plain_name)
+{
+    char const* rchr = strrchr(plain_name, '_');
+    if (rchr == NULL)
+        return false;
+    int p = 0;
+    for (int i = 0; i < 4 && rchr[i]; ++i)
+        if (isdigit((unsigned char)rchr[i]))
+            ++p;
+    return p == 3;
+}
+
+static uint32 Fnv1a32(std::string const& s)
+{
+    uint32 h = 2166136261u;
+    for (size_t i = 0; i < s.size(); ++i)
+    {
+        h ^= (unsigned char)s[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+// lower plain name -> smallest normalized path, only for names used by > 1 path
+static std::map<std::string, std::string> gWmoNameOwner;
+// WMO_NAME_COLLISION_FIX_20261106: all archive paths per shared name, so a reference to a
+// path that no archive lists (e.g. GameObjectDisplayInfo "<empty>\\KL_OnyxiasLair.wmo") keeps
+// the legacy plain name instead of a suffixed name for which no raw file is ever written.
+static std::map<std::string, std::set<std::string> > gWmoNamePaths;
+static bool gWmoNamesScanned = false;
+
+void ScanWmoNameCollisions()
+{
+    if (gWmoNamesScanned)
+        return;
+    gWmoNamesScanned = true;
+
+    std::map<std::string, std::set<std::string> > paths;
+    for (ArchiveSet::const_iterator ar_itr = gOpenArchives.begin(); ar_itr != gOpenArchives.end(); ++ar_itr)
+    {
+        vector<string> filelist;
+        (*ar_itr)->GetFileListTo(filelist);
+        for (vector<string>::const_iterator fname = filelist.begin(); fname != filelist.end(); ++fname)
+        {
+            std::string norm = NormalizeMpqPath(*fname);
+            if (norm.size() < 4 || norm.compare(norm.size() - 4, 4, ".wmo") != 0)
+                continue;
+            std::string plain = LowerPlainName(norm);
+            if (IsWmoGroupFileName(plain.c_str()))
+                continue;
+            paths[plain].insert(norm);
+        }
+    }
+
+    for (std::map<std::string, std::set<std::string> >::const_iterator itr = paths.begin(); itr != paths.end(); ++itr)
+    {
+        if (itr->second.size() < 2)
+            continue;
+        gWmoNameOwner[itr->first] = *itr->second.begin();
+        gWmoNamePaths[itr->first] = itr->second;
+        printf("WMO name collision: %s used by %u paths\n", itr->first.c_str(), (unsigned int)itr->second.size());
+        for (std::set<std::string>::const_iterator p = itr->second.begin(); p != itr->second.end(); ++p)
+            printf("    %s -> %s\n", p->c_str(), GetWmoLocalName(*p).c_str());
+    }
+}
+
+std::string GetWmoLocalName(std::string const& mpqPath)
+{
+    std::string plain = GetPlainName(mpqPath.c_str());
+    std::map<std::string, std::string>::const_iterator itr = gWmoNameOwner.find(LowerPlainName(mpqPath));
+    if (itr == gWmoNameOwner.end())
+        return plain;
+
+    std::string norm = NormalizeMpqPath(mpqPath);
+    if (norm == itr->second)
+        return plain;
+
+    // WMO_NAME_COLLISION_FIX_20261106: unknown path -> legacy plain name (owner's raw file)
+    std::set<std::string> const& known = gWmoNamePaths[itr->first];
+    if (known.find(norm) == known.end())
+    {
+        static std::set<std::string> warned;
+        if (warned.insert(norm).second)
+            printf("WMO name collision: %s is not in any archive listfile, keeping plain name %s\n", mpqPath.c_str(), plain.c_str());
+        return plain;
+    }
+
+    char suffix[16];
+    sprintf(suffix, "_c%08x", Fnv1a32(norm));
+    size_t dot = plain.rfind('.');
+    if (dot == std::string::npos)
+        return plain + suffix;
+    return plain.substr(0, dot) + suffix + plain.substr(dot);
+}
+
 // copied from contrib/extractor/System.cpp
 void ReadLiquidTypeTableDBC()
 {
@@ -158,6 +276,9 @@ bool ExtractWmo()
     bool success = true;
 
     //const char* ParsArchiveNames[] = {"patch-2.MPQ", "patch.MPQ", "common.MPQ", "expansion.MPQ"};
+
+    // WMO_NAME_COLLISION_FIX_20261105: before the first raw file is written.
+    ScanWmoNameCollisions();
 
     for (ArchiveSet::const_iterator ar_itr = gOpenArchives.begin(); ar_itr != gOpenArchives.end() && success; ++ar_itr)
     {
@@ -203,7 +324,9 @@ bool ExtractSingleWmo(std::string& fname)
 
     char szLocalFile[1024];
     const char* plain_name = GetPlainName(fname.c_str());
-    sprintf(szLocalFile, "%s/%s", szWorkDirWmo, plain_name);
+    // WMO_NAME_COLLISION_FIX_20261105: unique raw file per WMO path.
+    std::string local_name = GetWmoLocalName(fname);
+    sprintf(szLocalFile, "%s/%s", szWorkDirWmo, local_name.c_str());
     fixnamen(szLocalFile, strlen(szLocalFile));
 
     //if (FileExists(szLocalFile))
@@ -274,7 +397,9 @@ bool ExtractSingleWmo(std::string& fname)
                 break;
             }
 
-            if (strcmp(szLocalFile, "./Buildings/Transport_Zeppelin.wmo") == 0)
+            // WMO_NAME_COLLISION_FIX_20261105: by plain name, so a renamed
+            // second Transport_Zeppelin.wmo path gets the same fix.
+            if (LowerPlainName(fname) == "transport_zeppelin.wmo")
                 FixZepp(fgroup);
 
             Wmo_nVertices += fgroup.ConvertToVMAPGroupWmo(output, &froot, preciseVectorData);

@@ -115,6 +115,54 @@ Guild* GuildMgr::GetGuildById(uint32 guildId) const
     return nullptr;
 }
 
+bool GuildMgr::GetGuildTriggerSnapshot(
+    uint32 guildId, uint32& memberCount, ObjectGuid& leaderGuid) const
+{
+    // IMPORTANT: keep this lock alive until after the Guild has copied its
+    // state. RemoveGuild() needs the unique side of the same mutex, so the
+    // Guild object cannot disappear underneath this snapshot.
+    std::shared_lock<std::shared_mutex> guard(m_guildMutex);
+
+    GuildMap::const_iterator itr = m_GuildMap.find(guildId);
+    if (itr == m_GuildMap.end() || !itr->second)
+        return false;
+
+    itr->second->GetThreadSafeTriggerSnapshot(memberCount, leaderGuid);
+    return true;
+}
+
+bool GuildMgr::GetGuildMemberGuidsSnapshot(
+    uint32 guildId, std::vector<ObjectGuid>& memberGuids) const
+{
+    // Protect Guild* lifetime until Guild has copied its member GUIDs.
+    std::shared_lock<std::shared_mutex> guard(m_guildMutex);
+
+    GuildMap::const_iterator itr = m_GuildMap.find(guildId);
+    if (itr == m_GuildMap.end() || !itr->second)
+    {
+        memberGuids.clear();
+        return false;
+    }
+
+    itr->second->GetThreadSafeMemberGuidsSnapshot(memberGuids);
+    return true;
+}
+
+bool GuildMgr::GetGuildMemberRankSnapshot(
+    uint32 guildId, ObjectGuid const& memberGuid,
+    uint32& rankId, uint32& ranksSize) const
+{
+    // Protect Guild* lifetime for the complete member snapshot.
+    std::shared_lock<std::shared_mutex> guard(m_guildMutex);
+
+    GuildMap::const_iterator itr = m_GuildMap.find(guildId);
+    if (itr == m_GuildMap.end() || !itr->second)
+        return false;
+
+    return itr->second->GetThreadSafeMemberRankSnapshot(
+        memberGuid, rankId, ranksSize);
+}
+
 Guild* GuildMgr::GetGuildByName(std::string const& name) const
 {
     std::shared_lock<std::shared_mutex> guard(m_guildMutex);
@@ -512,7 +560,7 @@ void PetitionSignature::SaveToDB()
 
 void PetitionSignature::DeleteFromDB()
 {
-    CharacterDatabase.BeginTransaction();
-    CharacterDatabase.PExecute("DELETE FROM petition_sign WHERE ownerguid = '%u'", m_playerGuid.GetCounter());
-    CharacterDatabase.CommitTransaction();
+    // GUILD_PETITION_DUPLICATE_FIX_20261109: remove exactly the signature being replaced.
+    CharacterDatabase.PExecute("DELETE FROM petition_sign WHERE petitionguid = '%u' AND playerguid = '%u'",
+        m_petition->GetId(), m_playerGuid.GetCounter());
 }

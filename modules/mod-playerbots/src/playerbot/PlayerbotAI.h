@@ -13,9 +13,18 @@
 #include <stack>
 #include "strategy/IterateItemsMask.h"
 #include "RandomPlayerbotMgr.h"
+#include "LlmBehaviorDirector.h"
+#include "NavUnstuck.h" // NAV_UNSTUCK_20261015
+#include "StartZoneLock.h" // START_ZONE_LOCK_20261018 (return)
+#include "BotYell.h" // NO_BOT_YELL_20261018
+#include "LavaRingFix.h" // LAVA_RING_FIX_20261028
+#include "TravelGraphFallback.h"
+#include "GroupTravelShare.h" // GROUP_TRAVEL_SHARE_20261127
+#include "ExplorationAtGeneric.h" // EXPLORATION_AT_GENERIC_20261106
 
 #include "playerbot/BotSlots.h"
 class Player;
+class Pet; // WARLOCK_PET_AUTOCAST_FIX_20261120
 class PlayerbotMgr;
 class ChatHandler;
 
@@ -326,8 +335,9 @@ class PacketHandlingHelper
 {
 public:
     void AddHandler(uint16 opcode, std::string handler, bool shouldDelay = false);
-    void Handle(ExternalEventHelper &helper);
-    void AddPacket(const WorldPacket& packet);
+    void Handle(ExternalEventHelper &helper, ObjectGuid diagnosticActor = ObjectGuid());
+    void AddPacket(const WorldPacket& packet, ObjectGuid diagnosticActor = ObjectGuid());
+    std::unique_ptr<WorldPacket> TakeConsumableLootResponse();
 
 private:
     std::map<uint16, std::string> handlers;
@@ -335,6 +345,7 @@ private:
     // Penqle WorldPacket is move-only; stack of values fails copy-assign.
     // Use unique_ptr to keep the stack copyable-by-value-of-element.
     std::stack<std::unique_ptr<WorldPacket>> queue;
+    std::unique_ptr<WorldPacket> consumableLootResponse;
     std::mutex m_botPacketMutex;
 };
 
@@ -363,8 +374,13 @@ private:
     time_t time;
 };
 
+class PlayerbotInteractionWake;
+
+namespace ai { namespace botdiag { struct PartyStallView; } }
+
 class PlayerbotAI : public PlayerbotAIBase
 {
+    friend class PlayerbotInteractionWake;
 public:
 	PlayerbotAI();
 	PlayerbotAI(Player* bot);
@@ -389,7 +405,6 @@ private:
     // (ready/still-running/timed-out handling, exception safety, and why a
     // WorldSession* is deliberately never cached across the wait).
     void PollPendingChatReply();
-    void RefreshPlayerDirectedReplyWake();
 public:
     static std::string BotStateToString(BotState state);
     std::string GetDefaultMovementStrategy();
@@ -403,6 +418,17 @@ public:
     // Read from IsUpdateCritical/IsAIUpdateDue on the map owner thread.
     bool HasPlayerDirectedWake() const;
 	void HandleBotOutgoingPacket(const WorldPacket& packet);
+    void FinishConsumableLootResponse();
+#ifdef MANGOSBOT_ZERO
+    // WARLOCK_PET_AUTOCAST_FIX_20261120: owner-thread half of the
+    // SMSG_PET_SPELLS event. HandleBotOutgoingPacket() only raises
+    // warlockPetSpellsDirty (it may run off the owner thread); this applies
+    // the warlock-pet autocast defaults to the bot's current pet.
+    void ProcessWarlockPetAutocast();
+    // Records an explicit autocast choice for a warlock pet spell chain, so
+    // the defaults never override it. Owner thread of the bot.
+    static void NoteExplicitWarlockPetAutocast(Player* owner, Pet* pet, uint32 spellId, bool enabled);
+#endif
     uint32 GetTransitionGeneration() const { return transitionGeneration.load(std::memory_order_acquire); }
     bool IsTransitionContextCurrent(uint32 generation, uint32 mapId, uint32 instanceId) const;
     bool HasPendingTransition() const { return requestedTransition.load(std::memory_order_acquire) || transitionInProgress.load(std::memory_order_acquire); }
@@ -429,11 +455,30 @@ public:
     template<class T>
     T* GetStrategy(const std::string& name, BotState type);
     BotState GetState() { return currentState; };
+    // EXPLORATION_AT_GENERIC_20261106: per-bot areatrigger credit throttle.
+    ai::exploration_at::CreditState& GetExplorationAtState() { return explorationAtState; }
+
+    ai::travel_fallback::ProgressState& GetPartialWalkProgress() { return partialWalkProgress; }
+    // UNREACHABLE_DEST_MEMORY_20261127 (TravelGraphFallback.h)
+    ai::travel_fallback::UnreachableMemory& GetUnreachableMemory() { return unreachableMemory; }
+    // GROUP_TRAVEL_SHARE_20261127 (GroupTravelShare.h)
+    ai::group_travel_share::PublishState& GetGroupTravelShareState() { return groupTravelShareState; }
+
+    time_t GetFakeCombatIgnoreUntil() const { return fakeCombatIgnoreUntil; }
+    void NoteFakeCombatIgnoreUntil(time_t until)
+    {
+        if (until > fakeCombatIgnoreUntil)
+            fakeCombatIgnoreUntil = until;
+    }
+    // Filled only on this bot's AI thread while party-stall trace is on.
+    void CopyPartyStallView(ai::botdiag::PartyStallView& out);
     void ResetStrategies(bool autoLoad = true);
     void ReInitCurrentEngine();
     void Reset(bool full = false);
     static bool IsTank(Player* player, bool inGroup = true);
     static bool IsHeal(Player* player, bool inGroup = true);
+    // The caller must own the candidate's map, as for the live strategy reads above.
+    static StrategyType GetPartyMemberRole(Player* player, bool ignoreTanks);
     bool IsRanged(Player* player, bool inGroup = true);
     bool IsMelee(Player* player, bool inGroup = true);
     Creature* GetCreature(ObjectGuid guid) const;
@@ -467,7 +512,9 @@ public:
     bool SayToGuildRecruitment(std::string msg);
     bool SayToParty(std::string msg, bool likePlayer = false);
     bool SayToRaid(std::string msg);
-    bool Yell(std::string msg, bool likePlayer = false);
+    // NO_BOT_YELL_20261018: origin decides drop / say / yell, see BotYell.h.
+    bool Yell(std::string msg, bool likePlayer = false,
+              ai::bot_yell::Origin origin = ai::bot_yell::Origin::AUTONOMOUS);
     bool Say(std::string msg, bool likePlayer = false);
     bool Whisper(std::string msg, std::string receiverName, bool likePlayer = false);
     bool TellPlayer(Player* player, std::ostringstream &stream, PlayerbotSecurityLevel securityLevel = PlayerbotSecurityLevel::PLAYERBOT_SECURITY_ALLOW_ALL, bool isPrivate = true, bool ignoreSilent = false) { return TellPlayer(player, stream.str(), securityLevel, isPrivate, ignoreSilent); }
@@ -538,7 +585,9 @@ public:
 
     virtual bool CanCastSpell(std::string name, Unit* target, uint8 effectMask, Item* itemTarget = nullptr, bool ignoreRange = false, bool ignoreInCombat = false, bool ignoreMount = false, SpellCastResult* checkResult = nullptr);
     bool CanCastSpell(uint32 spellid, Unit* target, uint8 effectMask, bool checkHasSpell = true, Item* itemTarget = nullptr, bool ignoreRange = false, bool ignoreInCombat = false, bool ignoreMount = false, SpellCastResult* checkResult = nullptr);
-    bool CanCastSpell(uint32 spellid, GameObject* goTarget, uint8 effectMask, bool checkHasSpell = true, bool ignoreRange = false, bool ignoreInCombat = false, bool ignoreMount = false, SpellCastResult* checkResult = nullptr);
+    // QUEST_LOCK_KEY_USE_20261107: castItem (optional) is the item the spell is
+    // cast from, e.g. the key of a LOCK_KEY_ITEM lock; nullptr = old lookup.
+    bool CanCastSpell(uint32 spellid, GameObject* goTarget, uint8 effectMask, bool checkHasSpell = true, bool ignoreRange = false, bool ignoreInCombat = false, bool ignoreMount = false, SpellCastResult* checkResult = nullptr, Item* castItem = nullptr);
     bool CanCastSpell(uint32 spellid, float x, float y, float z, uint8 effectMask, bool checkHasSpell = true, Item* itemTarget = nullptr, bool ignoreRange = false, bool ignoreInCombat = false, bool ignoreMount = false, SpellCastResult* checkResult = nullptr);
     bool CanCastVehicleSpell(uint32 spellid, Unit* target);
 
@@ -621,6 +670,14 @@ public:
     // cpp can build heartbeat / debug payloads without being
     // a friend class. Read-only.
     Engine* GetCurrentEngine() { return currentEngine; }
+    // LIVE_EXPORT_SCHED_20261018: real engine steps of this PlayerbotAI object
+    // (counted in DoNextAction) and the WorldTimer::getMSTime() of the last one.
+    // Written on the bot's AI owner thread (map worker or IdleBotAI pool), read
+    // by LiveExporter on the world thread after MapManager::Update has joined.
+    uint64 GetAIExecCount() const { return aiExecCount.load(std::memory_order_relaxed); }
+    uint32 GetLastAIExecMs() const { return lastAIExecMs.load(std::memory_order_relaxed); }
+    // Cached AllowActivity() verdict and its check time; never recomputes it.
+    bool GetCachedAllowActivity(ActivityType type, time_t& checkedAt) const { checkedAt = allowActiveCheckTimer[type]; return allowActive[type]; }
     // Read-only per-state access for module diagnostics (mod-dungeon-clear's
     // strategy gate dumps what an engine actually carries when HasStrategy
     // disagrees with observed behavior).
@@ -761,6 +818,9 @@ public:
     // behind (see PlayerbotHolder::LogoutPlayerBot).
     void RevalidateMasterPointer();
     AiObjectContext* GetAiObjectContext() { return aiObjectContext; }
+    // LLM behavior director state (AiPlayerbot.LlmBehavior.*). Only touched
+    // on this bot's own update; see LlmBehaviorDirector.h.
+    LlmBehaviorBotState& GetLlmBehaviorState() { return llmBehaviorState; }
     void SetAiObjectContext(AiObjectContext* aiObjectContext) { this->aiObjectContext = aiObjectContext; }
     ChatHelper* GetChatHelper() { return &chatHelper; }
     bool IsOpposing(Player* player);
@@ -774,6 +834,18 @@ public:
     bool IsJumping() { return jumpTime; }
     void SetFallAfterJump() { fallAfterJump = true; }
     void SetJumpTime(uint32 time) { jumpTime = time; }
+    // JUMP_LANDING_FIX_20261101: arm the stuck-jump safety net for a jump the
+    // bot started itself (JumpAction::DoJump). Knockbacks do not arm it.
+    void MarkBotJump() { jumpFixArmed = true; jumpFixLandedMs = 0; jumpFixStuckSinceMs = 0; jumpFixSeenJumpTime = 0; jumpFixSeenAtMs = 0; jumpFixSeenRemainMs = 0; }
+    // JUMP_LANDING_FIX_20261101: end a jump: optionally place the bot at (x, y, z)
+    // with the same stop/land packets as the normal landing, clear m_fallStartZ
+    // and the jump state.
+    void ForceJumpLanding(bool relocate, float x, float y, float z);
+    // JUMP_LANDING_FIX_20261101: land a pending jump (jumpTime != 0) at its stored
+    // landing point (or the ground under the bot) via ForceJumpLanding; returns the z used.
+    float LandPendingJump();
+    // JUMP_LANDING_FIX_20261101: recover an own jump whose landing was missed.
+    void RecoverStuckJump(uint32 curTime);
     bool CanMove();
     void StopMoving();
     bool IsInRealGuild();
@@ -801,6 +873,31 @@ public:
     // UpdateAI(); "add all loot" is left completely unchanged as a fallback.
     void NotifyLootable(uint64 guidRaw) { pendingLootableGuid.store(guidRaw, std::memory_order_release); }
 
+    // ComeToSpeaker group handoff -- same atomic store/exchange shape as
+    // NotifyLootable()/pendingLootableGuid. Request is produced on the bot
+    // map tick and consumed on the world thread (UpdateSessions). Result is
+    // produced on the world thread and consumed at the top of UpdateAI.
+    // GUIDs and a result code only; never a Player* or Group*.
+    bool RequestComeToSpeakerGroup(uint64 requesterGuid);
+    uint64 PeekComeToSpeakerGroupRequest() const { return pendingComeToSpeakerGroupRequester.load(std::memory_order_acquire); }
+    uint64 TakeComeToSpeakerGroupRequest() { return pendingComeToSpeakerGroupRequester.exchange(0, std::memory_order_acq_rel); }
+    uint32 PeekComeToSpeakerGroupResultCode() const { return pendingComeToSpeakerGroupResultCode.load(std::memory_order_acquire); }
+    uint32 GetComeToSpeakerGroupEpoch() const { return comeToSpeakerGroupEpoch.load(std::memory_order_acquire); }
+    // Bump generation and drop any unconsumed group request/result so a
+    // cancel cannot be overtaken by a late world-thread join.
+    void InvalidateComeToSpeakerGroupHandoff(uint32& discardedResultCode, uint64& discardedRequesterGuid);
+    void NotifyComeToSpeakerGroupResult(uint64 requesterGuid, uint32 resultCode, uint32 epoch);
+    bool TakeComeToSpeakerGroupResult(uint64& requesterGuid, uint32& resultCode, uint32& epoch);
+
+    // ComeToSpeaker auto-group leave -- same GUID+code atomics as the group
+    // create handoff. Request is produced on cancel (map tick) and consumed
+    // on the world thread. Result is consumed at the top of UpdateAI.
+    bool RequestComeToSpeakerLeave(uint64 requesterGuid);
+    uint64 PeekComeToSpeakerLeaveRequest() const { return pendingComeToSpeakerLeaveRequester.load(std::memory_order_acquire); }
+    uint64 TakeComeToSpeakerLeaveRequest() { return pendingComeToSpeakerLeaveRequester.exchange(0, std::memory_order_acq_rel); }
+    void NotifyComeToSpeakerLeaveResult(uint64 requesterGuid, uint32 resultCode);
+    bool TakeComeToSpeakerLeaveResult(uint64& requesterGuid, uint32& resultCode);
+
     const Action* GetLastExecutedAction(BotState state) const;
 
     bool IsImmuneToSpell(uint32 spellId) const;
@@ -808,6 +905,13 @@ public:
     bool IsInPve();
     bool IsInPvp();
     bool IsInRaid();
+
+    // Ends the duel this bot is in (requested or started) the way a client
+    // does: CMSG_DUEL_CANCELLED, so the core removes the flag and cleans up
+    // both players. Returns true if a duel was ended. With minAgeSeconds, a
+    // duel younger than that (or still counting down) is left alone. `reason`
+    // only goes into the [DUEL_WATCHDOG] log line.
+    bool CancelDuel(const char* reason, uint32 minAgeSeconds = 0);
 
     void SetMoveToTransport(bool flag = true) { isMovingToTransport = flag; }
     bool GetMoveToTransport() { return isMovingToTransport; }
@@ -891,6 +995,13 @@ protected:
 	// GetChatPacketProcessingType() -> PACKET_PROCESS_DB_QUERY). masterGuid
 	// itself stays a plain field for every other (main-thread-only) reader.
 	std::atomic<uint64> masterGuidShadow{0};
+#ifdef MANGOSBOT_ZERO
+	// WARLOCK_PET_AUTOCAST_FIX_20261120: set by HandleBotOutgoingPacket() on
+	// SMSG_PET_SPELLS (any thread), consumed by ProcessWarlockPetAutocast()
+	// on the owner thread. Starts true so a pet that was already loaded
+	// before this AI was attached is processed once.
+	std::atomic<bool> warlockPetSpellsDirty{true};
+#endif
 	uint32 accountId;
     AiObjectContext* aiObjectContext;
     Engine* currentEngine;
@@ -927,6 +1038,8 @@ protected:
     std::future<std::vector<std::pair<WorldPacket, uint32>>> pendingChatReplyFuture;
     time_t pendingChatReplyStarted = 0;
 
+    LlmBehaviorBotState llmBehaviorState;
+
     std::mutex updateExecutionMutex;
     // Map/instance transitions invalidate movement and AI work calculated in
     // the previous world context. These atomics are also read by Arch2 worker
@@ -951,6 +1064,14 @@ protected:
     // See NotifyLootable() above. 0 = empty; otherwise the raw ObjectGuid of
     // a corpse reported lootable by Unit::DealDamage() and not yet consumed.
     std::atomic<uint64> pendingLootableGuid{0};
+    std::atomic<uint64> pendingComeToSpeakerGroupRequester{0};
+    std::atomic<uint64> pendingComeToSpeakerGroupResultRequester{0};
+    std::atomic<uint32> pendingComeToSpeakerGroupResultCode{0};
+    std::atomic<uint32> pendingComeToSpeakerGroupResultEpoch{0};
+    std::atomic<uint32> comeToSpeakerGroupEpoch{0};
+    std::atomic<uint64> pendingComeToSpeakerLeaveRequester{0};
+    std::atomic<uint64> pendingComeToSpeakerLeaveResultRequester{0};
+    std::atomic<uint32> pendingComeToSpeakerLeaveResultCode{0};
     PacketHandlingHelper botOutgoingPacketHandlers;
     PacketHandlingHelper masterIncomingPacketHandlers;
     PacketHandlingHelper masterOutgoingPacketHandlers;
@@ -963,13 +1084,28 @@ protected:
     time_t allowActiveCheckTimer[MAX_ACTIVITY_TYPE];
     bool inCombat = false;
     bool isMoving = false;
+    std::atomic<uint64> aiExecCount{0};  // LIVE_EXPORT_SCHED_20261018, see GetAIExecCount()
+    std::atomic<uint32> lastAIExecMs{0}; // LIVE_EXPORT_SCHED_20261018
     bool isWaiting = false;
     BotCheatMask cheatMask = BotCheatMask::none;
     WorldPosition jumpDestination;
     uint32 jumpTime;
     bool fallAfterJump;
+    bool jumpFixArmed = false;        // JUMP_LANDING_FIX_20261101: own jump not yet settled on the ground
+    uint32 jumpFixLandedMs = 0;       // JUMP_LANDING_FIX_20261101: when the landing block last landed it
+    uint32 jumpFixStuckSinceMs = 0;   // JUMP_LANDING_FIX_20261101: start of the current stuck observation
+    uint32 jumpFixSeenJumpTime = 0;   // JUMP_LANDING_FIX_20261101 timeout: jumpTime value being timed
+    uint32 jumpFixSeenAtMs = 0;       // JUMP_LANDING_FIX_20261101 timeout: when that value was first seen
+    uint32 jumpFixSeenRemainMs = 0;   // JUMP_LANDING_FIX_20261101 timeout: its remaining flight time then (capped)
+    env_heartbeat::Reported envReported; // LAVA_RING_FIX_20261028: last rest position reported to the core
     uint32 faceTargetUpdateDelay;
     uint32 lastValueCacheCleanupMs = 0;
+    uint32 startQuestDryZone = 0;
+    ai::travel_fallback::ProgressState partialWalkProgress; // Map-owner movement dispatch.
+    ai::travel_fallback::UnreachableMemory unreachableMemory; // UNREACHABLE_DEST_MEMORY_20261127: own update only
+    ai::group_travel_share::PublishState groupTravelShareState; // GROUP_TRAVEL_SHARE_20261127: own update only
+    time_t fakeCombatIgnoreUntil = 0; // Upper bound on the map-owned fake-combat slots.
+    ai::exploration_at::CreditState explorationAtState; // EXPLORATION_AT_GENERIC_20261106
     std::atomic<bool> valueCacheCleanupRequested{false};
     // Cached HasStrategy("ai chat", BOT_STATE_NON_COMBAT), refreshed only from
     // this bot's own safe context: the ctor, and the exact three engines[...]
@@ -996,15 +1132,36 @@ protected:
     // requirement -- not merely once every ~5s regardless.
     time_t lastGuildIdCheckTime = 0;
     uint32 lastPublishedGuildId = 0;
+    // Duel watchdog (see DuelWatchdog.h and UpdateDuelWatchdog()): which duel
+    // this bot was last seen in (raw guid of its flag) and since when. The
+    // core keeps no request time. Only touched on this bot's own tick thread.
+    std::uint64_t duelWatchId = 0;
+    time_t duelWatchSince = 0;
+    void UpdateDuelWatchdog();
+    // NAV_UNSTUCK_20261015: navmesh-island rescue state (NavUnstuck.h). Only
+    // touched on this bot's own tick thread.
+    NavUnstuckState navUnstuckState;
+    // START_ZONE_LOCK_20261018 (return): StartZoneLock.h, TravelMgr::UpdateStartZoneReturn.
+    // Only touched on this bot's own tick thread; one login session.
+    ai::start_zone_lock::ReturnState startZoneReturnState;
     bool isPlayerFriend = false;
     bool isMovingToTransport = false;
     bool shouldLogOut = false;
+    // Only enabled synchronously while handling the exact console "debug ... stuck" request.
+    // Separate from normal chat recording; never forwarded to a player.
+    bool m_stuckDiagnosticCapture = false;
+    std::vector<std::string> m_stuckDiagnosticLines;
     bool m_recordMessages = false;
     bool m_recordIncommingMessages = false;
     std::vector<std::string> m_recordedMessages;
     Event lastEvent;
 
 public:
+    NavUnstuckState& GetNavUnstuckState() { return navUnstuckState; } // NAV_UNSTUCK_20261015
+    ai::start_zone_lock::ReturnState& GetStartZoneReturnState() { return startZoneReturnState; } // START_ZONE_LOCK_20261018
+    // Direct read-only diagnostic dispatch: bypasses AI engine action bookkeeping.
+    std::string CaptureStuckDiagnostic();
+    void CaptureStuckDiagnosticLine(const std::string& text);
     void RecordMessages(bool record, bool incomming = false) { m_recordMessages = record; m_recordIncommingMessages = incomming; if (!record) m_recordedMessages.clear(); }
     bool IsRecordingMessages() const { return m_recordMessages; }
     bool IsRecordingIncommingMessages() const { return m_recordIncommingMessages; }

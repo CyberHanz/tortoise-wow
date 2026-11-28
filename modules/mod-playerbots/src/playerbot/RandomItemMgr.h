@@ -173,9 +173,10 @@ class RandomItemMgr
         uint32 CalculateGemWeight(uint8 playerclass, uint8 spec, uint32 gemId);
         uint32 CalculateSocketWeight(uint8 playerclass, ItemQualifier& qualifier, uint8 spec);
 
-        uint32 CalculateStatWeight(uint8 playerclass, uint8 spec, ItemPrototype const* proto, ItemSpecType &itSpec);
-        uint32 ItemStatWeight(Player* player, ItemQualifier& qualifier);
-        uint32 ItemStatWeight(Player* player, Item* item);
+        // GEAR_WARRIOR_W2_20261026 F4: preciseDps (organic TESTBOTs via ItemStatWeight) keeps dps decimals; default = old cache weight.
+        uint32 CalculateStatWeight(uint8 playerclass, uint8 spec, ItemPrototype const* proto, ItemSpecType &itSpec, bool preciseDps = false);
+        uint32 ItemStatWeight(Player* player, ItemQualifier& qualifier, uint32 specId = 0);
+        uint32 ItemStatWeight(Player* player, Item* item, uint32 specId = 0);
 
         uint32 CalculateSingleStatWeight(uint8 playerclass, uint8 spec, std::string stat, int32 value);
         bool CanEquipArmor(uint8 clazz, uint8 spec, uint32 level, ItemPrototype const* proto);

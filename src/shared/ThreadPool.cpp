@@ -137,7 +137,9 @@ void ThreadPool::Execute(Callable const& function)
 void ThreadPool::RunWorker(size_t id, bool mysql, bool multi)
 {
 #ifndef THREADPOOL_STANDALONE_TEST
-    std::string name = "Pool " + m_name + " " + std::to_string(id);
+    std::string name = (m_name == "MapOwners")
+        ? "MapOwners-" + std::to_string(id)
+        : "Pool " + m_name + " " + std::to_string(id);
     thread_name(name.c_str());
 #endif
     size_t seen = 0;

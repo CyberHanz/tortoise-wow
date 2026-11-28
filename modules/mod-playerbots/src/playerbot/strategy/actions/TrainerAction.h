@@ -15,5 +15,7 @@ namespace ai
         void Learn(uint32 cost, ObjectGuid trainerGuid, uint32 spellId, TrainerSpell const* tSpell, std::ostringstream& msg);
         void TellHeader(Player* requester, Creature* creature);
         void TellFooter(Player* requester, uint32 totalCost);
+        // FACILITY_VISIT_20261030: spells actually learned in this Execute.
+        uint32 learnedCount = 0;
     };
 }

@@ -2,11 +2,13 @@
 #include "playerbot/playerbot.h"
 #include "playerbot/strategy/actions/AutoLearnSpellAction.h"
 #include "playerbot/PlayerbotFactory.h"
+#include "playerbot/GearReplace.h"
 #include "playerbot/PerformanceMonitor.h"
 
 #include "Database/SQLStorages.h"
 #include "Objects/ItemPrototype.h"
 #include "playerbot/PlayerbotAIConfig.h"
+#include "playerbot/QuestLevelingDiag.h"
 #include "AccountMgr.h"
 #include "Database/DBCStore.h"
 #include "SharedDefines.h"
@@ -154,7 +156,9 @@ void PlayerbotFactory::Prepare()
     // still-fresh bot (below the configured starting level) brings it up to
     // randombotStartingLevel. GiveLevel (not SetLevel) so stats/HP/mana/talent
     // points come along too - raw SetLevel only touches the level field.
-    if (sPlayerbotAIConfig.disableRandomLevels)
+    const bool allowLevelChange = bot && bot->GetSession() &&
+        sPlayerbotAIConfig.AllowsRandomizeOrRelevel(bot->GetSession()->GetAccountId(), bot->GetGUIDLow());
+    if (allowLevelChange && sPlayerbotAIConfig.disableRandomLevels)
     {
         if (bot->GetLevel() < sPlayerbotAIConfig.randombotStartingLevel)
         {
@@ -162,12 +166,23 @@ void PlayerbotFactory::Prepare()
         }
     }
 
-    if (!sPlayerbotAIConfig.disableRandomLevels)
+    if (allowLevelChange && !sPlayerbotAIConfig.disableRandomLevels)
     {
-        bot->SetLevel(level);
-        //Reset xp and xp for next level.
-        bot->SetUInt32Value(PLAYER_XP, 0);
-        bot->SetUInt32Value(PLAYER_NEXT_LEVEL_XP, sObjectMgr.GetXPForLevel(level));
+        // Only a real level change resets the XP bar. The incremental gear
+        // refresh (RandomPlayerbotMgr::UpdateGearSpells -> Randomize(true) ->
+        // Prepare) passes the bot's current level, and zeroing PLAYER_XP there
+        // wiped a random bot's progress every 6-24h. Same level: leave
+        // PLAYER_XP exactly as it is. (mod-playerbots Prepare() does the same.)
+        uint32 const oldLevel = bot->GetLevel();
+        bool const levelChanged = oldLevel != level;
+        QuestLevelingDiag::LogFactoryLevel(bot, "Prepare", level, bot->GetUInt32Value(PLAYER_XP), levelChanged);
+        if (levelChanged)
+        {
+            bot->SetLevel(level);
+            //Reset xp and xp for next level.
+            bot->SetUInt32Value(PLAYER_XP, 0);
+            bot->SetUInt32Value(PLAYER_NEXT_LEVEL_XP, sObjectMgr.GetXPForLevel(level));
+        }
     }
 
     if (!sPlayerbotAIConfig.randomBotShowHelmet)
@@ -183,6 +198,10 @@ void PlayerbotFactory::Prepare()
 
 void PlayerbotFactory::Randomize(bool incremental, bool syncWithMaster)
 {
+    if (bot && bot->GetSession() &&
+        !sPlayerbotAIConfig.AllowsRandomizeOrRelevel(bot->GetSession()->GetAccountId(), bot->GetGUIDLow()))
+        return;
+
     sLog.outDetail("Preparing to %s randomize...", (incremental ? "incremental" : "full"));
     Prepare();
 
@@ -200,7 +219,7 @@ void PlayerbotFactory::Randomize(bool incremental, bool syncWithMaster)
 
     if (!incremental && isRandomBot)
     {
-        ClearInventory();
+        ClearInventory(ai::RandomizeClearsEquipment(incremental));
         ResetQuests();
         bot->resetTalents(true);
         CancelAuras();
@@ -209,6 +228,7 @@ void PlayerbotFactory::Randomize(bool incremental, bool syncWithMaster)
     {
         if (bot->GetLevel() > level)
         {
+            QuestLevelingDiag::LogFactoryLevel(bot, "Randomize.before_quests", level, bot->GetUInt32Value(PLAYER_XP), true);
             bot->SetLevel(level);
             //Reset xp and xp for next level.
             bot->SetUInt32Value(PLAYER_XP, 0);
@@ -218,10 +238,12 @@ void PlayerbotFactory::Randomize(bool incremental, bool syncWithMaster)
         InitQuests(specialQuestIds);
         bot->learnQuestRewardedSpells();
 
-        // clear inventory and set level after getting xp and quest rewards
-        ClearInventory();
+        // Bags are cleared after quest rewards. Equipment stays until a
+        // replacement is actually in the slot (see ReplaceEquippedItem).
+        ClearInventory(ai::RandomizeClearsEquipment(incremental));
         if (bot->GetLevel() > level)
         {
+            QuestLevelingDiag::LogFactoryLevel(bot, "Randomize.after_quests", level, bot->GetUInt32Value(PLAYER_XP), true);
             bot->SetLevel(level);
             //Reset xp and xp for next level.
             bot->SetUInt32Value(PLAYER_XP, 0);
@@ -371,7 +393,11 @@ void PlayerbotFactory::Randomize(bool incremental, bool syncWithMaster)
         }
     }
 
-    if (isRandomBot)
+    // RandomBotNativeTaxi: no taxi nodes from the factory. The bot keeps the
+    // nodes it already knows (its race's starting nodes from character
+    // creation, and every node it learned at a flight master) and learns new
+    // ones by visiting flight masters.
+    if (isRandomBot && !sPlayerbotAIConfig.randomBotNativeTaxi)
     {
         sLog.outDetail("Initializing taxi...");
         InitTaxiNodes();
@@ -588,7 +614,7 @@ void PlayerbotFactory::InitPet()
             return;
 
         std::vector<uint32> ids;
-        for (uint32 id = 0; id < sCreatureStorage.GetMaxEntry(); ++id)
+        for (uint32 id = 0; id < sCreatureStorage.GetLegacyMaxEntry(); ++id) // TEMPLATE_RANGE_C1_20261025: legacy RNDBOT/shared range (not an organic limit)
         {
             CreatureInfo const* co = sCreatureStorage.LookupEntry<CreatureInfo>(id);
 			if (!co)
@@ -2176,8 +2202,12 @@ void PlayerbotFactory::InitPetSpells()
     }
 #endif
 
-// Warlock pets should auto learn spells in WOTLK
-#ifndef MANGOSBOT_TWO
+// Warlock pets should auto learn spells in WOTLK.
+// WARLOCK_PET_AUTOCAST_FIX_20261120: in vanilla these ranks come from
+// grimoires bought by the player, so the free level-based learning is
+// removed there; spells a pet already knows are kept. TBC keeps this path.
+// Was: #ifndef MANGOSBOT_TWO.
+#ifdef MANGOSBOT_ONE
     if (bot->getClass() == CLASS_WARLOCK)
     {
         constexpr uint32 PET_IMP = 416;
@@ -3017,12 +3047,9 @@ void PlayerbotFactory::InitEquipment(bool incremental, bool syncWithMaster, bool
         return;
     }
 
-    bool isRandomBot = sRandomPlayerbotMgr.IsRandomBot(bot) && GetBotAI(bot) && !GetBotAI(bot)->HasRealPlayerMaster() && !GetBotAI(bot)->IsInRealGuild();
-    if (!incremental)
-    {
-        DestroyItemsVisitor visitor(bot);
-        ai->InventoryIterateItems(&visitor, IterateItemsMask::ITERATE_ITEMS_IN_EQUIP);
-    }
+    // Equipment is not wiped here. A slot with no cache entry (typical at
+    // level 5-10) would stay empty, because nothing is granted in its place.
+    // ReplaceEquippedItem moves the old item only after the new one is equipped.
 
     // choose type of weapon
     uint32 weaponType = 0;
@@ -3284,10 +3311,7 @@ void PlayerbotFactory::InitEquipment(bool incremental, bool syncWithMaster, bool
                     uint16 eDest;
                     if (RandomPlayerbotMgr::CanEquipUnseenItem(bot, slot, eDest, newItemId) == EQUIP_ERR_OK)
                     {
-                        if (oldItem)
-                            bot->DestroyItem(oldItem->GetBagSlot(), oldItem->GetSlot(), true);
-
-                        Item* pItem = bot->EquipNewItem(eDest, newItemId, true);
+                        Item* pItem = ReplaceEquippedItem(bot, slot, eDest, newItemId);
                         if (pItem)
                             found = true;
                     }
@@ -3576,10 +3600,7 @@ void PlayerbotFactory::InitEquipment(bool incremental, bool syncWithMaster, bool
                     uint16 eDest;
                     if (RandomPlayerbotMgr::CanEquipUnseenItem(bot, slot, eDest, newItemId) == EQUIP_ERR_OK)
                     {
-                        if (oldItem)
-                            bot->DestroyItem(oldItem->GetBagSlot(), oldItem->GetSlot(), true);
-
-                        Item* pItem = bot->EquipNewItem(eDest, newItemId, true);
+                        Item* pItem = ReplaceEquippedItem(bot, slot, eDest, newItemId);
                         if (pItem)
                         {
                             if (randomEnchBestId)
@@ -3696,7 +3717,7 @@ void PlayerbotFactory::InitSecondEquipmentSet()
 
     do
     {
-        for (uint32 itemId = 0; itemId < sItemStorage.GetMaxEntry(); ++itemId)
+        for (uint32 itemId = 0; itemId < sItemStorage.GetLegacyMaxEntry(); ++itemId) // TEMPLATE_RANGE_C1_20261025: legacy RNDBOT/shared range (not an organic limit)
         {
             ItemPrototype const* proto = sObjectMgr.GetItemPrototype(itemId);
             if (!proto)
@@ -4029,7 +4050,7 @@ void PlayerbotFactory::InitTradeSkills()
 #endif
 
     // learn recipies
-    for (uint32 id = 0; id < sCreatureStorage.GetMaxEntry(); ++id)
+    for (uint32 id = 0; id < sCreatureStorage.GetLegacyMaxEntry(); ++id) // TEMPLATE_RANGE_C1_20261025: legacy RNDBOT/shared range (not an organic limit)
     {
         CreatureInfo const* co = sCreatureStorage.LookupEntry<CreatureInfo>(id);
         if (!co)
@@ -4507,10 +4528,105 @@ void PlayerbotFactory::InitQuests(std::list<uint32>& questMap)
     }
 }
 
-void PlayerbotFactory::ClearInventory()
+namespace
+{
+    struct PlayerGearReplaceHost
+    {
+        Player* bot;
+        uint16 dest;
+        Item* parked;
+
+        uint32 EquippedEntry(uint8 slot) const
+        {
+            Item* item = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
+            return item ? item->GetEntry() : 0;
+        }
+
+        bool ParkEquipped(uint8 slot)
+        {
+            Item* item = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
+            if (!item)
+                return false;
+
+            uint16 pos = (uint16(INVENTORY_SLOT_BAG_0) << 8) | slot;
+            if (bot->CanUnequipItem(pos, false) != EQUIP_ERR_OK)
+                return false;
+
+            parked = item;
+            bot->RemoveItem(INVENTORY_SLOT_BAG_0, slot, true);
+            if (bot->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
+            {
+                parked = nullptr;
+                return false;
+            }
+            return true;
+        }
+
+        bool EquipNew(uint8 slot, uint32 itemId)
+        {
+            Item* created = bot->EquipNewItem(dest, itemId, true);
+            Item* now = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
+            if (created && now && now->GetEntry() == itemId)
+                return true;
+
+            if (now)
+                bot->DestroyItem(INVENTORY_SLOT_BAG_0, slot, true);
+            return false;
+        }
+
+        void RestoreParked(uint8 slot)
+        {
+            if (!parked)
+                return;
+
+            if (bot->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
+                bot->DestroyItem(INVENTORY_SLOT_BAG_0, slot, true);
+
+            uint16 pos = (uint16(INVENTORY_SLOT_BAG_0) << 8) | slot;
+            bot->EquipItem(pos, parked, true);
+            parked = nullptr;
+        }
+
+        void ReleaseParked()
+        {
+            Item* item = parked;
+            parked = nullptr;
+            if (!item)
+                return;
+
+            bot->ItemRemovedQuestCheck(item->GetEntry(), item->GetCount());
+            if (item->IsInWorld())
+            {
+                item->RemoveFromWorld();
+                item->DestroyForPlayer(bot);
+            }
+            item->RemoveFromUpdateQueueOf(bot);
+            item->SetOwnerGuid(bot->GetObjectGuid());
+            item->SetState(ITEM_REMOVED, bot);
+        }
+    };
+}
+
+Item* PlayerbotFactory::ReplaceEquippedItem(Player* bot, uint8 slot, uint16 dest, uint32 newItemId)
+{
+    if (!bot || !newItemId)
+        return nullptr;
+    if ((dest >> 8) != INVENTORY_SLOT_BAG_0 || (dest & 0xFF) != slot)
+        return nullptr;
+
+    PlayerGearReplaceHost host{ bot, dest, nullptr };
+    ai::GearReplaceResult result = ai::ReplaceEquippedSlot(host, slot, newItemId);
+    if (result == ai::GearReplaceResult::Kept)
+        return nullptr;
+    return bot->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
+}
+
+void PlayerbotFactory::ClearInventory(bool includeEquipment)
 {
     DestroyItemsVisitor visitor(bot);
-    IterateItemsMask mask = IterateItemsMask((uint8)IterateItemsMask::ITERATE_ITEMS_IN_BAGS | (uint8)IterateItemsMask::ITERATE_ITEMS_IN_EQUIP);
+    IterateItemsMask mask = includeEquipment
+        ? IterateItemsMask((uint8)IterateItemsMask::ITERATE_ITEMS_IN_BAGS | (uint8)IterateItemsMask::ITERATE_ITEMS_IN_EQUIP)
+        : IterateItemsMask::ITERATE_ITEMS_IN_BAGS;
     ai->InventoryIterateItems(&visitor, mask);
 }
 
@@ -5087,7 +5203,7 @@ void PlayerbotFactory::InitInventoryEquip()
         desiredQuality--;
     }
 
-    for (uint32 itemId = 0; itemId < sItemStorage.GetMaxEntry(); ++itemId)
+    for (uint32 itemId = 0; itemId < sItemStorage.GetLegacyMaxEntry(); ++itemId) // TEMPLATE_RANGE_C1_20261025: legacy RNDBOT/shared range (not an organic limit)
     {
         ItemPrototype const* proto = sObjectMgr.GetItemPrototype(itemId);
         if (!proto)
@@ -5667,6 +5783,11 @@ void PlayerbotFactory::InitGems() //WIP
 
 void PlayerbotFactory::InitTaxiNodes()
 {
+    if (bot && bot->GetSession() &&
+        (!sPlayerbotAIConfig.AllowsArtificialProgress(bot->GetSession()->GetAccountId(), bot->GetGUIDLow()) ||
+         sPlayerbotAIConfig.UsesNativeTaxi(bot->GetSession()->GetAccountId())))
+        return;
+
     auto pmo = sPerformanceMonitor.start(PERF_MON_RNDBOT, "PlayerbotFactory_TaxiNodes");
     uint32 startMap = bot->GetMapId();
 

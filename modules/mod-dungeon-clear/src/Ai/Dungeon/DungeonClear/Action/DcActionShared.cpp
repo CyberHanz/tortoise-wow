@@ -5,6 +5,7 @@
 
 #include "DungeonClearActions.h"
 #include "Ai/Dungeon/DungeonClear/Util/DcRun.h"
+#include "Ai/Dungeon/DungeonClear/Util/DcSameInstance.h"
 #include "TestRun/DcTestRunManager.h"
 
 #include <algorithm>
@@ -324,7 +325,7 @@ namespace DcActionShared
             if (Group* group = bot->GetGroup())
                 for (GroupReference* ref = group->GetFirstMember(); ref; ref = ref->next())
                     if (Player* member = ref->GetSource(); member && member != bot &&
-                                                           member->GetMapId() == bot->GetMapId())
+                                                           DcSameInstance(bot, member))
                         unboost(member);
         }
         DcStatusPublisher::SendAddonMessage(botAI, "CHAT\t" + reason);

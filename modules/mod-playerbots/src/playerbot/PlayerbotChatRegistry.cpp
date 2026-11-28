@@ -1,5 +1,6 @@
 #include "PlayerbotChatRegistry.h"
 
+#include <ctime>
 #include <shared_mutex>
 #include <unordered_map>
 
@@ -32,6 +33,17 @@ namespace
     std::unordered_map<uint32 /*GUID counter*/, AddressingPause> g_addressingPauses;
 
     constexpr time_t GUILD_ADDRESSING_PAUSE_SECONDS = 45;
+    constexpr time_t GUILD_LAST_BOT_TARGET_SECONDS = 45;
+
+    struct LastBotTarget
+    {
+        uint32 botCounter = 0;
+        uint32 guildId = 0;
+        time_t expiresAt = 0;
+    };
+
+    std::shared_mutex g_lastBotTargetMutex;
+    std::unordered_map<uint32 /*speaker GUID counter*/, LastBotTarget> g_lastBotTargets;
 
     // See PlayerbotChatRegistry.h's GetGuildResponders() doc comment for the
     // llmEnabled contract this implements.
@@ -184,4 +196,45 @@ bool PlayerbotChatRegistry::IsGuildAddressingPaused(uint32 guildId, uint32 count
         partnerItr->second.expiresAt = newExpiry;
 
     return true;
+}
+
+void PlayerbotChatRegistry::NoteGuildLastBotTarget(uint32 guildId, uint32 speakerCounter, uint32 botCounter)
+{
+    if (!guildId || !speakerCounter || !botCounter || speakerCounter == botCounter)
+        return;
+
+    std::unique_lock<std::shared_mutex> guard(g_lastBotTargetMutex);
+    g_lastBotTargets[speakerCounter] = LastBotTarget{
+        botCounter, guildId, time(nullptr) + GUILD_LAST_BOT_TARGET_SECONDS };
+}
+
+uint32 PlayerbotChatRegistry::GetGuildLastBotTarget(uint32 guildId, uint32 speakerCounter)
+{
+    if (!guildId || !speakerCounter)
+        return 0;
+
+    uint32 botCounter = 0;
+    {
+        std::unique_lock<std::shared_mutex> guard(g_lastBotTargetMutex);
+
+        auto itr = g_lastBotTargets.find(speakerCounter);
+        if (itr == g_lastBotTargets.end())
+            return 0;
+
+        if (itr->second.guildId != guildId || itr->second.expiresAt <= time(nullptr) || !itr->second.botCounter)
+        {
+            g_lastBotTargets.erase(itr);
+            return 0;
+        }
+
+        itr->second.expiresAt = time(nullptr) + GUILD_LAST_BOT_TARGET_SECONDS;
+        botCounter = itr->second.botCounter;
+    }
+
+    std::shared_lock<std::shared_mutex> registryGuard(g_mutex);
+    auto botItr = g_registry.find(botCounter);
+    if (botItr == g_registry.end() || botItr->second.guildId != guildId)
+        return 0;
+
+    return botCounter;
 }

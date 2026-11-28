@@ -19,6 +19,7 @@
  * Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
  */
 
+#include <pthread.h>
 #include "MapManager.h"
 #include "MapPersistentStateMgr.h"
 #include "Policies/SingletonImp.h"
@@ -37,6 +38,8 @@
 #include "ThreadPool.h"
 #include "MoveMap.h"
 #include "ChannelBroadcaster.h"
+#include "AiSlackBudget.h" // AI_MAP_SLACK_BUDGET_20261106
+#include <chrono>
 #include "PerformanceMonitor.h"
 
 typedef MaNGOS::ClassLevelLockable<MapManager, std::recursive_mutex> MapManagerLock;
@@ -48,14 +51,25 @@ MapManager::MapManager()
     i_gridCleanUpDelay(sWorld.getConfig(CONFIG_UINT32_INTERVAL_GRIDCLEAN)),
     i_MaxInstanceId(RESERVED_INSTANCES_LAST),
     m_threads(new ThreadPool(sWorld.getConfig(CONFIG_UINT32_MAPUPDATE_WORKER_THREADS), "MapOwners")),
-    m_cellDiscovery(new MapTaskExecutor(sWorld.getConfig(CONFIG_UINT32_MAP_CELL_THREADS))),
-    m_objectBuild(new MapTaskExecutor(sWorld.getConfig(CONFIG_UINT32_MAP_OBJECT_BUILD_THREADS))),
-    m_idleBotAI(new MapTaskExecutor(sWorld.getConfig(CONFIG_UINT32_MAP_IDLE_BOT_THREADS),
-        [] { CharacterDatabase.ThreadStart(); }, [] { CharacterDatabase.ThreadEnd(); }))
+    m_cellDiscovery(new MapTaskExecutor(
+        sWorld.getConfig(CONFIG_UINT32_MAP_CELL_THREADS),
+        [] { pthread_setname_np(pthread_self(), "MapCell"); })),
+    m_objectBuild(new MapTaskExecutor(
+        sWorld.getConfig(CONFIG_UINT32_MAP_OBJECT_BUILD_THREADS),
+        [] { pthread_setname_np(pthread_self(), "MapObject"); })),
+    m_idleBotAI(new MapTaskExecutor(
+        sWorld.getConfig(CONFIG_UINT32_MAP_IDLE_BOT_THREADS),
+        [] {
+            pthread_setname_np(pthread_self(), "IdleBotAI");
+            CharacterDatabase.ThreadStart();
+        },
+        [] { CharacterDatabase.ThreadEnd(); }))
 {
     i_timer.SetInterval(sWorld.getConfig(CONFIG_UINT32_INTERVAL_MAPUPDATE));
     m_threads->start<ThreadPool::MySQL<>>();
     sLog.outString("MANTECH_IDLE_AI workers=%zu ownership=joined_map_batch", m_idleBotAI->Size());
+    sLog.outString("AI_MAP_SLACK_BUDGET_20261106 max_ms=%u margin_ms=%u (0 = off; continents only, never above the slowest map)",
+        sWorld.getConfig(CONFIG_UINT32_MAP_IDLE_AI_SLACK_MAX), sWorld.getConfig(CONFIG_UINT32_MAP_IDLE_AI_SLACK_MARGIN));
 }
 
 MapManager::~MapManager()
@@ -394,12 +408,22 @@ void MapManager::Update(uint32 diff)
     };
     ThreadPool::workload_t work;
     work.reserve(maps.size());
+    // AI_MAP_SLACK_BUDGET_20261106: each job records when it finished relative
+    // to the phase start (includes any wait for a pool worker). Read below only
+    // after runBatch has joined every job.
+    auto const phaseStart = std::chrono::steady_clock::now();
     for (Map* map : maps)
     {
         map->MarkUpdateQueued();
-        work.emplace_back([map, mapsDiff] { map->DoUpdate(mapsDiff); });
+        work.emplace_back([map, mapsDiff, phaseStart]
+        {
+            map->DoUpdate(mapsDiff);
+            map->NoteAiSlackPhaseFinish(uint64(std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - phaseStart).count()));
+        });
     }
     runBatch(work);
+    UpdateAiSlackGrants(maps); // AI_MAP_SLACK_BUDGET_20261106: world thread, all jobs joined
 
     // Preserve Turtle's continent post-update boundary: scripts/grid cleanup
     // still run after every continent's simulation has finished. Instance
@@ -455,6 +479,26 @@ void MapManager::Update(uint32 diff)
     }
 
     i_timer.SetCurrent(0);
+}
+
+// AI_MAP_SLACK_BUDGET_20261106: grant each continent the part of this phase
+// it spent idle, waiting for the slowest map (AiSlackBudget.h). Runs on the
+// world thread between phases; the next phase's map jobs read the grant after
+// the pool hand-off. Measurement always runs (diagnostics); grants are 0 while
+// AdaptiveLoad.SlackBudgetMaxMs is 0.
+void MapManager::UpdateAiSlackGrants(std::vector<Map*> const& maps)
+{
+    if (maps.empty())
+        return;
+    std::vector<AiSlackBudget::MapSample> samples(maps.size());
+    for (size_t i = 0; i < maps.size(); ++i)
+        maps[i]->FillAiSlackSample(samples[i]);
+    AiSlackBudget::ComputeGrants(m_aiSlackPhase, samples.data(), samples.size(),
+        sWorld.getConfig(CONFIG_UINT32_MAP_IDLE_AI_SLACK_MAX),
+        sWorld.getConfig(CONFIG_UINT32_MAP_IDLE_AI_SLACK_MARGIN),
+        sWorld.GetAverageDiff(), sWorld.getConfig(CONFIG_UINT32_MAP_IDLE_AI_BUDGET));
+    for (size_t i = 0; i < maps.size(); ++i)
+        maps[i]->ApplyAiSlackSample(samples[i], m_aiSlackPhase.critEwmaUs);
 }
 
 void MapManager::RemoveAllObjectsInRemoveList()

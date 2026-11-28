@@ -8,6 +8,7 @@
 #include "DcSmartRestDecision.h"
 #include "DungeonClearTuning.h"
 #include "Ai/Dungeon/DungeonClear/Data/DungeonBossInfo.h"
+#include "Ai/Dungeon/DungeonClear/Util/DcSameInstance.h"
 #include "Ai/Dungeon/DungeonClear/DcValueKeys.h"
 #include "Ai/Dungeon/DungeonClear/Settings/DcSettings.h"
 #include "Ai/Dungeon/DungeonClear/Util/DcRun.h"
@@ -57,7 +58,7 @@ namespace
             Player* member = ref->GetSource();
             if (!member)
                 continue;
-            if (member->GetMapId() != leader->GetMapId())
+            if (!DcSameInstance(leader, member))
                 continue;
             if (member->isDead())
                 continue;  // Dead members hold the run via the rez recovery

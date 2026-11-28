@@ -1,5 +1,9 @@
 
 #include "playerbot/PlayerbotAIConfig.h"
+#include "playerbot/AiEngineCostDiag.h" // AI_ENGINE_COST_DIAG_20261108
+#include "playerbot/PartySearchDiag.h"
+#include "PlayerbotPhase0.h" // PLAYERBOT_RUNTIME_V2_PHASE0_20261111
+#include "playerbot/AiValueMemo.h" // AI_ENGINE_VALUE_MEMO_20261108
 #include "playerbot/playerbot.h"
 #include <cerrno>
 #include <cctype>
@@ -15,12 +19,28 @@
 #include "playerbot/strategy/actions/CheatAction.h"
 
 #include "playerbot/TravelMgr.h"
+#include "Maps/PathFinder.h" // BOT_STEEP_SLOPES_C1_20261002
+#include "playerbot/LavaRingFixBot.h" // ALL_BOTS_GENERIC_FIX_SCOPE_20261115_SWIM_TERRAIN_GUARD
+
+// SWIM_TERRAIN_GUARD_20261026: handed to PathInfo::SetSwimTerrainGuard. Asked
+// by the core at most once per PathInfo, and only when a swim shortcut is
+// about to be taken. Applies to synthetic bot sessions.
+// AiPlayerbot.OrganicSwimTerrainGuard stays the master switch.
+static bool OrganicSwimTerrainGuardUnit(Unit const* unit)
+{
+    if (!unit || unit->GetTypeId() != TYPEID_PLAYER)
+        return false;
+    Player const* player = static_cast<Player const*>(unit);
+    return ai::GenericBotFixApplies(const_cast<Player*>(player));
+}
 
 #include <iostream>
 #include <numeric>
 #include <iomanip>
 #include <filesystem>
 #include <limits>
+#include <mutex>
+#include <shared_mutex>
 #include <boost/algorithm/string.hpp>
 #include <regex>
 #include <fstream>
@@ -188,6 +208,30 @@ bool PlayerbotAIConfig::Initialize()
     failedActionCacheTtl = uint32(std::max(1000, std::min(300000, config.GetIntDefault("AiPlayerbot.FailedActionCacheTtl", 30000))));
     failedActionCacheMaxEntries = uint32(std::max(1, std::min(256, config.GetIntDefault("AiPlayerbot.FailedActionCacheMaxEntries", 64))));
     pathFailureRetryMs = uint32(std::max(250, std::min(30000, config.GetIntDefault("AiPlayerbot.PathFailureRetryMs", 3000))));
+    // MOVEMENT_LIFECYCLE_20261001
+    movementLifecycle = config.GetBoolDefault("AiPlayerbot.MovementLifecycle", true);
+    movementPartialFallback = config.GetBoolDefault("AiPlayerbot.MovementPartialFallback", true);
+    movementPartialFallbackMaxLength = std::max(5.0f, std::min(100.0f,
+        config.GetFloatDefault("AiPlayerbot.MovementPartialFallbackMaxLength", 40.0f)));
+    // BOT_STEEP_SLOPES_C1_20261002: the rule itself lives in the core
+    // (PathInfo); this is its only switch. PathInfo objects that already exist
+    // keep the decision they were created with.
+    excludeSteepSlopes = config.GetBoolDefault("AiPlayerbot.ExcludeSteepSlopes", false);
+    PathInfo::SetMachineDrivenNoSteepSlopes(excludeSteepSlopes);
+    sLog.outString("AiPlayerbot.ExcludeSteepSlopes = %u", excludeSteepSlopes ? 1u : 0u);
+
+    // SWIM_TERRAIN_GUARD_20261026: the rule lives in the core (PathInfo,
+    // SwimTerrainGuard.h); the predicate limits it to organic TESTBOTs.
+    organicSwimTerrainGuard = config.GetBoolDefault("AiPlayerbot.OrganicSwimTerrainGuard", true);
+    PathInfo::SetSwimTerrainGuard(organicSwimTerrainGuard ? &OrganicSwimTerrainGuardUnit : nullptr);
+    sLog.outString("AiPlayerbot.OrganicSwimTerrainGuard = %u", organicSwimTerrainGuard ? 1u : 0u);
+
+    // NAV_UNSTUCK_20261015
+    navUnstuckEnabled = config.GetBoolDefault("AiPlayerbot.NavUnstuck.Enable", false);
+    navUnstuckDryRun = config.GetBoolDefault("AiPlayerbot.NavUnstuck.DryRun", true);
+    navUnstuckMaxPerMinute = config.GetIntDefault("AiPlayerbot.NavUnstuck.MaxPerMinute", 10);
+    sLog.outString("AiPlayerbot.NavUnstuck.Enable = %u DryRun = %u MaxPerMinute = %u",
+        navUnstuckEnabled ? 1u : 0u, navUnstuckDryRun ? 1u : 0u, navUnstuckMaxPerMinute);
     passiveDelay = (uint32) config.GetIntDefault("AiPlayerbot.PassiveDelay", 4000);
     valueCacheCleanupInterval = (uint32) std::max<int32>(1000,
         config.GetIntDefault("AiPlayerbot.ValueCacheCleanupInterval", 60000));
@@ -196,6 +240,12 @@ bool PlayerbotAIConfig::Initialize()
     repeatDelay = (uint32) config.GetIntDefault("AiPlayerbot.RepeatDelay", 5000);
     errorDelay = (uint32) config.GetIntDefault("AiPlayerbot.ErrorDelay", 5000);
     rpgDelay = (uint32) config.GetIntDefault("AiPlayerbot.RpgDelay", 3000);
+    // RPG_REPEAT_GUARD_20261122: no idle revisit of a just left rpg target for
+    // RpgRevisitDelay s; idle actions at one target end after RpgMaxIdleTime s.
+    rpgRevisitDelay = (uint32) std::max<int32>(0, config.GetIntDefault("AiPlayerbot.RpgRevisitDelay", 300));
+    rpgMaxIdleTime = (uint32) std::max<int32>(0, config.GetIntDefault("AiPlayerbot.RpgMaxIdleTime", 30));
+    // TRAVEL_PROGRESS_20261122: bounded TRAVEL extensions while the bot is still on its way.
+    travelProgressMaxExtensions = (uint32) std::min<int32>(20, std::max<int32>(0, config.GetIntDefault("AiPlayerbot.TravelProgressMaxExtensions", 6)));
     sitDelay = (uint32) config.GetIntDefault("AiPlayerbot.SitDelay", 30000);
     returnDelay = (uint32) config.GetIntDefault("AiPlayerbot.ReturnDelay", 7000);
     lootDelay = (uint32)config.GetIntDefault("AiPlayerbot.LootDelayDelay", 750);
@@ -245,6 +295,8 @@ bool PlayerbotAIConfig::Initialize()
     randomGearMaxLevel = config.GetIntDefault("AiPlayerbot.RandomGearMaxLevel", 500);
     randomGearMaxDiff = config.GetIntDefault("AiPlayerbot.RandomGearMaxDiff", 9);
     randomGearUpgradeEnabled = config.GetBoolDefault("AiPlayerbot.RandomGearUpgradeEnabled", true);
+    randomBotFactoryOnce = config.GetBoolDefault("AiPlayerbot.RandomBotFactoryOnce", false);
+    randomBotPersistentLocation = config.GetBoolDefault("AiPlayerbot.RandomBotPersistentLocation", false);
     randomGearTabards = config.GetBoolDefault("AiPlayerbot.RandomGearTabards", false);
     randomGearTabardsChance = config.GetFloatDefault("AiPlayerbot.RandomGearTabardsChance", 0.1f);
     randomGearTabardsReplaceGuild = config.GetBoolDefault("AiPlayerbot.RandomGearTabardsReplaceGuild", false);
@@ -368,6 +420,17 @@ bool PlayerbotAIConfig::Initialize()
                 pinnedBotNames.push_back(name.substr(b, e - b + 1));
         }
     }
+
+    // Comma separated character guids (low guid) that bot maintenance must
+    // never delete or reset. Rebuilt on every (re)load.
+    {
+        std::list<uint32> guids;
+        LoadList<std::list<uint32> >(config.GetStringDefault("AiPlayerbot.ProtectedBotGuids", ""), guids);
+        protectedBotGuids.clear();
+        for (uint32 guid : guids)
+            if (guid)
+                protectedBotGuids.insert(guid);
+    }
     enableMinimalMove = config.GetBoolDefault("AiPlayerbot.EnableMinimalMove", true);
     
     randomBotTeleportDistance = config.GetIntDefault("AiPlayerbot.RandomBotTeleportDistance", 1000);
@@ -388,6 +451,16 @@ bool PlayerbotAIConfig::Initialize()
     LoadList<std::list<uint32> >(config.GetStringDefault("AiPlayerbot.AhOverVendorItemIds", ""), ahOverVendorItemIds);
     LoadList<std::list<uint32> >(config.GetStringDefault("AiPlayerbot.VendorOverAHItemIds", ""), vendorOverAHItemIds);
     botCheckAllAuctionListings = config.GetBoolDefault("AiPlayerbot.BotCheckAllAuctionListings", false);
+    testbotAllowAuctionBuy = config.GetBoolDefault("AiPlayerbot.TestbotAllowAuctionBuy", false);
+    sLog.outString("TestbotAllowAuctionBuy: %s.", testbotAllowAuctionBuy ? "on" : "off");
+    disableProfessions = config.GetBoolDefault("AiPlayerbot.DisableProfessions", false); // DISABLE_PROFESSIONS_20261104
+    sLog.outString("DisableProfessions: %s.", disableProfessions ? "on" : "off"); // DISABLE_PROFESSIONS_20261104
+    // QUEST_SCRIPT_ITEM_SOURCE_20261108: default = the script item sources of
+    // this world database (npc 80900 gives item 80865 through gossip). Data
+    // only; the AI code has no ids. An empty value switches the sources off.
+    questScriptItemSources = ai::quest_script_item::Parse(config.GetStringDefault("AiPlayerbot.QuestScriptItemSources", "80900:80865"));
+    skipQuestsWithoutItemSource = config.GetBoolDefault("AiPlayerbot.SkipQuestsWithoutItemSource", true);
+    sLog.outString("QuestScriptItemSources: %u, SkipQuestsWithoutItemSource: %s.", uint32(questScriptItemSources.size()), skipQuestsWithoutItemSource ? "on" : "off");
     botsSaveEpics = config.GetBoolDefault("AiPlayerbot.BotsSaveEpics", true);
     //
     randomBotJoinLfg = config.GetBoolDefault("AiPlayerbot.RandomBotJoinLfg", true);
@@ -421,6 +494,22 @@ bool PlayerbotAIConfig::Initialize()
 
     commandServerPort = config.GetIntDefault("AiPlayerbot.CommandServerPort", 0);
     perfMonEnabled = config.GetBoolDefault("AiPlayerbot.PerfMonEnabled", false);
+    // AI_BATCH_PROFILE_20261105: exclusive background-AI batch walls; default off.
+    aiBatchProfileEnabled = config.GetBoolDefault("AiPlayerbot.AiBatchProfileEnabled", false);
+    BgAi::SetEnabled(aiBatchProfileEnabled);
+    BgAi::targetScanDiagEnabled.store(config.GetBoolDefault("AiPlayerbot.PossibleTargetsScanDiag", false),
+                                     std::memory_order_relaxed);
+    PlayerbotPhase0::enabled.store(config.GetBoolDefault("AiPlayerbot.RuntimeV2.Phase0", false),
+                                   std::memory_order_relaxed);
+    ai::party_search_diag::enabled.store(config.GetBoolDefault("AiPlayerbot.PartySearchDiag", false),
+                                        std::memory_order_relaxed);
+    // AI_ENGINE_COST_DIAG_20261108: generic engine-cost counters (AiEngineCostDiag.h).
+    engineCostDiag = config.GetBoolDefault("AiPlayerbot.EngineCostDiag", false);
+    // AI_ENGINE_BOOKKEEPING_20261108 / AI_ENGINE_VALUE_MEMO_20261108
+    engineFullActionTrace = config.GetBoolDefault("AiPlayerbot.EngineFullActionTrace", false);
+    engineValueMemo = config.GetBoolDefault("AiPlayerbot.EngineValueMemo", true);
+    ai::value_memo::SetEnabled(engineValueMemo);
+    ai::engine_cost_diag::SetEnabled(engineCostDiag);
     bExplicitDbStoreSave = config.GetBoolDefault("AiPlayerbot.ExplicitDbStoreSave", false);
 
     randomBotLoginWithPlayer = config.GetBoolDefault("AiPlayerbot.RandomBotLoginWithPlayer", false);
@@ -567,6 +656,8 @@ bool PlayerbotAIConfig::Initialize()
     botCheatMask = uint32(CheatAction::GetCheatMask(config.GetStringDefault("AiPlayerbot.BotCheats", "taxi,item,breath")));
 
     rndBotCheatMask = uint32(CheatAction::GetCheatMask(config.GetStringDefault("AiPlayerbot.RndBotCheats", "taxi,item,breath")));    
+    randomBotNativeTaxi = config.GetBoolDefault("AiPlayerbot.RandomBotNativeTaxi", true);
+    randomBotTaxiDiscoverDistance = config.GetFloatDefault("AiPlayerbot.RandomBotTaxiDiscoverDistance", 40.0f);
 
     LoadListString<std::list<std::string>>(config.GetStringDefault("AiPlayerbot.AllowedLogFiles", ""), allowedLogFiles);
     LoadListString<std::list<std::string>>(config.GetStringDefault("AiPlayerbot.DebugFilter", "add gathering loot,check values,emote,check mount state,jump"), debugFilter);
@@ -607,27 +698,195 @@ bool PlayerbotAIConfig::Initialize()
     }
 
     randomBotAccountPrefix = config.GetStringDefault("AiPlayerbot.RandomBotAccountPrefix", "rndbot");
-    uint32 configuredAccountCount = 0;
-    if (!ReadRequiredPopulationValue(config, "AiPlayerbot.RandomBotAccountCount", configuredAccountCount))
+    population.legacyPrefix = randomBotAccountPrefix;
+    population.loginPrefixes = BotPopulationPolicy::ParsePrefixes(
+        config.GetStringDefault("AiPlayerbot.RandomBotLoginAccountPrefixes", ""));
     {
-        enabled = false;
-        return false;
+        std::vector<std::string> createTokens = BotPopulationPolicy::ParsePrefixes(
+            config.GetStringDefault("AiPlayerbot.RandomBotCreateAccountPrefix", ""));
+        if (createTokens.size() > 1)
+            sLog.outError("PLAYERBOT_POPULATION: RandomBotCreateAccountPrefix has more than one prefix. Using '%s'.",
+                createTokens.front().c_str());
+        if (!createTokens.empty())
+            population.createPrefix = createTokens.front();
     }
+    population.preservedPrefixes = BotPopulationPolicy::ParsePrefixes(
+        config.GetStringDefault("AiPlayerbot.RandomBotPreservedAccountPrefixes", ""));
+    // ProtectedBotGuids is already loaded into protectedBotGuids. It stays a
+    // maintenance belt and is not copied here, so its gameplay contract holds.
+    population.pinnedGuids = BotPopulationPolicy::ParseGuids(
+        config.GetStringDefault("AiPlayerbot.PinnedBotGuids", ""));
+    population.organicProgression = config.GetBoolDefault("AiPlayerbot.RandomBotOrganicProgression", false);
 
 #ifdef MANGOSBOT_TWO
     uint32 const charactersPerBotAccount = 10;
 #else
     uint32 const charactersPerBotAccount = 9;
 #endif
+
+    // Live TESTBOT exporter. Off unless both an interval and a path are set.
+    // Values below 1000 ms are raised to 1000 ms.
+    liveExportInterval = (uint32)std::max<int32>(0, config.GetIntDefault("AiPlayerbot.LiveExportInterval", 0));
+    if (liveExportInterval && liveExportInterval < 1000)
+        liveExportInterval = 1000;
+    liveExportPath = config.GetStringDefault("AiPlayerbot.LiveExportPath", "");
+    liveExportSchedulerInfo = config.GetBoolDefault("AiPlayerbot.LiveExportSchedulerInfo", true);
+    liveExportSchedulerActive = liveExportSchedulerInfo && liveExportInterval && !liveExportPath.empty();
+    if (liveExportInterval && !liveExportPath.empty())
+        sLog.outString("PLAYERBOT_LIVE_EXPORT_CONFIG interval_ms=%u path='%s'", liveExportInterval, liveExportPath.c_str());
+
+    // AiPlayerbot.PopulationMode: RNDBOT, TESTBOT or MIX. It only fills the
+    // policy fields above (ApplyMode), so login, create, delete, organic and
+    // pin/protect decisions all keep going through BotPopulationPolicy.
+    // Empty keeps the older prefix keys exactly as they were.
+    {
+        // Reset first: a reload to an empty mode must not keep the old one.
+        population.mode = ai::PopulationMode::Legacy;
+        population.rndbotPercent = 100;
+        population.rndbotAccountCount = 0;
+        population.testbotAccountCount = 0;
+        population.testbotCharacterLimit = 0;
+        population.testbotNativeTaxi = false;
+        population.testbotCreateBatch = 0;
+
+        std::string const modeText = config.GetStringDefault("AiPlayerbot.PopulationMode", "");
+        ai::PopulationMode mode = ai::PopulationMode::Legacy;
+        if (!BotPopulationPolicy::ParseMode(modeText, mode))
+        {
+            sLog.outError("PLAYERBOT_CONFIG_ERROR file='%s' AiPlayerbot.PopulationMode='%s' is not RNDBOT, TESTBOT or MIX. Random bots will not start.",
+                config.GetFilename().c_str(), modeText.c_str());
+            enabled = false;
+            return false;
+        }
+
+        if (mode != ai::PopulationMode::Legacy)
+        {
+            if (population.IsolationEnabled())
+                sLog.outError("PLAYERBOT_POPULATION: PopulationMode=%s replaces RandomBotLoginAccountPrefixes, RandomBotCreateAccountPrefix and RandomBotPreservedAccountPrefixes.",
+                    BotPopulationPolicy::ModeName(mode));
+
+            uint32 rndbotAccounts = 0, testbotAccounts = 0, testbotCharacters = 0;
+            if (!ReadRequiredPopulationValue(config, "AiPlayerbot.RndbotAccountCount", rndbotAccounts) ||
+                !ReadRequiredPopulationValue(config, "AiPlayerbot.TestbotAccountCount", testbotAccounts) ||
+                !ReadRequiredPopulationValue(config, "AiPlayerbot.TestbotCharacterCount", testbotCharacters))
+            {
+                enabled = false;
+                return false;
+            }
+
+            uint32 rndbotPercent = mode == ai::PopulationMode::Rndbot ? 100u : 0u;
+            if (mode == ai::PopulationMode::Mix &&
+                !ReadRequiredPopulationValue(config, "AiPlayerbot.PopulationRndbotPercent", rndbotPercent))
+            {
+                enabled = false;
+                return false;
+            }
+            if (rndbotPercent > 100)
+            {
+                sLog.outError("PLAYERBOT_POPULATION: PopulationRndbotPercent=%u is above 100, using 100.", rndbotPercent);
+                rndbotPercent = 100;
+            }
+
+            population.rndbotAccountCount = rndbotAccounts;
+            population.testbotAccountCount = testbotAccounts;
+            population.testbotCharacterLimit = testbotCharacters;
+            population.rndbotPercent = rndbotPercent;
+            population.organicProgression = config.GetBoolDefault("AiPlayerbot.TestbotOrganicProgression", true);
+            population.testbotNativeTaxi = config.GetBoolDefault("AiPlayerbot.TestbotNativeTaxi", true);
+            population.testbotCreateBatch = (uint32)std::max<int32>(0, config.GetIntDefault("AiPlayerbot.TestbotCreateBatch", 0));
+            populationLogInterval = (uint32)std::max<int32>(0, config.GetIntDefault("AiPlayerbot.PopulationLogInterval", 300)) * 1000u;
+
+            std::string const testbotPrefix = config.GetStringDefault("AiPlayerbot.TestbotAccountPrefix", "TESTBOT");
+            if (!population.ApplyMode(mode, testbotPrefix))
+            {
+                sLog.outError("PLAYERBOT_CONFIG_ERROR file='%s' PopulationMode=%s needs two different alphanumeric prefixes; RandomBotAccountPrefix='%s' TestbotAccountPrefix='%s'. Random bots will not start.",
+                    config.GetFilename().c_str(), BotPopulationPolicy::ModeName(mode),
+                    population.legacyPrefix.c_str(), testbotPrefix.c_str());
+                enabled = false;
+                return false;
+            }
+
+            if (uint64(testbotAccounts) * charactersPerBotAccount < testbotCharacters)
+                sLog.outError("PLAYERBOT_POPULATION: TestbotAccountCount=%u holds only %llu characters; TestbotCharacterCount=%u will not be reached.",
+                    testbotAccounts, static_cast<unsigned long long>(uint64(testbotAccounts) * charactersPerBotAccount), testbotCharacters);
+            if (!population.organicProgression && mode != ai::PopulationMode::Rndbot)
+                sLog.outError("PLAYERBOT_POPULATION: TestbotOrganicProgression=0. TESTBOT characters follow the normal random-bot level, teleport and quest rules.");
+
+            sLog.outString("PLAYERBOT_POPULATION_MODE mode=%s rndbot_prefix=%s testbot_prefix=%s rndbot_percent=%u rndbot_accounts=%u testbot_accounts=%u testbot_characters=%u organic=%u native_taxi=%u",
+                BotPopulationPolicy::ModeName(mode), population.legacyPrefix.c_str(), population.createPrefix.c_str(),
+                population.OnlineQuota(ai::BotPopulation::Rndbot, 100), rndbotAccounts, testbotAccounts, testbotCharacters,
+                population.OrganicApplies() ? 1u : 0u, population.CreatePopulationUsesNativeTaxi() ? 1u : 0u);
+        }
+    }
+
+    // Staged TESTBOT inflow. Off unless explicitly enabled; when off nothing
+    // in the login path changes. Wave layout is fixed when the manager first
+    // loads it, so WaveCount/WaveSize changes need a restart.
+    {
+        testbotWave = ai::TestbotWaveConfig();
+        testbotWave.enabled = config.GetBoolDefault("AiPlayerbot.TestbotWaveEnabled", false);
+        testbotWave.waveCount = (uint32)std::max<int32>(0, config.GetIntDefault("AiPlayerbot.TestbotWaveCount", 10));
+        testbotWave.waveSize = (uint32)std::max<int32>(0, config.GetIntDefault("AiPlayerbot.TestbotWaveSize", 1000));
+        testbotWave.releaseLevel = (uint32)std::max<int32>(0, config.GetIntDefault("AiPlayerbot.TestbotWaveReleaseLevel", 8));
+        testbotWave.releasePercent = (uint32)std::max<int32>(0, config.GetIntDefault("AiPlayerbot.TestbotWaveReleasePercent", 90));
+        testbotWave.loginsPerMinute = (uint32)std::max<int32>(0, config.GetIntDefault("AiPlayerbot.TestbotWaveLoginsPerMinute", 400));
+        if (testbotWave.enabled)
+        {
+            if (!testbotWave.Valid())
+            {
+                sLog.outError("PLAYERBOT_TESTBOT_WAVE disabled: invalid values count=%u size=%u release_level=%u release_percent=%u logins_per_minute=%u (count 1-64, release_percent 1-100, others > 0).",
+                    testbotWave.waveCount, testbotWave.waveSize, testbotWave.releaseLevel,
+                    testbotWave.releasePercent, testbotWave.loginsPerMinute);
+                testbotWave.enabled = false;
+            }
+            else if (!population.MayCreateTestbots())
+            {
+                sLog.outError("PLAYERBOT_TESTBOT_WAVE disabled: PopulationMode=%s has no TESTBOT population (use TESTBOT or MIX).",
+                    BotPopulationPolicy::ModeName(population.mode));
+                testbotWave.enabled = false;
+            }
+            else if (asyncBotLogin)
+            {
+                sLog.outError("PLAYERBOT_TESTBOT_WAVE disabled: AsyncBotLogin=1. Only the RandomPlayerbotMgr login path is gated.");
+                testbotWave.enabled = false;
+            }
+        }
+        if (testbotWave.enabled)
+            sLog.outString("PLAYERBOT_TESTBOT_WAVE_CONFIG count=%u size=%u release_level=%u release_percent=%u logins_per_minute=%u max_roster=%llu",
+                testbotWave.waveCount, testbotWave.waveSize, testbotWave.releaseLevel, testbotWave.releasePercent,
+                testbotWave.loginsPerMinute, static_cast<unsigned long long>(uint64(testbotWave.waveCount) * testbotWave.waveSize));
+    }
+
+    uint32 configuredAccountCount = 0;
+    if (population.ModeConfigured())
+    {
+        // The factory walks create-prefix accounts 0..randomBotAccountCount-1.
+        // In a population mode that is TESTBOT, sized to the character limit
+        // (12 accounts for 100 bots). RNDBOT mode creates nothing.
+        configuredAccountCount = population.TestbotAccountsNeeded(charactersPerBotAccount);
+    }
+    else if (!ReadRequiredPopulationValue(config, "AiPlayerbot.RandomBotAccountCount", configuredAccountCount))
+    {
+        enabled = false;
+        return false;
+    }
+
     uint32 const requiredAccountCount = maxRandomBots / charactersPerBotAccount +
         (maxRandomBots % charactersPerBotAccount ? 1u : 0u);
 
-    randomBotAccountCount = configuredAccountCount;
-    if (randomBotAutoCreate && randomBotAccountCount < requiredAccountCount)
+    randomBotAccountCount = population.AccountCountAfterRaise(
+        configuredAccountCount, maxRandomBots, charactersPerBotAccount, randomBotAutoCreate);
+    // A population mode sizes TESTBOT from TestbotCharacterCount, not from
+    // MaxRandomBots, so the single-pool warnings below do not apply to it.
+    if (!population.ModeConfigured() && !population.IsolationEnabled() && randomBotAutoCreate && configuredAccountCount < requiredAccountCount)
     {
         sLog.outString("PLAYERBOT_POPULATION: RandomBotAccountCount=%u cannot hold MaxRandomBots=%u; auto-create is enabled, so the effective account count is raised to %u.",
-            randomBotAccountCount, maxRandomBots, requiredAccountCount);
-        randomBotAccountCount = requiredAccountCount;
+            configuredAccountCount, maxRandomBots, randomBotAccountCount);
+    }
+    else if (!population.ModeConfigured() && population.IsolationEnabled() && randomBotAutoCreate && configuredAccountCount < requiredAccountCount)
+    {
+        sLog.outError("PLAYERBOT_POPULATION: isolation is enabled, so RandomBotAccountCount stays %u and is not raised to %u.",
+            configuredAccountCount, requiredAccountCount);
     }
 
     uint64 const botCapacity = uint64(randomBotAccountCount) * charactersPerBotAccount;
@@ -636,7 +895,7 @@ bool PlayerbotAIConfig::Initialize()
         configuredAccountCount, randomBotAccountCount,
         static_cast<unsigned long long>(botCapacity), randomBotAutoCreate ? 1u : 0u);
 
-    if (!randomBotAutoCreate && botCapacity < maxRandomBots)
+    if (!population.ModeConfigured() && !randomBotAutoCreate && botCapacity < maxRandomBots)
         sLog.outError("PLAYERBOT_POPULATION: configured capacity is only %llu characters for a target of %u; enable RandomBotAutoCreate or add more bot accounts.",
             static_cast<unsigned long long>(botCapacity), maxRandomBots);
     deleteRandomBotAccounts = config.GetBoolDefault("AiPlayerbot.DeleteRandomBotAccounts", false);
@@ -681,6 +940,7 @@ bool PlayerbotAIConfig::Initialize()
     botsSilent = config.GetBoolDefault("AiPlayerbot.BotsSilent", false);
     enableActionLog = config.GetBoolDefault("AiPlayerbot.EnableActionLog", false);
     behaviorTrace = config.GetBoolDefault("AiPlayerbot.BehaviorTrace", false);
+    partyStallTrace = config.GetBoolDefault("AiPlayerbot.PartyStallTrace", false);
     behaviorTraceMap = config.GetIntDefault("AiPlayerbot.BehaviorTraceMap", 0);
     behaviorTraceX = config.GetFloatDefault("AiPlayerbot.BehaviorTraceX", -800.0f);
     behaviorTraceY = config.GetFloatDefault("AiPlayerbot.BehaviorTraceY", -530.0f);
@@ -717,6 +977,12 @@ bool PlayerbotAIConfig::Initialize()
     broadcastToGuildRecruitmentGlobalChance = config.GetIntDefault("AiPlayerbot.BroadcastToGuildRecruitmentGlobalChance", 30000);
     broadcastToSayGlobalChance = config.GetIntDefault("AiPlayerbot.BroadcastToSayGlobalChance", 30000);
     broadcastToYellGlobalChance = config.GetIntDefault("AiPlayerbot.BroadcastToYellGlobalChance", 30000);
+
+    // NO_BOT_YELL_20261018 - see BotYell.h
+    botYellMode = config.GetIntDefault("AiPlayerbot.BotYellMode", 0);
+    botYellReplyCooldown = config.GetIntDefault("AiPlayerbot.BotYellReplyCooldown", 60);
+    botYellReplyGlobalMax = config.GetIntDefault("AiPlayerbot.BotYellReplyGlobalMax", 3);
+    botYellReplyGlobalWindow = config.GetIntDefault("AiPlayerbot.BotYellReplyGlobalWindow", 10);
 
     broadcastChanceLootingItemPoor = config.GetIntDefault("AiPlayerbot.BroadcastChanceLootingItemPoor", 30);
     broadcastChanceLootingItemNormal = config.GetIntDefault("AiPlayerbot.BroadcastChanceLootingItemNormal", 300);
@@ -771,6 +1037,9 @@ bool PlayerbotAIConfig::Initialize()
     partyInterjectionChance = config.GetIntDefault("AiPlayerbot.PartyInterjectionChance", 10); //0-100
 
     botAcceptDuelMinimumLevel = config.GetIntDefault("AiPlayerbot.BotAcceptDuelMinimumLevel", 10);
+    // Duel watchdog (DuelWatchdog.h), seconds; 0 switches that check off.
+    duelUnstartedTimeout = (uint32)std::max(0, config.GetIntDefault("AiPlayerbot.DuelUnstartedTimeout", 60));
+    duelMaxDuration = (uint32)std::max(0, config.GetIntDefault("AiPlayerbot.DuelMaxDuration", 300));
 
     randomBotFormGuild = config.GetBoolDefault("AiPlayerbot.RandomBotFormGuild", true);
 
@@ -807,6 +1076,7 @@ bool PlayerbotAIConfig::Initialize()
     respawnModMax = config.GetIntDefault("AiPlayerbot.RespawnModMax", 18);
     respawnModForPlayerBots = config.GetBoolDefault("AiPlayerbot.RespawnModForPlayerBots", false);
     respawnModForInstances = config.GetBoolDefault("AiPlayerbot.RespawnModForInstances", false);
+    respawnModMinDelay = config.GetIntDefault("AiPlayerbot.RespawnModMinDelay", 120); // RESPAWN_FLOOR_20261019
 
     //LLM START
     llmEnabled = config.GetIntDefault("AiPlayerbot.LLMEnabled", 1);
@@ -822,6 +1092,100 @@ bool PlayerbotAIConfig::Initialize()
     llmContextLength = config.GetIntDefault("AiPlayerbot.LLMContextLength", 4096);
     llmGenerationTimeout = config.GetIntDefault("AiPlayerbot.LLMGenerationTimeout", 30);
     llmMaxSimultaniousGenerations = config.GetIntDefault("AiPlayerbot.LLMMaxSimultaniousGenerations", 100);
+
+    // LLM behavior director. Endpoint, api key and model fall back to the
+    // chat LLM settings so nothing has to be configured twice.
+    llmBehaviorEnabled = config.GetBoolDefault("AiPlayerbot.LlmBehavior.Enable", false);
+    llmBehaviorLog = config.GetBoolDefault("AiPlayerbot.LlmBehavior.Log", true);
+    {
+        std::string const behaviorEndpoint = config.GetStringDefault("AiPlayerbot.LlmBehavior.Endpoint", "");
+
+        llmBehaviorEndPointUrl = llmEndPointUrl;
+        llmBehaviorApiKey = config.GetStringDefault("AiPlayerbot.LlmBehavior.ApiKey", behaviorEndpoint.empty() ? llmApiKey.c_str() : "");
+
+        if (!behaviorEndpoint.empty())
+        {
+            try {
+                llmBehaviorEndPointUrl = parseUrl(behaviorEndpoint);
+            }
+            catch (const std::invalid_argument& e) {
+                sLog.outError("Unable to parse LlmBehavior.Endpoint url: %s", e.what());
+                llmBehaviorEndPointUrl.hostname.clear();
+            }
+        }
+    }
+    // An empty value means "not set" for these three, the same as leaving
+    // the line out.
+    llmBehaviorModel = config.GetStringDefault("AiPlayerbot.LlmBehavior.Model", "");
+    if (llmBehaviorModel.empty())
+        llmBehaviorModel = config.GetStringDefault("AiPlayerbot.LLMModel", "");
+
+    // Quest plan: the director offers native valid quest candidates and
+    // accepts an ordered plan of up to MaxSteps of them. Off by default; with
+    // it off nothing below changes.
+    llmQuestPlanEnabled = config.GetBoolDefault("AiPlayerbot.LlmBehavior.QuestPlan.Enable", false);
+    llmQuestPlanMaxSteps = std::min<uint32>(5, std::max<uint32>(1, config.GetIntDefault("AiPlayerbot.LlmBehavior.QuestPlan.MaxSteps", 5)));
+
+    llmBehaviorApiJson = config.GetStringDefault("AiPlayerbot.LlmBehavior.ApiJson", "");
+    if (llmBehaviorApiJson.empty())
+    {
+        // A plan of several steps does not fit in 80 tokens.
+        if (llmQuestPlanEnabled)
+            llmBehaviorApiJson = "{\"model\":\"<model>\",\"messages\":[{\"role\":\"system\",\"content\":\"<system>\"},{\"role\":\"user\",\"content\":\"<state>\"}],\"stream\":false,\"think\":false,\"format\":\"json\",\"options\":{\"temperature\":0.2,\"num_predict\":200}}";
+        else
+            llmBehaviorApiJson = "{\"model\":\"<model>\",\"messages\":[{\"role\":\"system\",\"content\":\"<system>\"},{\"role\":\"user\",\"content\":\"<state>\"}],\"stream\":false,\"think\":false,\"format\":\"json\",\"options\":{\"temperature\":0.2,\"num_predict\":80}}";
+    }
+
+    llmBehaviorSystemPrompt = config.GetStringDefault("AiPlayerbot.LlmBehavior.SystemPrompt", "");
+    if (llmBehaviorSystemPrompt.empty() && llmQuestPlanEnabled)
+        llmBehaviorSystemPrompt =
+            "You advise one World of Warcraft bot on what to focus on next. The game AI does all the playing; you only state a preference. "
+            "The user message is the bot's current state as JSON. quest_candidates are the only quests the game currently allows; each has an id and a kind "
+            "(turn_in, objective or pickup), a distance in yards and a cluster: candidates in the same cluster are close together. "
+            "Answer with exactly one JSON object and nothing else: "
+            "{\"goal\": one of the values in candidates, "
+            "\"plan\": an ordered list of up to 5 steps {\"id\": a quest_candidates id, \"kind\": that candidate's kind}, or an empty list, "
+            "\"intent\": one of class_chain, cluster, turn_in, level_up, none, "
+            "\"avoid_current_target\": true only if current_target has failed_moves above 0 and should be given up for now, otherwise false, "
+            "\"ttl_sec\": how long the plan should last, 30 to 300}. "
+            "Never use an id or kind that is not in quest_candidates. Hand in turn_in candidates early, keep class_quest candidates in the plan, "
+            "put steps of the same cluster next to each other, and avoid repeating a goal that just failed.";
+    else if (llmBehaviorSystemPrompt.empty())
+        llmBehaviorSystemPrompt =
+            "You advise one World of Warcraft bot on what to focus on next. The game AI does all the playing; you only state a preference. "
+            "The user message is the bot's current state as JSON. Answer with exactly one JSON object and nothing else: "
+            "{\"goal\": one of the values in candidates, \"preferred_quest\": the id of one quest from quests or 0, "
+            "\"avoid_current_target\": true only if current_target has failed_moves above 0 and should be given up for now, otherwise false, "
+            "\"ttl_sec\": how long the preference should last, 30 to 300}. "
+            "Prefer handing in complete quests, selling or repairing when bags are full or durability is low, and avoid repeating a goal that just failed.";
+
+    llmBehaviorConnectTimeout = config.GetIntDefault("AiPlayerbot.LlmBehavior.ConnectTimeout", 3);
+    llmBehaviorTimeoutMs = config.GetIntDefault("AiPlayerbot.LlmBehavior.TimeoutMs", 8000);
+    llmBehaviorUnavailableBackoffMin = config.GetIntDefault("AiPlayerbot.LlmBehavior.UnavailableBackoffMin", 30);
+    llmBehaviorUnavailableBackoffMax = config.GetIntDefault("AiPlayerbot.LlmBehavior.UnavailableBackoffMax", 60);
+    if (llmBehaviorUnavailableBackoffMax < llmBehaviorUnavailableBackoffMin)
+        llmBehaviorUnavailableBackoffMax = llmBehaviorUnavailableBackoffMin;
+    llmBehaviorGlobalMinRequestIntervalMs = config.GetIntDefault("AiPlayerbot.LlmBehavior.GlobalMinRequestIntervalMs", 5000);
+    llmBehaviorMinDecisionInterval = config.GetIntDefault("AiPlayerbot.LlmBehavior.MinDecisionInterval", 60);
+    llmBehaviorDecisionTtl = config.GetIntDefault("AiPlayerbot.LlmBehavior.DecisionTtl", 60);
+    llmBehaviorDecisionTtlMax = config.GetIntDefault("AiPlayerbot.LlmBehavior.DecisionTtlMax", 300);
+    llmBehaviorMaxConcurrentRequests = config.GetIntDefault("AiPlayerbot.LlmBehavior.MaxConcurrentRequests", 1);
+    llmBehaviorMaxQueueSize = config.GetIntDefault("AiPlayerbot.LlmBehavior.MaxQueueSize", 16);
+    llmBehaviorMaxQueueWait = config.GetIntDefault("AiPlayerbot.LlmBehavior.MaxQueueWait", 15);
+    llmBehaviorIdleTriggerSeconds = config.GetIntDefault("AiPlayerbot.LlmBehavior.IdleTriggerSeconds", 60);
+    llmBehaviorEvalInterval = config.GetIntDefault("AiPlayerbot.LlmBehavior.EvalInterval", 5);
+    llmBehaviorTargetFailRetries = config.GetIntDefault("AiPlayerbot.LlmBehavior.TargetFailRetries", 4);
+    llmBehaviorBagFullPercent = config.GetIntDefault("AiPlayerbot.LlmBehavior.BagFullPercent", 90);
+    llmBehaviorDurabilityLowPercent = config.GetIntDefault("AiPlayerbot.LlmBehavior.DurabilityLowPercent", 25);
+    llmBehaviorFailureBackoffMax = config.GetIntDefault("AiPlayerbot.LlmBehavior.FailureBackoffMax", 900);
+    llmBehaviorFocusGuid = config.GetIntDefault("AiPlayerbot.LlmBehavior.FocusGuid", 0);
+
+    if (llmBehaviorEnabled && (llmBehaviorEndPointUrl.hostname.empty() || llmBehaviorModel.empty()))
+    {
+        sLog.outError("AiPlayerbot.LlmBehavior.Enable is set but %s. LLM behavior stays off.",
+            llmBehaviorModel.empty() ? "no model is configured (AiPlayerbot.LlmBehavior.Model or AiPlayerbot.LLMModel)" : "no usable endpoint is configured (AiPlayerbot.LlmBehavior.Endpoint or AiPlayerbot.LLMApiEndpoint)");
+        llmBehaviorEnabled = false;
+    }
 
     // MemPalace episodic/semantic conversation memory.
     memPalaceEnabled = config.GetBoolDefault("AiPlayerbot.MemPalaceEnabled", false);
@@ -901,8 +1265,13 @@ bool PlayerbotAIConfig::Initialize()
     }
 
     llmGlobalContext = config.GetBoolDefault("AiPlayerbot.LLMGlobalContext", false);
+    // BOT_CHAT_BUDGET_20261019: LLMBotToBotChatChance is no longer the switch
+    // that turns every bot-to-bot reply off. BotChatBudget::Decide() allows a
+    // reply in party and dungeon and refuses open-world and combat smalltalk.
+    // LLMRpgAIChatChance stays a chance, but the default is off and the
+    // trigger only fires for a real quest/repair/vendor reason.
     llmBotToBotChatChance = config.GetIntDefault("AiPlayerbot.LLMBotToBotChatChance", 0);
-    llmRpgAIChatChance = config.GetIntDefault("AiPlayerbot.LLMRpgAIChatChance", 100);
+    llmRpgAIChatChance = config.GetIntDefault("AiPlayerbot.LLMRpgAIChatChance", 0);
 
     std::list<std::string> blockedChannels;
     LoadListString<std::list<std::string>>(config.GetStringDefault("AiPlayerbot.LLMBlockedReplyChannels", ""), blockedChannels);
@@ -978,6 +1347,132 @@ bool PlayerbotAIConfig::Initialize()
 
     sLog.outString("Loading area levels.");
     sTravelMgr.LoadAreaLevels();
+    travelLevelGuard = config.GetBoolDefault("AiPlayerbot.TravelLevelGuard", true);
+    travelLevelGuardMargin = config.GetIntDefault("AiPlayerbot.TravelLevelGuardMargin", 5);
+    startZoneLockMaxLevel = (uint32)std::max<int32>(0, config.GetIntDefault("AiPlayerbot.StartZoneLockMaxLevel", 5));
+    startZoneLockReturnTeleport = config.GetBoolDefault("AiPlayerbot.StartZoneLockReturnTeleport", true);
+    sLog.outString("StartZoneLock: organic bots below level %u stay in their racial start area%s; return teleport %s.",
+        startZoneLockMaxLevel, startZoneLockMaxLevel ? "" : " (disabled)", startZoneLockReturnTeleport ? "on" : "off");
+    deathLoop.enabled = config.GetBoolDefault("AiPlayerbot.DeathLoop.Enable", true);
+    deathLoop.deaths = config.GetIntDefault("AiPlayerbot.DeathLoop.Deaths", 5);
+    deathLoop.radius = config.GetFloatDefault("AiPlayerbot.DeathLoop.Radius", 100.0f);
+    deathLoop.clusterGapSeconds = config.GetIntDefault("AiPlayerbot.DeathLoop.ClusterGapMinutes", 30) * 60;
+    deathLoop.avoidSeconds = config.GetIntDefault("AiPlayerbot.DeathLoop.AvoidMinutes", 30) * 60;
+    deathLoop.avoidRadius = std::max(deathLoop.radius, config.GetFloatDefault("AiPlayerbot.DeathLoop.AvoidRadius", 150.0f));
+    deathLoop.escalateDeaths = config.GetIntDefault("AiPlayerbot.DeathLoop.EscalateDeaths", 7);
+    deathLoop.routeChecks = config.GetIntDefault("AiPlayerbot.DeathLoop.RouteChecks", 3);
+    deathLoop.corpseGiveUpDeaths = (uint32)std::max<int32>(0, config.GetIntDefault("AiPlayerbot.DeathLoop.CorpseGiveUpDeaths", 3)); // DEATH_LOOP_CORPSE_GIVEUP_20261030
+    deathLoop.weakNoPull = config.GetBoolDefault("AiPlayerbot.DeathLoop.WeakNoPull", true); // DEATH_LOOP_WEAK_NO_PULL_20261030
+    deathLoop.weakNoPullDurability = (uint32)std::min<int32>(100, std::max<int32>(0, config.GetIntDefault("AiPlayerbot.DeathLoop.WeakNoPullDurability", 20)));
+    repairCheckLog = config.GetBoolDefault("AiPlayerbot.RepairCheckLog", true); // REPAIR_CHECK_DIAG_20261030
+    // FACILITY_TRAVEL_LIMIT_20261030
+    facilityTravel.enabled = config.GetBoolDefault("AiPlayerbot.FacilityTravel.Enable", true);
+    facilityTravel.maxLevel = (uint32)std::max<int32>(0, config.GetIntDefault("AiPlayerbot.FacilityTravel.MaxLevel", 10));
+    facilityTravel.maxDistance = std::max(0.0f, config.GetFloatDefault("AiPlayerbot.FacilityTravel.MaxDistance", 1500.0f));
+    facilityTravel.backoffSeconds = (uint32)std::max<int32>(0, config.GetIntDefault("AiPlayerbot.FacilityTravel.BackoffMinutes", 10)) * 60;
+    // TESTBOT_LEVELING_V1_20261031: second facility tier above MaxLevel.
+    facilityTravel.highLevelMaxLevel = (uint32)std::max<int32>(0, config.GetIntDefault("AiPlayerbot.FacilityTravel.HighLevelMaxLevel", 30));
+    facilityTravel.highLevelMaxDistance = std::max(0.0f, config.GetFloatDefault("AiPlayerbot.FacilityTravel.HighLevelMaxDistance", 3000.0f));
+    // TESTBOT_LEVELING_V1_20261031 (TestbotLeveling.h): organic TESTBOT leveling pace.
+    {
+        auto& t = testbotLeveling;
+        auto u = [this](char const* key, int32 def) { return (uint32)std::max<int32>(0, config.GetIntDefault(key, def)); };
+        auto pct = [&u](char const* key, int32 def) { return std::min<uint32>(100, u(key, def)); };
+        t.enabled = config.GetBoolDefault("AiPlayerbot.TestbotLeveling.Enable", true);
+        t.watchdog = config.GetBoolDefault("AiPlayerbot.TestbotLeveling.Watchdog", true);
+        t.watchdogRepeats = u("AiPlayerbot.TestbotLeveling.WatchdogRepeats", 4);
+        t.watchdogMinSeconds = u("AiPlayerbot.TestbotLeveling.WatchdogMinSeconds", 300);
+        t.watchdogProgressYards = std::max(5.0f, config.GetFloatDefault("AiPlayerbot.TestbotLeveling.WatchdogProgressYards", 40.0f));
+        t.watchdogNearYards = std::max(0.0f, config.GetFloatDefault("AiPlayerbot.TestbotLeveling.WatchdogNearYards", 120.0f));
+        t.blacklistSeconds = u("AiPlayerbot.TestbotLeveling.BlacklistMinutes", 30) * 60;
+        t.blacklistMaxSeconds = std::max(t.blacklistSeconds, u("AiPlayerbot.TestbotLeveling.BlacklistMaxMinutes", 240) * 60);
+        t.routeDeaths = u("AiPlayerbot.TestbotLeveling.RouteDeaths", 2);
+        t.routeDeathWindowSeconds = u("AiPlayerbot.TestbotLeveling.RouteDeathWindowMinutes", 60) * 60;
+        t.greySkip = config.GetBoolDefault("AiPlayerbot.TestbotLeveling.GreySkip", true);
+        t.greyQuestMinDiff = std::max<uint32>(1, u("AiPlayerbot.TestbotLeveling.GreyQuestMinDiff", 6));
+        t.greyQuestTravelMaxDistance = std::max(0.0f, config.GetFloatDefault("AiPlayerbot.TestbotLeveling.GreyQuestTravelMaxDistance", 600.0f));
+        t.greyQuestKeepPermille = std::min<uint32>(1001, u("AiPlayerbot.TestbotLeveling.GreyQuestKeepPermille", 500));
+        t.greyCompleteDropFreeSlots = std::min<uint32>(20, u("AiPlayerbot.TestbotLeveling.GreyCompleteDropFreeSlots", 3)); // V1b
+        t.followerLeave = config.GetBoolDefault("AiPlayerbot.TestbotLeveling.FollowerLeave", true);
+        t.followerLeaveLevelDiff = u("AiPlayerbot.TestbotLeveling.FollowerLeaveLevelDiff", 3);
+        t.followerLeaveCompleteQuests = u("AiPlayerbot.TestbotLeveling.FollowerLeaveCompleteQuests", 2);
+        t.followerRejoinSeconds = u("AiPlayerbot.TestbotLeveling.FollowerRejoinMinutes", 20) * 60;
+        t.pullGuard = config.GetBoolDefault("AiPlayerbot.TestbotLeveling.PullGuard", true);
+        t.maxPullLevelDiff = config.GetIntDefault("AiPlayerbot.TestbotLeveling.MaxPullLevelDiff", 2);
+        t.maxAdds = u("AiPlayerbot.TestbotLeveling.MaxAdds", 1);
+        t.addRadius = std::max(0.0f, config.GetFloatDefault("AiPlayerbot.TestbotLeveling.AddRadius", 15.0f));
+        t.restHealthPct = pct("AiPlayerbot.TestbotLeveling.RestHealthPct", 60);
+        t.restManaPct = pct("AiPlayerbot.TestbotLeveling.RestManaPct", 40);
+        t.restMaxSeconds = u("AiPlayerbot.TestbotLeveling.RestMaxSeconds", 120); // V1b
+        t.deathsPerHour = u("AiPlayerbot.TestbotLeveling.DeathsPerHour", 4);
+        t.cautiousSeconds = u("AiPlayerbot.TestbotLeveling.CautiousMinutes", 30) * 60;
+        t.cautiousMaxPullLevelDiff = config.GetIntDefault("AiPlayerbot.TestbotLeveling.CautiousMaxPullLevelDiff", 0);
+        t.cautiousMaxAdds = u("AiPlayerbot.TestbotLeveling.CautiousMaxAdds", 0);
+        t.cautiousRestHealthPct = pct("AiPlayerbot.TestbotLeveling.CautiousRestHealthPct", 80);
+        t.cautiousRestManaPct = pct("AiPlayerbot.TestbotLeveling.CautiousRestManaPct", 60);
+        t.logIntervalSeconds = u("AiPlayerbot.TestbotLeveling.LogIntervalSeconds", 60);
+        sLog.outString("TestbotLeveling %s: %s; watchdog %s (%u picks/%u s, blacklist %u-%u min, route deaths %u), grey skip %s (quest diff %u, near %.0f yd), "
+            "grey complete drop at <=%u free slots, follower leave %s (+%u lvl / %u complete, rejoin %u min), pull guard %s (+%d lvl, %u adds/%.0f yd, rest %u%%/%u%% max %u s), deaths/h %u -> cautious %u min, "
+            "facility tier 2 up to level %u within %.0f yd.",
+            ai::testbot_leveling::Marker, t.enabled ? "on" : "off", t.watchdog ? "on" : "off", t.watchdogRepeats, t.watchdogMinSeconds,
+            t.blacklistSeconds / 60, t.blacklistMaxSeconds / 60, t.routeDeaths, t.greySkip ? "on" : "off", t.greyQuestMinDiff, t.greyQuestTravelMaxDistance,
+            t.greyCompleteDropFreeSlots, t.followerLeave ? "on" : "off", t.followerLeaveLevelDiff, t.followerLeaveCompleteQuests, t.followerRejoinSeconds / 60,
+            t.pullGuard ? "on" : "off", t.maxPullLevelDiff, t.maxAdds, t.addRadius, t.restHealthPct, t.restManaPct, t.restMaxSeconds, t.deathsPerHour, t.cautiousSeconds / 60,
+            facilityTravel.highLevelMaxLevel, facilityTravel.highLevelMaxDistance);
+    }
+    // FACILITY_VISIT_20261030
+    facilityVisitFocus = config.GetBoolDefault("AiPlayerbot.FacilityVisit.Focus", true);
+    facilityVisitLog = config.GetBoolDefault("AiPlayerbot.FacilityVisit.Log", true);
+    sLog.outString("FacilityTravel: organic bots up to level %u search optional facilities within %.0f yd, back-off %u min%s.",
+        facilityTravel.maxLevel, facilityTravel.maxDistance, facilityTravel.backoffSeconds / 60,
+        (facilityTravel.enabled && facilityTravel.maxDistance > 0.0f) ? "" : " (disabled)");
+    if (deathLoop.deaths < 2)
+        deathLoop.enabled = false;
+    // ENV_HAZARD_ENDPOINT_20261020
+    envHazardAvoidEnable = config.GetBoolDefault("AiPlayerbot.EnvHazardAvoid.Enable", false);
+    envHazardAvoidMargin = std::max(0.0f, std::min(5.0f, config.GetFloatDefault("AiPlayerbot.EnvHazardAvoid.Margin", 1.0f)));
+    envHazardAvoidLog = config.GetBoolDefault("AiPlayerbot.EnvHazardAvoid.Log", false);
+    sLog.outString("EnvHazardAvoid: %s, margin %.1f yd, log %s.", envHazardAvoidEnable ? "on" : "off",
+        envHazardAvoidMargin, envHazardAvoidLog ? "on" : "off");
+    // TRAVEL_DEADLOCK_RECOVERY_20261024
+    travelDeadlockRecovery = config.GetBoolDefault("AiPlayerbot.TravelDeadlockRecovery", false);
+    sLog.outString("TravelDeadlockRecovery: %s.", travelDeadlockRecovery ? "on" : "off");
+    // ORGANIC_DIAG_M6_20261025
+    organicQuestDiag = config.GetBoolDefault("AiPlayerbot.OrganicQuestDiag", false);
+    sLog.outString("OrganicQuestDiag: %s.", organicQuestDiag ? "on" : "off");
+    // TRAVEL_GRAPH_REPAIR_20261031: read before LoadMobLevelGrid (route grid) and the travel graph.
+    {
+        auto& r = routeSafety;
+        auto u = [this](char const* key, int32 def) { return (uint32)std::max<int32>(0, config.GetIntDefault(key, def)); };
+        r.enabled = config.GetBoolDefault("AiPlayerbot.RouteSafety.Enable", true);
+        r.mobMargin = u("AiPlayerbot.RouteSafety.MobMargin", 10);
+        r.guardMargin = u("AiPlayerbot.RouteSafety.GuardMargin", 5);
+        r.minSpawns = std::max<uint32>(1, u("AiPlayerbot.RouteSafety.MinSpawns", 5));
+        r.densify = std::max(0.0f, config.GetFloatDefault("AiPlayerbot.RouteSafety.DensifyYards", 50.0f));
+        r.arrivalRadius = std::max(100.0f, config.GetFloatDefault("AiPlayerbot.RouteSafety.ArrivalRadius", 600.0f));
+        r.graveyardTrapRadius = std::max(0.0f, config.GetFloatDefault("AiPlayerbot.RouteSafety.GraveyardTrapRadius", 120.0f));
+        r.destinationNodeRange = std::max(100.0f, config.GetFloatDefault("AiPlayerbot.RouteSafety.DestinationNodeRange", 1000.0f));
+        r.logIntervalSeconds = u("AiPlayerbot.RouteSafety.LogIntervalSeconds", 300);
+
+        auto& g = graphRepair;
+        g.enabled = config.GetBoolDefault("AiPlayerbot.TravelGraphRepair.Enable", true);
+        g.coverage = config.GetBoolDefault("AiPlayerbot.TravelGraphRepair.Coverage", true);
+        g.persist = config.GetBoolDefault("AiPlayerbot.TravelGraphRepair.Persist", false);
+        g.dockRadius = std::min(100.0f, std::max(5.0f, config.GetFloatDefault("AiPlayerbot.TravelGraphRepair.DockRadius", 40.0f)));
+        g.coverRadius = std::max(50.0f, config.GetFloatDefault("AiPlayerbot.TravelGraphRepair.CoverRadius", 300.0f));
+        g.mergeRadius = std::max(10.0f, config.GetFloatDefault("AiPlayerbot.TravelGraphRepair.MergeRadius", 150.0f));
+        g.linkRadius = std::min(2000.0f, std::max(100.0f, config.GetFloatDefault("AiPlayerbot.TravelGraphRepair.LinkRadius", 1500.0f)));
+        g.linkCount = std::max<uint32>(1, u("AiPlayerbot.TravelGraphRepair.LinkCount", 8));
+        g.connectRadius = std::min(4000.0f, std::max(g.linkRadius, config.GetFloatDefault("AiPlayerbot.TravelGraphRepair.ConnectRadius", 2500.0f)));
+        g.connectAttempts = std::min<uint32>(200, u("AiPlayerbot.TravelGraphRepair.ConnectAttempts", 32));
+        g.dropUnconnected = config.GetBoolDefault("AiPlayerbot.TravelGraphRepair.DropUnconnected", true);
+
+        sLog.outString("RouteSafety (%s): %s; autonomous open-world bots avoid walk links with mobs > L+%u or a hostile guard >= L+%u, "
+            "vessel hops judged by arrival (%.0f yd), graveyard traps within %.0f yd. TravelGraphRepair: %s (coverage %s, %s).",
+            ai::route_safety::Marker(), r.enabled ? "on" : "off", r.mobMargin, r.guardMargin, r.arrivalRadius, r.graveyardTrapRadius,
+            g.enabled ? "on" : "off", g.coverage ? "on" : "off", g.persist ? "persist" : "runtime only");
+    }
+    sTravelMgr.LoadMobLevelGrid();
     sLog.outString("Loading spellIds.");
     ChatHelper::PopulateSpellNameList();
     ItemUsageValue::PopulateProfessionReagentIds();
@@ -1012,34 +1507,279 @@ bool PlayerbotAIConfig::Initialize()
     return true;
 }
 
-bool PlayerbotAIConfig::IsInRandomAccountList(uint32 id)
+void PlayerbotAIConfig::AddRandomBotAccount(uint32 id)
 {
-    // Fast path: already confirmed bot account.
-    if (find(randomBotAccounts.begin(), randomBotAccounts.end(), id) != randomBotAccounts.end())
+    std::unique_lock<std::shared_mutex> lock(randomBotAccountMutex);
+    AddRandomBotAccountLocked(id);
+}
+
+void PlayerbotAIConfig::AddRandomBotAccountLocked(uint32 id) const
+{
+    if (randomBotAccountIds.insert(id).second)
+        randomBotAccounts.push_back(id);
+    nonRandomBotAccounts.erase(id);
+}
+
+bool PlayerbotAIConfig::IsInRandomAccountList(uint32 id) const
+{
+    {
+        std::shared_lock<std::shared_mutex> lock(randomBotAccountMutex);
+        if (randomBotAccountIds.count(id))
+            return true;
+        if (nonRandomBotAccounts.count(id))
+            return false;
+    }
+
+    // Slow path: classify the username against the configured login prefixes.
+    // Cache result either way. Query off the lock so a map-thread miss does
+    // not block the hot read path.
+    auto qr = LoginDatabase.PQuery("SELECT username FROM account WHERE id = %u", id);
+    std::string username;
+    if (qr)
+        username = qr->Fetch()[0].GetCppString();
+
+    std::unique_lock<std::shared_mutex> lock(randomBotAccountMutex);
+    if (randomBotAccountIds.count(id))
         return true;
-    // Fast path: already confirmed non-bot account — skip the DB query.
     if (nonRandomBotAccounts.count(id))
         return false;
 
-    // Slow path: look up username and check RNDBOT prefix. Cache result either way.
-    auto qr = LoginDatabase.PQuery("SELECT username FROM account WHERE id = %u", id);
-    if (!qr)
-    {
-        nonRandomBotAccounts.insert(id);
-        return false;
-    }
-    Field* fields = qr->Fetch();
-    std::string username = fields[0].GetCppString();
-    std::string prefix = randomBotAccountPrefix;
-    bool isBot = username.size() >= prefix.size();
-    for (size_t i = 0; isBot && i < prefix.size(); ++i)
-        isBot = std::tolower((unsigned char)username[i]) == std::tolower((unsigned char)prefix[i]);
-
-    if (isBot)
-        randomBotAccounts.push_back(id);
+    if (!username.empty())
+        ClassifyBotAccountLocked(id, username);
     else
         nonRandomBotAccounts.insert(id);
-    return isBot;
+    return randomBotAccountIds.count(id) != 0;
+}
+
+void PlayerbotAIConfig::ClassifyBotAccountLocked(uint32 id, const std::string& username) const
+{
+    if (!id || username.empty())
+        return;
+
+    if (population.IsPreservedAccount(username))
+        preservedBotAccountIds.insert(id);
+    if (population.OrganicApplies() && population.IsCreateAccount(username))
+        organicBotAccountIds.insert(id);
+    if (population.IsCreateAccount(username))
+        createBotAccountIds.insert(id);
+    switch (population.PopulationOfAccount(username))
+    {
+        case ai::BotPopulation::Rndbot: rndbotPopulationAccountIds.insert(id); break;
+        case ai::BotPopulation::Testbot: testbotPopulationAccountIds.insert(id); break;
+        default: break;
+    }
+    if (population.IsLoginAccount(username))
+        AddRandomBotAccountLocked(id);
+    else
+        nonRandomBotAccounts.insert(id);
+}
+
+void PlayerbotAIConfig::NoteBotAccount(uint32 id, const std::string& username)
+{
+    std::unique_lock<std::shared_mutex> lock(randomBotAccountMutex);
+    ClassifyBotAccountLocked(id, username);
+}
+
+bool PlayerbotAIConfig::AllowsArtificialProgress(uint32 accountId, uint32 guid) const
+{
+    (void)guid;
+    // ProtectedBotGuids stays a maintenance belt. Preservation and the
+    // organic create-prefix are the only progression locks, and only
+    // after isolation is explicitly configured.
+    if (!population.IsolationEnabled())
+        return true;
+    if (!accountId)
+        return false;
+
+    {
+        std::shared_lock<std::shared_mutex> lock(randomBotAccountMutex);
+        if (preservedBotAccountIds.count(accountId) || organicBotAccountIds.count(accountId))
+            return false;
+        if (randomBotAccountIds.count(accountId) || nonRandomBotAccounts.count(accountId) ||
+            createBotAccountIds.count(accountId))
+            return true;
+    }
+
+    // One classification per unknown account, then the sets above answer.
+    IsInRandomAccountList(accountId);
+    std::shared_lock<std::shared_mutex> lock(randomBotAccountMutex);
+    return preservedBotAccountIds.count(accountId) == 0 && organicBotAccountIds.count(accountId) == 0;
+}
+
+bool PlayerbotAIConfig::AllowsRandomizeOrRelevel(uint32 accountId, uint32 guid) const
+{
+    // Protected GUIDs, preserved accounts and the organic create-prefix
+    // population share this denial. Pinning is not part of it.
+    return AllowsArtificialProgress(accountId, guid);
+}
+
+bool PlayerbotAIConfig::IsOrganicCreateBotAccount(uint32 accountId) const
+{
+    if (!accountId || !population.OrganicApplies())
+        return false;
+
+    {
+        std::shared_lock<std::shared_mutex> lock(randomBotAccountMutex);
+        if (organicBotAccountIds.count(accountId))
+            return true;
+        if (randomBotAccountIds.count(accountId) || nonRandomBotAccounts.count(accountId) ||
+            createBotAccountIds.count(accountId) || preservedBotAccountIds.count(accountId))
+            return false;
+    }
+
+    // Same one-time classification as AllowsArtificialProgress.
+    IsInRandomAccountList(accountId);
+    std::shared_lock<std::shared_mutex> lock(randomBotAccountMutex);
+    return organicBotAccountIds.count(accountId) != 0;
+}
+
+bool PlayerbotAIConfig::IsPreservedBotAccount(uint32 id) const
+{
+    std::shared_lock<std::shared_mutex> lock(randomBotAccountMutex);
+    return preservedBotAccountIds.count(id) != 0;
+}
+
+bool PlayerbotAIConfig::IsCreateBotAccount(uint32 id) const
+{
+    std::shared_lock<std::shared_mutex> lock(randomBotAccountMutex);
+    return createBotAccountIds.count(id) != 0;
+}
+
+ai::BotPopulation PlayerbotAIConfig::PopulationOfAccountId(uint32 accountId) const
+{
+    if (!accountId)
+        return ai::BotPopulation::None;
+
+    {
+        std::shared_lock<std::shared_mutex> lock(randomBotAccountMutex);
+        if (testbotPopulationAccountIds.count(accountId))
+            return ai::BotPopulation::Testbot;
+        if (rndbotPopulationAccountIds.count(accountId))
+            return ai::BotPopulation::Rndbot;
+        if (randomBotAccountIds.count(accountId) || nonRandomBotAccounts.count(accountId))
+            return ai::BotPopulation::None;
+    }
+
+    // One username lookup for an account nobody classified yet.
+    IsInRandomAccountList(accountId);
+    std::shared_lock<std::shared_mutex> lock(randomBotAccountMutex);
+    if (testbotPopulationAccountIds.count(accountId))
+        return ai::BotPopulation::Testbot;
+    if (rndbotPopulationAccountIds.count(accountId))
+        return ai::BotPopulation::Rndbot;
+    return ai::BotPopulation::None;
+}
+
+bool PlayerbotAIConfig::UsesNativeTaxi(uint32 accountId) const
+{
+    // Only the create (TESTBOT) population in a population mode. The global
+    // RandomBotNativeTaxi switch keeps working on its own in HasCheat and
+    // the factory, exactly as before.
+    if (!population.ModeConfigured() || !population.CreatePopulationUsesNativeTaxi())
+        return false;
+    return PopulationOfAccountId(accountId) == ai::BotPopulation::Testbot;
+}
+
+uint32 PlayerbotAIConfig::PopulationAccountCount(ai::BotPopulation value) const
+{
+    std::shared_lock<std::shared_mutex> lock(randomBotAccountMutex);
+    switch (value)
+    {
+        case ai::BotPopulation::Rndbot: return uint32(rndbotPopulationAccountIds.size());
+        case ai::BotPopulation::Testbot: return uint32(testbotPopulationAccountIds.size());
+        default: return 0;
+    }
+}
+
+std::vector<uint32> PlayerbotAIConfig::CopyRandomBotAccountIds() const
+{
+    std::shared_lock<std::shared_mutex> lock(randomBotAccountMutex);
+    return std::vector<uint32>(randomBotAccountIds.begin(), randomBotAccountIds.end());
+}
+
+void PlayerbotAIConfig::LoadPopulationAccounts()
+{
+    if (!population.IsolationEnabled() || populationAccountsLoaded)
+        return;
+    populationAccountsLoaded = true;
+
+    std::vector<std::string> prefixes = population.EffectiveLoginPrefixes();
+    auto addUnique = [&](const std::string& prefix)
+    {
+        if (!BotPopulationPolicy::IsSafePrefix(prefix))
+            return;
+        for (const std::string& existing : prefixes)
+        {
+            if (BotPopulationPolicy::EqualPrefix(existing, prefix))
+                return;
+        }
+        prefixes.push_back(prefix);
+    };
+    for (const std::string& prefix : population.preservedPrefixes)
+        addUnique(prefix);
+    addUnique(population.EffectiveCreatePrefix());
+    // A population mode also classifies the RNDBOT accounts that do not log
+    // in, so accounts and characters can be reported per population.
+    // ClassifyBotAccountLocked still admits only login prefixes to the pool.
+    if (population.ModeConfigured())
+        addUnique(population.legacyPrefix);
+
+    if (population.ModeConfigured() && !population.MayCreateTestbots())
+    {
+        sLog.outString("PLAYERBOT_POPULATION: mode %s creates no characters; %s accounts are classified but stay offline.",
+            BotPopulationPolicy::ModeName(population.mode), population.EffectiveCreatePrefix().c_str());
+    }
+    else if (!population.IsLoginAccount(population.EffectiveCreatePrefix() + "0"))
+    {
+        sLog.outError("PLAYERBOT_POPULATION: create prefix '%s' is not a login prefix. New characters will be created but not logged in.",
+            population.EffectiveCreatePrefix().c_str());
+    }
+
+    for (const std::string& prefix : prefixes)
+    {
+        if (!BotPopulationPolicy::IsSafePrefix(prefix))
+        {
+            sLog.outError("PLAYERBOT_POPULATION: ignoring unsafe account prefix '%s'", prefix.c_str());
+            continue;
+        }
+
+        // One query per prefix, not per character. The digit-boundary check
+        // below drops accidental LIKE hits such as RNDBOTX.
+        auto result = LoginDatabase.PQuery(
+            "SELECT id, username FROM account WHERE LOWER(username) LIKE LOWER('%s%%')",
+            prefix.c_str());
+        if (!result)
+            continue;
+
+        do
+        {
+            Field* fields = result->Fetch();
+            const uint32 id = fields[0].GetUInt32();
+            const std::string username = fields[1].GetCppString();
+            if (!BotPopulationPolicy::MatchesAccountPrefix(username, prefix))
+                continue;
+            NoteBotAccount(id, username);
+        }
+        while (result->NextRow());
+    }
+
+    std::shared_lock<std::shared_mutex> lock(randomBotAccountMutex);
+    sLog.outString("PLAYERBOT_POPULATION isolation=1 login_accounts=%u preserved_accounts=%u organic_accounts=%u create_prefix=%s organic=%u",
+        uint32(randomBotAccountIds.size()), uint32(preservedBotAccountIds.size()),
+        uint32(organicBotAccountIds.size()), population.EffectiveCreatePrefix().c_str(),
+        population.OrganicApplies() ? 1u : 0u);
+    if (population.ModeConfigured())
+    {
+        sLog.outString("PLAYERBOT_POPULATION_ACCOUNTS mode=%s rndbot_accounts=%u rndbot_configured=%u rndbot_login=%u testbot_accounts=%u testbot_configured=%u testbot_login=%u",
+            BotPopulationPolicy::ModeName(population.mode),
+            uint32(rndbotPopulationAccountIds.size()), population.rndbotAccountCount,
+            population.PopulationMayLogin(ai::BotPopulation::Rndbot) ? 1u : 0u,
+            uint32(testbotPopulationAccountIds.size()), population.testbotAccountCount,
+            population.PopulationMayLogin(ai::BotPopulation::Testbot) ? 1u : 0u);
+        if (population.rndbotAccountCount && rndbotPopulationAccountIds.size() != population.rndbotAccountCount)
+            sLog.outError("PLAYERBOT_POPULATION: found %u %s accounts, RndbotAccountCount is %u. Nothing is created or deleted to match.",
+                uint32(rndbotPopulationAccountIds.size()), population.legacyPrefix.c_str(), population.rndbotAccountCount);
+    }
 }
 
 bool PlayerbotAIConfig::IsFreeAltBot(uint32 guid)
@@ -1153,6 +1893,12 @@ void PlayerbotAIConfig::loadFreeAltBotAccounts()
             Field* fields = results->Fetch();
             std::string accountName = fields[0].GetString();
             uint32 accountId = fields[1].GetUInt32();
+
+            // Never treat a bot population account as a player alt. The SQL
+            // excludes only the legacy prefix; TESTBOT would otherwise qualify
+            // once that prefix is no longer the one in the NOT LIKE clause.
+            if (population.IsManagedAccount(accountName))
+                continue;
 
             if (std::find(toggleAlwaysOnlineAccounts.begin(), toggleAlwaysOnlineAccounts.end(), accountName) != toggleAlwaysOnlineAccounts.end())
                 accountToggle = true;

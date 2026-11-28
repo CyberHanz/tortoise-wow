@@ -1881,6 +1881,10 @@ void Spell::SendLoot(ObjectGuid guid, LootType loottype, LockType lockType)
                 return;
 
             case GAMEOBJECT_TYPE_CHEST:
+                if (gameObjTarget->UsesConsumableLootLifecycle() &&
+                    (!gameObjTarget->isSpawned() ||
+                        (gameObjTarget->getLootState() != GO_READY && gameObjTarget->getLootState() != GO_ACTIVATED)))
+                    return;
                 gameObjTarget->Use(m_casterUnit);
                 // Don't return, let loots been taken
                 break;
@@ -1931,6 +1935,9 @@ void Spell::EffectOpenLock(SpellEffectIndex eff_idx)
     // Get lockId
     if (gameObjTarget)
     {
+        if (!gameObjTarget->isSpawned())
+            return;
+
         GameObjectInfo const* goInfo = gameObjTarget->GetGOInfo();
 
         if (goInfo->CannotBeUsedUnderImmunity() && m_caster->HasFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IMMUNE))

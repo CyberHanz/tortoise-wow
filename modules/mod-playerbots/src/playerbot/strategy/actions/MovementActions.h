@@ -7,21 +7,32 @@
 #include "Movement/WaypointMovementGenerator.h"
 #include "playerbot/strategy/values/HazardsValue.h"
 #include "playerbot/strategy/values/LastMovementValue.h"
+#include <functional>
 
-// Move priorities, for code ported from mod-playerbots, which arbitrates moves
-// by them. Nothing in this tree arbitrates: MoveTo takes the move and issues
-// it. The type exists so ported call sites keep their shape, and every place
-// that drops the value says so.
-enum class MovementPriority : uint8
-{
-    MOVEMENT_IDLE   = 0,
-    MOVEMENT_NORMAL = 1,
-    MOVEMENT_COMBAT = 2,
-    MOVEMENT_FORCED = 3
-};
+// MOVEMENT_LIFECYCLE_20261001: MovementPriority is defined in
+// LastMovementValue.h (included above), because LastMovement stores it now.
+// Arbitration: a recorded, still-running move of priority P makes
+// IsWaitingForLastMove(Q) answer true for Q <= P until its bounded wait window
+// lapses or its spline finishes/is replaced. Ported priority callers (MoveTo
+// with a MovementPriority, JumpTo) are refused while waiting, as upstream.
+// Native MoveTo callers keep their old contract and are only held back by a
+// strictly higher-priority move.
 
 namespace ai
 {
+    // TEMP TD31-DIAG: which branch of ResolveMovePath produced the path.
+    // Diagnostics only; reported by the IF AH abnormal-path log in MoveTo2.
+    enum class ResolvePathOrigin : uint8
+    {
+        UNKNOWN              = 0, // not set / empty path returned (TD28)
+        EARLY_LASTPATH       = 1, // early return of lastPath (same destination)
+        REPLACED_BY_LASTPATH = 2, // fresh path replaced by lastPath (ends closer)
+        FRESH_FULLPATH       = 3, // sTravelNodeMap.getFullPath (node route)
+        FRESH_NAVMESH        = 4, // WorldPosition::getPathTo (navmesh only)
+        SYNTHETIC            = 5, // no path: single end point added
+        PARTIAL_FALLBACK     = 6  // MOVEMENT_LIFECYCLE_20261001: bounded native PathFinder leg
+    };
+
     class MovementAction : public Action
     {
     public:
@@ -30,7 +41,14 @@ namespace ai
         static bool MinimalMove(PlayerbotAI* ai);
         static bool UseTaxi(PlayerbotAI* ai, uint32 entry = 0, bool needNpc = true,
             Creature* sourceNpc = nullptr);
-        static bool UseTransport(PlayerbotAI* ai, uint32 entry, WorldPosition dockPosition, WorldPosition exitPosition, bool doTeleport);
+        static bool UseTransport(PlayerbotAI* ai, uint32 entry, WorldPosition dockPosition, WorldPosition exitPosition,
+            bool doTeleport, bool* liftBoardingFailedAtDock = nullptr);
+
+        // LEGACY_RECOVERY for an autonomous boat/zeppelin passenger without a
+        // recorded leg. Called from WaitForTransport and, independently of the
+        // action queue, from PlayerbotAI::UpdateAI.
+        enum class LegacyTransportRecovery : uint8 { NotApplicable, Waiting, Disembarked };
+        static LegacyTransportRecovery TryLegacyTransportRecovery(PlayerbotAI* ai);
     protected:
         static bool MoveOnTransport(PlayerbotAI* ai, GenericTransport* transport, bool doTeleport);
         static bool MoveOffTransport(PlayerbotAI* ai, WorldPosition exitPos, bool doTeleport);
@@ -52,7 +70,10 @@ namespace ai
         TravelPath ResolveMovePath(const WorldPosition& startPosition,
             const WorldPosition& endPosition,
             Unit* mover,
-            LastMovement& lastMove);
+            LastMovement& lastMove,
+            bool* rawPathFailed = nullptr,
+            ResolvePathOrigin* pathOrigin = nullptr,
+            route_safety::Context const* safety = nullptr);
 
         bool HandleSpecialMovement(TravelPath& path);
 
@@ -62,29 +83,37 @@ namespace ai
             float maxDist,
             bool isWalking);
 
-        void DispatchMovement(TravelPath movePath, bool generatePath, bool masterWalking);
+        // MOVEMENT_LIFECYCLE_20261001: requestEnd (the caller's destination)
+        // is recorded in LastMovement together with the launched spline end.
+        // BOT_STEEP_SLOPES_C1_20261002: false only when a pathfinding point
+        // dispatch started no spline while AiPlayerbot.ExcludeSteepSlopes is on.
+        bool DispatchMovement(TravelPath movePath, bool generatePath, bool masterWalking,
+                              const WorldPosition* requestEnd = nullptr, LastMovement* lastMoveRecord = nullptr,
+                              route_safety::Context const* safety = nullptr);
 
         Unit* GetMover(Player* bot);
 
         bool MoveTo2(const WorldPosition& endPos, bool idle = false, bool react = false, bool noPath = false, bool ignoreEnemyTargets = false);
+        bool TryDangerEscape(route_safety::Context const& safety, LastMovement& lastMove, bool respectFreeMove = false);
 
         bool MoveTo(uint32 mapId, float x, float y, float z, bool idle = false, bool react = false, bool noPath = false, bool ignoreEnemyTargets = false);
 
-        // mod-playerbots carries four more arguments on this call. Three are
-        // accepted and dropped - exact_waypoint, lessDelay and backwards have no
-        // counterpart in this generator - and the priority goes the way every
-        // other priority here goes, see MovementPriority. normal_only maps onto
-        // noPath, which is the same request: do not route, go straight.
+        // mod-playerbots carries four more arguments on this call.
+        // exact_waypoint, lessDelay and backwards have no counterpart in this
+        // generator and are dropped. normal_only maps onto noPath, which is the
+        // same request: do not route, go straight.
+        // MOVEMENT_LIFECYCLE_20261001: the priority is honoured - the move is
+        // refused while IsDuplicateMove / IsWaitingForLastMove(priority) hold,
+        // and a dispatched move is recorded with this priority.
         bool MoveTo(uint32 mapId, float x, float y, float z, bool idle, bool react,
                     bool normal_only, bool /*exact_waypoint*/,
-                    MovementPriority /*priority*/, bool /*lessDelay*/ = false,
-                    bool /*backwards*/ = false)
-        { return MoveTo(mapId, x, y, z, idle, react, normal_only); }
+                    MovementPriority priority, bool /*lessDelay*/ = false,
+                    bool /*backwards*/ = false);
 
-        // mod-playerbots refuses a move to a spot the bot was just sent to.
-        // Nothing here records that, so nothing is a duplicate. False keeps the
-        // move flowing, which is the safe direction - see IsWaitingForLastMove.
-        bool IsDuplicateMove(float /*x*/, float /*y*/, float /*z*/) const { return false; }
+        // MOVEMENT_LIFECYCLE_20261001: true while the recorded move to (x,y,z)
+        // is still in flight (its spline has not finished and was not replaced),
+        // so re-issuing it would only restart the same motion.
+        bool IsDuplicateMove(float x, float y, float z);
         bool MoveTo(Unit* target, float distance = 0.0f);
 
         // mod-playerbots spelling: jump the bot to a point. Sits on
@@ -92,23 +121,24 @@ namespace ai
         // belongs to a different action class and cannot be reached from here.
         // The mapId is accepted and ignored - a jump never leaves the map, and
         // ported callers pass it because their MoveTo takes one.
-        // The priority is dropped; see MovementPriority.
-        bool JumpTo(uint32 /*mapId*/, float x, float y, float z,
-                    MovementPriority /*priority*/ = MovementPriority::MOVEMENT_NORMAL);
+        // MOVEMENT_LIFECYCLE_20261001: gated and recorded with its priority.
+        bool JumpTo(uint32 mapId, float x, float y, float z,
+                    MovementPriority priority = MovementPriority::MOVEMENT_NORMAL);
 
-        // mod-playerbots records a wait sized to the last leg and refuses a
-        // later move whose priority is not strictly greater. This tree records
-        // no such wait - LastMovement carries no timestamp and no priority - so
-        // there is nothing to answer from and this says "not waiting".
-        //
-        // False is the safe answer, not merely the convenient one. The failure
-        // it avoids is the one the porting module documents against its own
-        // upstream: a leftover wait silently refusing the NEXT leg, leaving the
-        // tank standing in the pack it just pulled. Erring the other way only
-        // means a move is reissued sooner than upstream would.
-        bool IsWaitingForLastMove(MovementPriority /*priority*/ = MovementPriority::MOVEMENT_NORMAL) const { return false; }
+        // MOVEMENT_LIFECYCLE_20261001: mod-playerbots semantics - a recorded
+        // move of priority >= the asked priority is waited for while its
+        // bounded window (travel time, capped at MaxWaitForMove) runs.
+        // Lifecycle-aware, unlike upstream: the wait ends at once when the
+        // recorded spline has finished, was interrupted or was replaced
+        // (stop, root, cast, follow, teleport, map change), so a leftover wait
+        // can no longer refuse the NEXT leg while the bot stands still - the
+        // failure the porting module documents against its upstream.
+        bool IsWaitingForLastMove(MovementPriority priority = MovementPriority::MOVEMENT_NORMAL);
         bool MoveNear(WorldObject* target, float distance = sPlayerbotAIConfig.contactDistance);
+        bool MoveNear(WorldObject* target, float distance, WorldPosition& contact,
+            std::function<bool(WorldPosition const&)> const& acceptContact);
         float GetFollowAngle();
+        bool CanFollow();
         bool Follow(Unit* target, float distance = 0);
         bool Follow(Unit* target, float distance, float angle);
         float MoveDelay(float distance);
@@ -136,6 +166,21 @@ namespace ai
         // Used when this action is executed as a reaction
         bool ShouldReactionInterruptCast() const override { return true; }
         bool ShouldReactionInterruptMovement() const override { return true; }
+
+        // MOVEMENT_LIFECYCLE_20261001 helpers. The *Cached forms take the
+        // already fetched LastMovement so one MoveTo pays one context lookup.
+        bool IsWaitingForLastMoveCached(LastMovement& lastMove, MovementPriority priority, uint32 nowMs);
+        bool IsDuplicateMoveCached(LastMovement& lastMove, float x, float y, float z);
+        // The recorded move is still what the bot's MoveSpline is executing.
+        bool IsLifecycleMoveInFlight(LastMovement& lastMove);
+        // Keep a valid running non-combat move toward the same destination.
+        bool TryContinueRunningMove(LastMovement& lastMove, const WorldPosition& endPos, bool idle, bool react);
+        // Bounded native-PathFinder leg toward endPos; empty when not valid.
+        TravelPath ResolvePartialFallbackPath(const WorldPosition& startPos, const WorldPosition& endPos);
+        bool playerDirectedMovement = false; // Set by the action issuing the request.
+
+        // Priority recorded by DispatchMovement for the move being issued.
+        MovementPriority requestPriority = MovementPriority::MOVEMENT_IDLE; // IDLE = native caller
 
     private:
         bool IsValidPosition(const WorldPosition& position, const WorldPosition& visibleFromPosition);

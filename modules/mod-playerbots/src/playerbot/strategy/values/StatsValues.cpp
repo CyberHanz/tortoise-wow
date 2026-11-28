@@ -1,7 +1,7 @@
 
 #include "playerbot/playerbot.h"
-#include <memory>
 #include "StatsValues.h"
+#include "CharacterDatabaseCache.h"
 
 #include "playerbot/ServerFacade.h"
 #include "playerbot/strategy/actions/CheckMountStateAction.h"
@@ -26,33 +26,18 @@ bool IsDeadValue::Calculate()
 
 bool PetIsDeadValue::Calculate()
 {
-    if (bot->GetPet())
-        petDbCached = false;
+    if (Pet* pet = bot->GetPet())
+        return sServerFacade.GetDeathState(pet) != ALIVE;
 
-#ifdef MANGOSBOT_ZERO
-#ifdef MANGOS
-    PetDatabaseStatus status = Pet::GetStatusFromDB(bot);
-    if (status == PET_DB_DEAD)
-#endif
-#endif
-    if (!bot->GetPet())
-    {
-        uint32 const now = WorldTimer::getMSTime();
-        if (!petDbCached || WorldTimer::getMSTimeDiff(lastPetDbCheckMs, now) >= 30000)
-        {
-            uint32 ownerid = bot->GetGUIDLow();
-            auto result = CharacterDatabase.PQuery("SELECT id FROM character_pet WHERE owner = '%u' LIMIT 1", ownerid);
-            std::unique_ptr<QueryResult> result_guard(result);
-            hasStoredPet = result != nullptr;
-            lastPetDbCheckMs = now;
-            petDbCached = true;
-        }
-        return hasStoredPet;
-    }
-    if (bot->GetPetGuid() && !bot->GetPet())
-        return true;
+    // A summon field without a pet object is not a corpse Revive Pet can target.
+    if (bot->GetPetGuid())
+        return false;
 
-    return bot->GetPet() && sServerFacade.GetDeathState(bot->GetPet()) != ALIVE;
+    // Same lookup Call Pet uses: current slot, or any non-stable slot including
+    // PET_SAVE_NOT_IN_SLOT (100). A stored pet with health is dismissed, not dead.
+    // curhealth == 0 is the condition LoadPetFromDB turns into JUST_DIED.
+    CharacterPetCache const* stored = sCharacterDatabaseCache.GetCharacterPetByOwner(bot->GetGUIDLow());
+    return stored && stored->curhealth == 0;
 }
 
 bool PetIsHappyValue::Calculate()

@@ -24,6 +24,7 @@
 #include "DBCEnums.h"
 #include "DBCStores.h"
 #include "GridMap.h"
+#include "SwimTerrainGuard.h"
 #include "VMapFactory.h"
 #include "MoveMap.h"
 #include "World.h"
@@ -1069,6 +1070,21 @@ GridMapLiquidStatus TerrainInfo::getLiquidStatus(float x, float y, float z, uint
         }
     }
     return result;
+}
+
+// ALL_BOTS_GENERIC_FIX_SCOPE_20261115_A2_CORRECTION
+float TerrainInfo::GetSwimGuardGround(float x, float y, float z) const
+{
+    float const adtGround = GetHeightStatic(x, y, 0.0f, false);
+    if (adtGround - z > SwimTerrainGuard::kTolerance)
+    {
+        // GridMap liquid rejects points this far below its own floor. Only
+        // native WMO liquid can accept the sample here.
+        GridMapLiquidStatus const status = getLiquidStatus(x, y, z, MAP_ALL_LIQUIDS);
+        if (status & (LIQUID_MAP_IN_WATER | LIQUID_MAP_UNDER_WATER | LIQUID_MAP_WATER_WALK))
+            return z;
+    }
+    return adtGround;
 }
 
 #define JUMP_HEIGHT 0.6f

@@ -26,7 +26,8 @@ public:
     PlayerbotHolder* GetPlayerbotHolder() { return playerbotHolder; }
 };
 
-PlayerLoginInfo::PlayerLoginInfo(const uint32 account, const uint32 guid, const uint8 race, const uint8 cls, const uint32 level, const bool isNew, const WorldPosition& position, const uint32 guildId) : account(account), guid(guid), race(race), cls(cls), level(level), isNew(isNew), position(position), guildId(guildId) {}
+PlayerLoginInfo::PlayerLoginInfo(const uint32 account, const uint32 guid, const uint8 race, const uint8 cls, const uint32 level, const bool isNew, const WorldPosition& position, const uint32 guildId) : account(account), guid(guid), race(race), cls(cls), level(level), isNew(isNew), position(position), guildId(guildId),
+    population(sPlayerbotAIConfig.population.ModeConfigured() ? uint8(sPlayerbotAIConfig.PopulationOfAccountId(account)) : 0) {}
 
 PlayerLoginInfo::PlayerLoginInfo(Player* player) : PlayerLoginInfo(player->GetSession()->GetAccountId(), player->GetDbGuid(), player->getRace(), player->getClass(), player->GetLevel(), player->GetTotalPlayedTime() == 0, player, player->GetGuildId()) {};
 
@@ -214,6 +215,7 @@ void PlayerLoginInfo::FillLoginSpace(LoginSpace& space, FillStep step) const
     space.totalSpace--;
     space.classRaceBucket[cls][race]--;
     space.levelBucket[GetLevel()]--;
+    space.populationBucket[population]--;
 };
 
 void PlayerLoginInfo::EmptyLoginSpace(LoginSpace& space, FillStep step) const
@@ -227,6 +229,7 @@ void PlayerLoginInfo::EmptyLoginSpace(LoginSpace& space, FillStep step) const
     space.totalSpace++;
     space.classRaceBucket[cls][race]++;
     space.levelBucket[GetLevel()]++;
+    space.populationBucket[population]++;
 };
 
 void PlayerLoginInfo::SetQueue(bool isWanted, LoginSpace& space)
@@ -418,23 +421,34 @@ BotPool PlayerBotLoginMgr::LoadBotsFromDb()
 {
     BotPool botPool;
     std::set<uint32> accounts;
-    std::string prefixString = sPlayerbotAIConfig.randomBotAccountPrefix + "%";
-    auto result = LoginDatabase.PQuery("SELECT id FROM account where UPPER(username) like UPPER('%s')", prefixString.c_str());
-    if (!result)
+    if (sPlayerbotAIConfig.PopulationIsolationEnabled())
     {
-        return botPool;
+        // The startup loader already selected the login prefixes. Do not run a
+        // second LIKE that could see a preserved prefix.
+        for (uint32 accountId : sPlayerbotAIConfig.CopyRandomBotAccountIds())
+            accounts.insert(accountId);
+    }
+    else
+    {
+        std::string prefixString = sPlayerbotAIConfig.randomBotAccountPrefix + "%";
+        auto loginAccounts = LoginDatabase.PQuery("SELECT id FROM account where UPPER(username) like UPPER('%s')", prefixString.c_str());
+        if (!loginAccounts)
+            return botPool;
+
+        do
+        {
+            Field* fields = loginAccounts->Fetch();
+            uint32 accountId = fields[0].GetUInt32();
+            accounts.insert(accountId);
+        } while (loginAccounts->NextRow());
     }
 
-    do
-    {
-    Field* fields = result->Fetch();
-    uint32 accountId = fields[0].GetUInt32();
-    accounts.insert(accountId);
-    } while (result->NextRow());
+    if (accounts.empty())
+        return botPool;
 
     sLog.outDebug("PlayerbotLoginMgr: %d accounts found.", uint32(accounts.size()));
 
-    result = CharacterDatabase.PQuery("SELECT account, guid, race, class, level, online, totaltime, map, position_x, position_y, position_z, orientation, (SELECT guildid FROM guild_member m WHERE m.guid = c.guid) guildId FROM characters c");
+    auto result = CharacterDatabase.PQuery("SELECT account, guid, race, class, level, online, totaltime, map, position_x, position_y, position_z, orientation, (SELECT guildid FROM guild_member m WHERE m.guid = c.guid) guildId FROM characters c");
          
     if (!result)
     {
@@ -550,6 +564,11 @@ LoginCriteria PlayerBotLoginMgr::GetLoginCriteria(const uint8 attempt)
     std::vector<std::string> attemptCriteria = GetVariableLoginCriteria(attempt);
     configCriteria.insert(configCriteria.end(), attemptCriteria.begin(), attemptCriteria.end());
 
+    // AiPlayerbot.PopulationMode: the population share is not optional, so
+    // it does not depend on the LoginCriteria lists.
+    if (sPlayerbotAIConfig.population.ModeConfigured())
+        ADD_CRITERIA(POPULATION, space.populationBucket[info.GetPopulation()] <= 0);
+
     for (auto& criterion : configCriteria)
     {
         if (criterion == "maxbots")
@@ -613,6 +632,10 @@ void PlayerBotLoginMgr::FillLoginSpace(BotPool* pool, LoginSpace& space, FillSte
         }
     }
 
+    for (uint8 population = 0; population < 3; ++population)
+        space.populationBucket[population] = int32(sPlayerbotAIConfig.population.OnlineQuota(
+            static_cast<ai::BotPopulation>(population), GetMaxOnlineBotCount()));
+
     for (auto& [guid, botInfo] : *pool)
     {
         botInfo.FillLoginSpace(space, step);
@@ -631,6 +654,7 @@ bool PlayerBotLoginMgr::CriteriaStillValid(const LoginCriterionFailType oldFailT
     case LoginCriterionFailType::SPARE_ROOM:
     case LoginCriterionFailType::CLASSRACE:
     case LoginCriterionFailType::LEVEL:
+    case LoginCriterionFailType::POPULATION:
         return false;
     };
 

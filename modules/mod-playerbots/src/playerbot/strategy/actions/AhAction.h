@@ -31,6 +31,7 @@ namespace ai
     {
     public:
         AhBidAction(PlayerbotAI* ai) : AhAction(ai, "ah bid") {}
+        bool Execute(Event& event) override;
 
 #ifdef GenerateBotHelp
         virtual std::string GetHelpName() { return "ah bid"; } //Must equal iternal name

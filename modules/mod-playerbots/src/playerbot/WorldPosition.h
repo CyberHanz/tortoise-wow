@@ -254,6 +254,9 @@ namespace ai
         void CalculatePassengerOffset(GenericTransport* transport);
 
         static float GetTransporFloorOffset(uint32 entry);
+        // UC_ELEVATOR_FIX_20261104: false for a transport game object nobody can stand
+        // on (an elevator door that moves with the car). Unknown entry: true.
+        static bool IsPassengerTransport(uint32 entry);
         void SetTranpotHeightToFloor(uint32 entry) { coord_z += GetTransporFloorOffset(entry); }
         bool isOnTransport(GenericTransport* transport);
         bool SetOnTransport(GenericTransport* transport, int32 startHeight = 10, int32 endHeight = -1);
@@ -318,12 +321,19 @@ namespace ai
         std::vector<G3D::Vector3> toPointsArray(const std::vector<WorldPosition>& path) const;
 
         //Pathfinding
-        std::vector<WorldPosition> getPathStepFrom(const WorldPosition& startPos, std::unique_ptr<PathFinder>& pathfinder, const Unit* bot, bool forceNormalPath = false) const;
+        // SPIRIT_HEALER_PATH_CRASH_FIX_20261115: callers supply a constructed
+        // finder, without transferring ownership.
+        std::vector<WorldPosition> getPathStepFrom(const WorldPosition& startPos, PathFinder& pathfinder, const Unit* bot, bool forceNormalPath = false) const;
         std::vector<WorldPosition> getPathStepFrom(const WorldPosition& startPos, const Unit* bot, bool forceNormalPath = false) const;
         std::vector<WorldPosition> getPathFromPath(const std::vector<WorldPosition>& startPath, const Unit* bot, const uint8 maxAttempt = 40) const;
         std::vector<WorldPosition> getPathFrom(const WorldPosition& startPos, const Unit* bot) { return getPathFromPath({ startPos }, bot); };
         std::vector<WorldPosition> getPathTo(WorldPosition endPos, const Unit* bot) const { return endPos.getPathFrom(*this, bot); }
         bool isPathTo(const std::vector<WorldPosition>& path, float const maxDistance = 0, float const maxZDistance = 2.0f) const;
+        // Underwater end. Appends this position when the path already reached
+        // the water column and the dive is short. Model collision and line of
+        // sight are tested to a point 3 yards before the end, so the target's
+        // own volume is not a wall. No quest id is involved.
+        bool extendPathUnderWater(std::vector<WorldPosition>& path, Unit const* unit) const;
         bool cropPathTo(std::vector<WorldPosition>& path, const float maxDistance = 0) const;
         bool canPathTo(const WorldPosition& endPos, const Unit* bot) const { return endPos.isPathTo(getPathTo(endPos, bot)); }
 

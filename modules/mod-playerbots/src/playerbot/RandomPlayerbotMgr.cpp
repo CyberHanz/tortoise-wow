@@ -1,6 +1,8 @@
 // See PlayerbotMgr.cpp: botpch.h supplied <regex>, and the module build has
 // no precompiled header.
 #include <regex>
+#include <cstdlib>
+#include <memory>
 #include "DetailedWorkDiagnostics.h"
 #include "WorkSlice.h"
 #include "PopulationSpatialIndex.h"
@@ -9,7 +11,10 @@
 
 #include "playerbot/playerbot.h"
 #include "playerbot/PlayerbotAIConfig.h"
+#include "playerbot/RandomPlayerbotFactory.h"
 #include "playerbot/PlayerbotFactory.h"
+#include "playerbot/QuestGatherDiag.h"
+#include "playerbot/QuestLevelingDiag.h"
 #include "playerbot/PerformanceMonitor.h"
 #include "strategy/values/LastMovementValue.h"
 #include "AccountMgr.h"
@@ -34,6 +39,7 @@
 #include "Guild/GuildMgr.h"
 #include "World/WorldState.h"
 #include "PlayerbotLoginMgr.h"
+#include "playerbot/LiveExporter.h"
 #include "ExecutionWatch.h"
 #include "ArchitectureDiagnostics.h"
 #include "Util.h"
@@ -668,6 +674,9 @@ void RandomPlayerbotMgr::UpdateAIInternal(uint32 elapsed, bool minimal)
     if (!sPlayerbotAIConfig.randomBotAutologin || !sPlayerbotAIConfig.enabled)
         return;
 
+    // One relaxed time check on the manager thread. Map threads only add.
+    QuestGatherDiag::Flush();
+
     PruneEventCacheSlice();
 
     if (!playersLevel)
@@ -743,6 +752,64 @@ void RandomPlayerbotMgr::UpdateAIInternal(uint32 elapsed, bool minimal)
                 PlayerbotAI::ConsumeTransitionRequests(), PlayerbotAI::ConsumeDiscardedTransitionWork());
     }
 
+    // PLAYERBOT_POPULATION_ONLINE: online bots per population against the
+    // current target, at AiPlayerbot.PopulationLogInterval.
+    static uint32 lastPopulationLog = 0;
+    if (sPlayerbotAIConfig.population.ModeConfigured() && sPlayerbotAIConfig.populationLogInterval &&
+        (!lastPopulationLog ||
+         WorldTimer::getMSTimeDiff(lastPopulationLog, telemetryNow) >= sPlayerbotAIConfig.populationLogInterval))
+    {
+        lastPopulationLog = telemetryNow;
+        uint32 online[3] = { 0, 0, 0 };
+        uint32 pinned = 0, level1 = 0;
+        ForEachPlayerbot([&](Player* bot)
+        {
+            if (!bot || !bot->GetSession())
+                return;
+            if (IsPinnedBot(bot->GetGUIDLow()))
+            {
+                ++pinned;
+                return;
+            }
+            ai::BotPopulation const population = sPlayerbotAIConfig.PopulationOfAccountId(bot->GetSession()->GetAccountId());
+            ++online[uint8(population)];
+            if (population == ai::BotPopulation::Testbot && bot->GetLevel() == 1)
+                ++level1;
+        });
+        uint32 const target = GetEventValue(0, "bot_count");
+        BotPopulationPolicy const& population = sPlayerbotAIConfig.population;
+        sLog.outString("PLAYERBOT_POPULATION_ONLINE mode=%s target=%u total=%u rndbot=%u rndbot_quota=%u testbot=%u testbot_quota=%u testbot_level1=%u pinned=%u other=%u",
+            BotPopulationPolicy::ModeName(population.mode), target, GetPlayerbotsAmount(),
+            online[uint8(ai::BotPopulation::Rndbot)], population.OnlineQuota(ai::BotPopulation::Rndbot, target),
+            online[uint8(ai::BotPopulation::Testbot)], population.OnlineQuota(ai::BotPopulation::Testbot, target),
+            level1, pinned, online[uint8(ai::BotPopulation::None)]);
+    }
+
+    // Live TESTBOT exporter (AiPlayerbot.LiveExportInterval/LiveExportPath).
+    // Same loop and population test as PLAYERBOT_POPULATION_ONLINE above. One
+    // snapshot is spread over LiveExporter::kSlices consecutive calls by guid;
+    // this code only copies values. JSON and file I/O run on the exporter's
+    // writer thread. See LiveExporter.h for the threading contract.
+    if (sPlayerbotAIConfig.liveExportInterval && !sPlayerbotAIConfig.liveExportPath.empty())
+    {
+        ai::LiveExporter& exporter = ai::LiveExporter::Instance();
+        uint32 slice = 0;
+        if (exporter.BeginTick(telemetryNow, sPlayerbotAIConfig.liveExportInterval, sPlayerbotAIConfig.liveExportPath, slice))
+        {
+            ForEachPlayerbot([&](Player* bot)
+            {
+                if (!bot || !bot->GetSession())
+                    return;
+                if (bot->GetGUIDLow() % ai::LiveExporter::kSlices != slice)
+                    return;
+                if (sPlayerbotAIConfig.PopulationOfAccountId(bot->GetSession()->GetAccountId()) != ai::BotPopulation::Testbot)
+                    return;
+                exporter.Capture(bot, IsPinnedBot(bot->GetGUIDLow()));
+            });
+            exporter.EndTick();
+        }
+    }
+
     if (sPlayerbotAIConfig.asyncBotLogin)
     {
         DetailedWork::Scope loginWork(DetailedWork::LoginManager);
@@ -767,14 +834,18 @@ void RandomPlayerbotMgr::UpdateAIInternal(uint32 elapsed, bool minimal)
 
     uint32 onlineBotCount = GetPlayerbotsAmount();
 
+    UpdateTestbotWaves();
+
     // The original manager only stopped admitting bots when a target was
     // lowered; it did not actively converge an already-online population. Drain
     // the surplus in the same bounded batches used for admission. Prefer free
     // bots so a bot currently helping a real player is not torn out from under
     // them. The next manager passes continue until the requested target is met.
-    if (onlineBotCount > maxAllowedBotCount)
+    // Logs out up to `excess` free bots (bounded per pass) for which `matches`
+    // is true. Shared by the total-target drain, the per-population drain and
+    // the TESTBOT wave drain below.
+    auto drainWhere = [&](uint32 excess, std::function<bool(Player*)> const& matches) -> uint32
     {
-        uint32 excess = onlineBotCount - maxAllowedBotCount;
         uint32 logoutBudget = std::max<uint32>(1, sPlayerbotAIConfig.randomBotsMaxLoginsPerInterval);
         logoutBudget = std::min(logoutBudget, excess);
 
@@ -783,6 +854,9 @@ void RandomPlayerbotMgr::UpdateAIInternal(uint32 elapsed, bool minimal)
         ForEachPlayerbot([&](Player* bot)
         {
             if (!bot || logoutCandidates.size() >= logoutBudget || IsPinnedBot(bot->GetGUIDLow()))
+                return;
+
+            if (!matches(bot))
                 return;
 
             PlayerbotAI* ai = GetBotAI(bot);
@@ -797,14 +871,109 @@ void RandomPlayerbotMgr::UpdateAIInternal(uint32 elapsed, bool minimal)
             currentBots.remove(guid);
             LogoutPlayerBot(guid);
         }
+        return uint32(logoutCandidates.size());
+    };
+    // Any bot when the population is None.
+    auto drainBots = [&](uint32 excess, ai::BotPopulation population) -> uint32
+    {
+        return drainWhere(excess, [&](Player* bot)
+        {
+            return population == ai::BotPopulation::None || (bot->GetSession() &&
+                sPlayerbotAIConfig.PopulationOfAccountId(bot->GetSession()->GetAccountId()) == population);
+        });
+    };
 
-        if (!logoutCandidates.empty())
+    // One logout batch for the whole pass, and never more than the surplus
+    // above bot_count (online plus logins already in flight). Wave outsiders
+    // take that surplus first. The cap drain then uses what is left, including
+    // while outsiders are still online. A second batch in the same pass would
+    // step under the limit and the login loop would fill it straight back.
+    uint32 const logoutBatch = std::max<uint32>(1, sPlayerbotAIConfig.randomBotsMaxLoginsPerInterval);
+    auto surplusAboveCap = [&]() -> uint32
+    {
+        uint32 const held = onlineBotCount + GetPendingBotLoginCount();
+        return held > maxAllowedBotCount ? held - maxAllowedBotCount : 0;
+    };
+    uint32 logoutLeft = std::min(logoutBatch, surplusAboveCap());
+
+    // TestbotWave: TESTBOTs outside the released waves (for example the
+    // population that was online before the scheduler was enabled) log out in
+    // the same bounded batches. They are not deleted or reset. This runs
+    // before the cap drain so the surplus comes out of those bots: an RNDBOT,
+    // a released TESTBOT or a bot with a real player master is not logged out
+    // to make room for one.
+    if (TestbotWaveActive() && testbotWaveIneligibleOnline && logoutLeft)
+    {
+        uint32 const removed = drainWhere(logoutLeft, [&](Player* bot)
+        {
+            WorldSession* session = bot->GetSession();
+            if (!session || session->isLogingOut() || IsTestbotWaveEligible(bot->GetGUIDLow()))
+                return false;
+            return sPlayerbotAIConfig.PopulationOfAccountId(session->GetAccountId()) == ai::BotPopulation::Testbot;
+        });
+        testbotWaveIneligibleOnline -= std::min(removed, testbotWaveIneligibleOnline);
+        logoutLeft -= std::min(logoutLeft, removed);
+        if (removed)
+        {
+            onlineBotCount = GetPlayerbotsAmount();
+            sLog.outString("PLAYERBOT_TESTBOT_WAVE_DRAIN removed=%u remaining=%u released=%u/%u",
+                removed, testbotWaveIneligibleOnline, testbotWaveReleased, testbotWaveLayout.waveCount);
+        }
+    }
+
+    // bot_count stays the hard online limit while unreleased TESTBOTs are
+    // still logged in. Bots with a real player master are excluded by drainWhere.
+    uint32 const scaleSurplus = std::min(logoutLeft, surplusAboveCap());
+    if (scaleSurplus)
+    {
+        uint32 const removed = drainBots(scaleSurplus, ai::BotPopulation::None);
+
+        if (removed)
         {
             onlineBotCount = GetPlayerbotsAmount();
             sLog.outString("PLAYERBOT_POPULATION_SCALE_DOWN removed=%u online=%u target=%u remaining_surplus=%u",
-                uint32(logoutCandidates.size()), onlineBotCount, maxAllowedBotCount,
+                removed, onlineBotCount, maxAllowedBotCount,
                 onlineBotCount > maxAllowedBotCount ? onlineBotCount - maxAllowedBotCount : 0);
         }
+    }
+
+    // MIX: a lowered PopulationRndbotPercent or bot_count can leave one
+    // population above its share. Drain it the same way, in bounded batches.
+    // Checked every 10 s, not every manager pass: one account lookup per
+    // online bot.
+    static time_t lastPopulationDrain = 0;
+    if (sPlayerbotAIConfig.population.mode == ai::PopulationMode::Mix &&
+        time(nullptr) >= lastPopulationDrain + 10)
+    {
+        lastPopulationDrain = time(nullptr);
+        uint32 online[3] = { 0, 0, 0 };
+        ForEachPlayerbot([&](Player* bot)
+        {
+            if (bot && bot->GetSession() && !IsPinnedBot(bot->GetGUIDLow()))
+                ++online[uint8(sPlayerbotAIConfig.PopulationOfAccountId(bot->GetSession()->GetAccountId()))];
+        });
+
+        for (ai::BotPopulation population : { ai::BotPopulation::Rndbot, ai::BotPopulation::Testbot })
+        {
+            // Only while the total is still above bot_count. Logging a
+            // population out at the cap would make the login loop fill the
+            // same slots again on this pass.
+            uint32 const room = surplusAboveCap();
+            if (!room)
+                continue;
+            uint32 const excess = sPlayerbotAIConfig.population.QuotaExcess(population, online[uint8(population)], maxAllowedBotCount);
+            if (!excess)
+                continue;
+            uint32 const removed = drainBots(std::min(excess, room), population);
+            if (removed)
+            {
+                onlineBotCount = GetPlayerbotsAmount();
+                sLog.outString("PLAYERBOT_POPULATION_SCALE_DOWN population=%s removed=%u online=%u quota=%u",
+                    BotPopulationPolicy::PopulationName(population), removed, online[uint8(population)] - removed,
+                    sPlayerbotAIConfig.population.OnlineQuota(population, maxAllowedBotCount));
+            }
+        }
+        onlineBotCount = GetPlayerbotsAmount();
     }
 
     std::list<uint32> availableBots = GetBots();
@@ -818,7 +987,13 @@ void RandomPlayerbotMgr::UpdateAIInternal(uint32 elapsed, bool minimal)
     if (time(nullptr) > (EventTimeSyncTimer + 30))
         SaveCurTime();
 
-    if (availableBotCount < maxAllowedBotCount && !sWorld.IsShutdowning())
+    // TestbotWave lowers the fill target to what the released waves and the
+    // login ramp allow, so AddRandomBots does not rescan every account for
+    // bots it may not add. A pass that adds nothing backs off for 10 s.
+    bool const testbotWaveActive = TestbotWaveActive();
+    uint32 const admissionTarget = testbotWaveActive ?
+        TestbotWaveAdmissionTarget(maxAllowedBotCount) : maxAllowedBotCount;
+    if (availableBotCount < admissionTarget && !sWorld.IsShutdowning())
     {
         bool logInAllowed = true;
         if (sPlayerbotAIConfig.randomBotLoginWithPlayer)
@@ -826,12 +1001,21 @@ void RandomPlayerbotMgr::UpdateAIInternal(uint32 elapsed, bool minimal)
             logInAllowed = !players.empty();
         }
 
-        if (logInAllowed)
-        {
+        if (logInAllowed && !testbotWaveActive)
             AddRandomBots();
-            EnsurePinnedBotsOnline();
+        else if (logInAllowed && time(nullptr) >= testbotWaveAddBackoffUntil)
+        {
+            size_t const before = currentBots.size();
+            AddRandomBots();
+            if (currentBots.size() == before)
+                testbotWaveAddBackoffUntil = time(nullptr) + 10;
         }
     }
+
+    // A full random population used to skip this. Pinned characters are a
+    // handful of explicit GUIDs, so this stays cheap at the cap too.
+    if (!sWorld.IsShutdowning())
+        EnsurePinnedBotsOnline();
 
     if (sPlayerbotAIConfig.syncLevelWithPlayers && players.size())
     {
@@ -989,6 +1173,425 @@ uint32 RandomPlayerbotMgr::BackgroundLoginBudget(uint32 requested)
     // Steady per-bot cache expiry already runs on map owners; do not walk and
     // mutate every bot's AI cache from the global login manager under pressure.
     return soft && memoryAdmissionMb >= soft && requested ? std::max<uint32>(1, requested / 2) : requested;
+}
+
+// AiPlayerbot.TestbotWave*. Decisions live in TestbotWaveSchedule.h. Wave rows
+// use ai_playerbot_random_bots: event 'testbot_wave' per character and
+// 'testbot_wave_released' on bot 0. That table has no unique key on
+// (owner, bot, event), so values are read with MIN/MAX and a character's wave
+// is only written when it has none.
+static uint32 const TESTBOT_WAVE_FOREVER = 0x7FFFFFFF;
+
+bool RandomPlayerbotMgr::IsTestbotWaveEligible(uint32 guid) const
+{
+    auto member = testbotWaveMembers.find(guid);
+    return member != testbotWaveMembers.end() &&
+        ai::TestbotWaveSchedule::IsReleased(member->second.wave, testbotWaveReleased);
+}
+
+bool RandomPlayerbotMgr::TestbotWaveRejectsLogin(uint32 guid)
+{
+    if (!TestbotWaveActive() || IsPinnedBot(guid) || IsExternallyManaged(guid))
+        return false;
+    uint32 const accountId = sObjectMgr.GetPlayerAccountIdByGUID(ObjectGuid(HIGHGUID_PLAYER, guid));
+    if (sPlayerbotAIConfig.PopulationOfAccountId(accountId) != ai::BotPopulation::Testbot)
+        return false;
+    return !IsTestbotWaveEligible(guid);
+}
+
+void RandomPlayerbotMgr::NoteTestbotWaveLevel(uint32 guid, uint32 level)
+{
+    auto found = testbotWaveMembers.find(guid);
+    if (found == testbotWaveMembers.end())
+        return;
+    TestbotWaveMember& member = found->second;
+    if (member.reached || member.wave >= testbotWaveReached.size())
+        return;
+    if (!ai::TestbotWaveSchedule::CountsTowardRelease(level, testbotWaveLayout.releaseLevel))
+        return;
+    member.reached = true;
+    ++testbotWaveReached[member.wave];
+}
+
+// Saved levels of TESTBOTs that are not in the world. The online walk never
+// sees them. One read, no writes, and a character is counted at most once.
+void RandomPlayerbotMgr::RefreshTestbotWaveOfflineLevels()
+{
+    bool anyShort = false;
+    for (uint32 wave = 1; wave <= testbotWaveLayout.waveCount && wave < testbotWaveReached.size(); ++wave)
+    {
+        uint32 const members = wave < testbotWaveMembersPerWave.size() ? testbotWaveMembersPerWave[wave] : 0;
+        if (testbotWaveReached[wave] < members)
+        {
+            anyShort = true;
+            break;
+        }
+    }
+    if (!anyShort)
+        return;
+
+    std::unique_ptr<QueryResult> result(CharacterDatabase.PQuery(
+        "SELECT c.guid, c.level FROM characters c "
+        "INNER JOIN ai_playerbot_random_bots w ON w.bot = c.guid AND w.owner = 0 AND w.event = 'testbot_wave' "
+        "WHERE c.level >= %u",
+        testbotWaveLayout.releaseLevel));
+    if (!result)
+        return;
+    do
+    {
+        Field* fields = result->Fetch();
+        NoteTestbotWaveLevel(fields[0].GetUInt32(), fields[1].GetUInt32());
+    } while (result->NextRow());
+}
+
+// TESTBOT share of the online target, limited by the login ramp. The RNDBOT
+// share (MIX) and pinned characters keep their room.
+uint32 RandomPlayerbotMgr::TestbotWaveAdmissionTarget(uint32 botCount)
+{
+    if (!m_pinnedBotsResolved)
+        ResolvePinnedBots();
+    uint32 const testbotQuota = sPlayerbotAIConfig.population.OnlineQuota(ai::BotPopulation::Testbot, botCount);
+    uint32 const rndbotRoom = botCount > testbotQuota ? botCount - testbotQuota : 0;
+    // Pinned characters are logged in on their own and count toward
+    // MaxRandomBots. Filling those slots here would put them over the cap
+    // once EnsurePinnedBotsOnline runs.
+    uint32 const pinned = uint32(m_pinnedBots.size());
+    uint32 const room = botCount > pinned ? botCount - pinned : 0;
+    uint32 const testbotRoom = std::min(testbotQuota, testbotWaveRamp.ceiling);
+    return uint32(std::min<uint64>(room, uint64(rndbotRoom) + testbotRoom));
+}
+
+void RandomPlayerbotMgr::RebuildTestbotWaveEligibility()
+{
+    testbotWaveEligiblePerAccount.clear();
+    testbotWaveCap = 0;
+    for (auto const& [guid, member] : testbotWaveMembers)
+    {
+        if (!ai::TestbotWaveSchedule::IsReleased(member.wave, testbotWaveReleased))
+            continue;
+        ++testbotWaveEligiblePerAccount[member.account];
+        ++testbotWaveCap;
+    }
+}
+
+// One transaction: wave numbers that changed, and every testbot_wave_released
+// row. No character, quest, item or name row is written. A failed commit
+// leaves the database as it was.
+bool RandomPlayerbotMgr::CommitTestbotWaveMigration(ai::TestbotWaveSchedule::Migration const& migration, bool hasReleasedRow)
+{
+    if (CharacterDatabase.InTransaction())
+    {
+        sLog.outError("PLAYERBOT_TESTBOT_WAVE_MIGRATE aborted: a character-database transaction is already open");
+        return false;
+    }
+    if (!CharacterDatabase.BeginTransaction())
+    {
+        sLog.outError("PLAYERBOT_TESTBOT_WAVE_MIGRATE aborted: BeginTransaction failed");
+        return false;
+    }
+
+    std::unordered_map<uint32, std::vector<uint32>> guidsByWave;
+    for (auto const& change : migration.changed)
+        guidsByWave[change.second].push_back(change.first);
+
+    for (auto const& entry : guidsByWave)
+    {
+        std::vector<uint32> const& ids = entry.second;
+        for (size_t begin = 0; begin < ids.size(); begin += 250)
+        {
+            size_t const end = std::min(ids.size(), begin + 250);
+            std::ostringstream sql;
+            sql << "UPDATE ai_playerbot_random_bots SET `value` = " << entry.first
+                << " WHERE owner = 0 AND event = 'testbot_wave' AND bot IN (";
+            for (size_t i = begin; i < end; ++i)
+                sql << (i == begin ? "" : ",") << ids[i];
+            sql << ")";
+            CharacterDatabase.Execute(sql.str().c_str());
+        }
+    }
+
+    if (hasReleasedRow)
+    {
+        std::ostringstream sql;
+        sql << "UPDATE ai_playerbot_random_bots SET `value` = " << migration.newFrontier
+            << " WHERE owner = 0 AND bot = 0 AND event = 'testbot_wave_released'";
+        CharacterDatabase.Execute(sql.str().c_str());
+    }
+    else
+    {
+        uint32 const now = uint32(time(nullptr));
+        std::ostringstream sql;
+        sql << "INSERT INTO ai_playerbot_random_bots (owner, bot, `time`, validIn, event, `value`, `data`) VALUES (0,0,"
+            << now << "," << TESTBOT_WAVE_FOREVER << ",'testbot_wave_released'," << migration.newFrontier << ",NULL)";
+        CharacterDatabase.Execute(sql.str().c_str());
+    }
+
+    if (!CharacterDatabase.CommitTransactionDirect())
+    {
+        sLog.outError("PLAYERBOT_TESTBOT_WAVE_MIGRATE commit failed");
+        return false;
+    }
+    return true;
+}
+
+// Once per server run, on the first manager pass with the scheduler enabled:
+// three reads and, the first time only, the wave rows for every character.
+void RandomPlayerbotMgr::LoadTestbotWaves()
+{
+    testbotWaveLoaded = true;
+    testbotWaveLayout = sPlayerbotAIConfig.testbotWave;
+    testbotWaveMembers.clear();
+    if (!m_pinnedBotsResolved)
+        ResolvePinnedBots();
+
+    std::unordered_set<uint32> testbotAccounts;
+    for (uint32 accountId : sPlayerbotAIConfig.CopyRandomBotAccountIds())
+    {
+        if (sPlayerbotAIConfig.PopulationOfAccountId(accountId) == ai::BotPopulation::Testbot)
+            testbotAccounts.insert(accountId);
+    }
+
+    std::vector<uint32> guids;
+    std::unordered_map<uint32, std::pair<uint32, uint32>> characters;
+    std::unique_ptr<QueryResult> result(CharacterDatabase.Query("SELECT guid, account, level FROM characters"));
+    if (result)
+    {
+        do
+        {
+            Field* fields = result->Fetch();
+            uint32 const guid = fields[0].GetUInt32();
+            uint32 const account = fields[1].GetUInt32();
+            if (!testbotAccounts.count(account) || IsPinnedBot(guid))
+                continue;
+            guids.push_back(guid);
+            characters[guid] = { account, fields[2].GetUInt32() };
+        } while (result->NextRow());
+    }
+
+    std::unordered_map<uint32, uint32> stored;
+    result.reset(CharacterDatabase.Query(
+        "SELECT bot, MIN(`value`) FROM ai_playerbot_random_bots WHERE owner = 0 AND event = 'testbot_wave' GROUP BY bot"));
+    if (result)
+    {
+        do
+        {
+            Field* fields = result->Fetch();
+            stored[fields[0].GetUInt32()] = fields[1].GetUInt32();
+        } while (result->NextRow());
+    }
+
+    uint32 storedReleased = 0;
+    bool hasReleasedRow = false;
+    // No unique key on (owner, bot, event). The highest released row is the
+    // stored frontier. An old testbot_wave_baseline row is not read and is
+    // not deleted. Migration rewrites every released row, so MAX cannot keep
+    // a value from before the repack.
+    result.reset(CharacterDatabase.Query(
+        "SELECT COUNT(*), MAX(`value`) FROM ai_playerbot_random_bots WHERE owner = 0 AND bot = 0 AND event = 'testbot_wave_released'"));
+    if (result)
+    {
+        Field* fields = result->Fetch();
+        hasReleasedRow = fields[0].GetUInt32() > 0;
+        if (hasReleasedRow && !fields[1].IsNULL())
+            storedReleased = fields[1].GetUInt32();
+    }
+    result.reset();
+
+    std::vector<ai::TestbotWaveSchedule::StoredMember> storedMembers;
+    storedMembers.reserve(stored.size());
+    for (auto const& entry : stored)
+    {
+        auto character = characters.find(entry.first);
+        if (character == characters.end())
+            continue;
+        ai::TestbotWaveSchedule::StoredMember member;
+        member.guid = entry.first;
+        member.wave = entry.second;
+        member.level = character->second.second;
+        storedMembers.push_back(member);
+    }
+    ai::TestbotWaveSchedule::Migration migration = ai::TestbotWaveSchedule::Plan(
+        storedMembers, storedReleased, testbotWaveLayout);
+    bool migrated = false;
+    if (!migration.needed)
+    {
+        sLog.outString("PLAYERBOT_TESTBOT_WAVE_MIGRATE layout matches count=%u size=%u frontier=%u",
+            testbotWaveLayout.waveCount, testbotWaveLayout.waveSize, storedReleased);
+    }
+    else
+    {
+        sLog.outString("PLAYERBOT_TESTBOT_WAVE_MIGRATE old_frontier=%u new_frontier=%u new_count=%u new_size=%u overflow=%u changed=%u",
+            migration.oldFrontier, migration.newFrontier, testbotWaveLayout.waveCount, testbotWaveLayout.waveSize,
+            migration.overflow, uint32(migration.changed.size()));
+        for (uint32 wave = 1; wave < migration.oldCounts.size(); ++wave)
+        {
+            if (!migration.oldCounts[wave])
+                continue;
+            sLog.outString("PLAYERBOT_TESTBOT_WAVE_MIGRATE old wave=%u members=%u", wave, migration.oldCounts[wave]);
+        }
+        for (uint32 wave = 1; wave <= testbotWaveLayout.waveCount; ++wave)
+        {
+            sLog.outString("PLAYERBOT_TESTBOT_WAVE_MIGRATE new wave=%u members=%u reached_level_%u=%u",
+                wave, migration.newCounts[wave], testbotWaveLayout.releaseLevel, migration.newReached[wave]);
+        }
+        if (CommitTestbotWaveMigration(migration, hasReleasedRow))
+        {
+            for (auto const& change : migration.changed)
+                stored[change.first] = change.second;
+            migrated = true;
+        }
+        else
+            sLog.outError("PLAYERBOT_TESTBOT_WAVE_MIGRATE failed; the stored waves and frontier are unchanged");
+    }
+
+    ai::TestbotWaveAssignment assignment = ai::TestbotWaveSchedule::Assign(guids, stored, testbotWaveLayout);
+
+    // Bounded statements, queued on the character database worker.
+    uint32 const now = uint32(time(nullptr));
+    for (size_t begin = 0; begin < assignment.added.size(); begin += 250)
+    {
+        std::ostringstream sql;
+        sql << "INSERT INTO ai_playerbot_random_bots (owner, bot, `time`, validIn, event, `value`, `data`) VALUES ";
+        size_t const end = std::min(assignment.added.size(), begin + 250);
+        for (size_t i = begin; i < end; ++i)
+        {
+            sql << (i == begin ? "" : ",") << "(0," << assignment.added[i].first << "," << now << ","
+                << TESTBOT_WAVE_FOREVER << ",'testbot_wave'," << assignment.added[i].second << ",NULL)";
+        }
+        CharacterDatabase.Execute(sql.str().c_str());
+    }
+
+    testbotWaveReached.assign(size_t(testbotWaveLayout.waveCount) + 1, 0);
+    testbotWaveMembersPerWave = assignment.membersPerWave;
+    for (auto const& [guid, wave] : assignment.waveOf)
+    {
+        TestbotWaveMember member;
+        member.account = characters[guid].first;
+        member.wave = wave;
+        member.reached = false;
+        testbotWaveMembers.emplace(guid, member);
+        // characters.level covers bots that are offline at startup.
+        NoteTestbotWaveLevel(guid, characters[guid].second);
+    }
+
+    // No migration: restore the stored frontier and do not walk levels.
+    // A migration already stored the stable frontier in the same transaction.
+    // The load tick still does not open another wave.
+    if (migrated)
+        testbotWaveReleased = migration.newFrontier;
+    else
+    {
+        testbotWaveReleased = ai::TestbotWaveSchedule::RestoredReleased(storedReleased, testbotWaveLayout);
+        if (testbotWaveReleased != storedReleased)
+            SetEventValue(0, "testbot_wave_released", testbotWaveReleased, TESTBOT_WAVE_FOREVER);
+    }
+    RebuildTestbotWaveEligibility();
+    testbotWaveRamp = ai::TestbotWaveRamp();
+
+    sLog.outString("PLAYERBOT_TESTBOT_WAVE_LOAD characters=%u stored=%u new=%u unassigned=%u released=%u/%u stored_released=%u cap=%u migrated=%u",
+        uint32(guids.size()), uint32(assignment.waveOf.size() - assignment.added.size()), uint32(assignment.added.size()),
+        assignment.unassigned, testbotWaveReleased, testbotWaveLayout.waveCount,
+        migrated ? migration.newFrontier : storedReleased, testbotWaveCap, migrated ? 1u : 0u);
+    for (uint32 wave = 1; wave <= testbotWaveLayout.waveCount; ++wave)
+        sLog.outString("PLAYERBOT_TESTBOT_WAVE_LOAD wave=%u members=%u reached_level_%u=%u released=%u",
+            wave, testbotWaveMembersPerWave[wave], testbotWaveLayout.releaseLevel, testbotWaveReached[wave],
+            wave <= testbotWaveReleased ? 1u : 0u);
+    if (assignment.unassigned)
+        sLog.outError("PLAYERBOT_TESTBOT_WAVE: %u TESTBOT characters do not fit in %u waves of %u and will not be logged in.",
+            assignment.unassigned, testbotWaveLayout.waveCount, testbotWaveLayout.waveSize);
+}
+
+// Every manager pass: ramp arithmetic. Every 5 s: saved levels of offline
+// members, then one walk over the online bots for the admitted count,
+// drainable TESTBOTs outside the released waves and live levels not saved yet.
+void RandomPlayerbotMgr::UpdateTestbotWaves()
+{
+    if (!sPlayerbotAIConfig.testbotWave.enabled)
+        return;
+    bool const justLoaded = !testbotWaveLoaded;
+    if (justLoaded)
+        LoadTestbotWaves();
+
+    uint32 const now = WorldTimer::getMSTime();
+    uint32 const elapsed = testbotWaveLastAdvanceMs ? WorldTimer::getMSTimeDiff(testbotWaveLastAdvanceMs, now) : 0;
+    testbotWaveLastAdvanceMs = now;
+
+    if (!testbotWaveLastCountMs || WorldTimer::getMSTimeDiff(testbotWaveLastCountMs, now) >= 5000)
+    {
+        testbotWaveLastCountMs = now;
+        // Load already counted characters.level, including offline bots.
+        if (!justLoaded)
+            RefreshTestbotWaveOfflineLevels();
+        uint32 admitted = 0, drainable = 0;
+        ForEachPlayerbot([&](Player* bot)
+        {
+            if (!bot || !bot->GetSession())
+                return;
+            uint32 const guid = bot->GetGUIDLow();
+            auto found = testbotWaveMembers.find(guid);
+            if (found != testbotWaveMembers.end())
+            {
+                TestbotWaveMember& member = found->second;
+                NoteTestbotWaveLevel(guid, bot->GetLevel());
+                if (ai::TestbotWaveSchedule::IsReleased(member.wave, testbotWaveReleased))
+                {
+                    ++admitted;
+                    return;
+                }
+            }
+            else if (IsPinnedBot(guid) ||
+                sPlayerbotAIConfig.PopulationOfAccountId(bot->GetSession()->GetAccountId()) != ai::BotPopulation::Testbot)
+                return;
+
+            // Same exemption as the drain: a bot with a real player stays.
+            PlayerbotAI* ai = GetBotAI(bot);
+            if (ai && !ai->HasActivePlayerMaster())
+                ++drainable;
+        });
+        testbotWaveAdmitted = admitted + GetPendingBotLoginCount();
+        testbotWaveIneligibleOnline = drainable;
+
+        // Not on the activation pass: levels loaded with the schedule must not
+        // open the next wave in the same tick. One wave per check after that,
+        // from the frontier wave alone (offline members included).
+        if (!justLoaded && testbotWaveReleased < testbotWaveReached.size())
+        {
+            uint32 const frontier = testbotWaveReleased;
+            uint32 const released = ai::TestbotWaveSchedule::ReleasedFrontier(
+                frontier, testbotWaveMembersPerWave, testbotWaveReached, testbotWaveLayout);
+            if (released != frontier)
+            {
+                uint32 const frontierMembers = frontier < testbotWaveMembersPerWave.size() ?
+                    testbotWaveMembersPerWave[frontier] : 0;
+                sLog.outString("PLAYERBOT_TESTBOT_WAVE_RELEASE wave=%u frontier=%u frontier_members=%u frontier_reached_level_%u=%u release_percent=%u",
+                    released, frontier, frontierMembers, testbotWaveLayout.releaseLevel,
+                    testbotWaveReached[frontier], testbotWaveLayout.releasePercent);
+                testbotWaveReleased = released;
+                SetEventValue(0, "testbot_wave_released", released, TESTBOT_WAVE_FOREVER);
+                RebuildTestbotWaveEligibility();
+            }
+        }
+    }
+
+    // bot_count is the hard online limit. The released roster can be larger;
+    // the ramp must not keep admitting up to that roster.
+    uint32 const onlineTarget = GetEventValue(0, "bot_count");
+    uint32 const testbotQuota = sPlayerbotAIConfig.population.OnlineQuota(ai::BotPopulation::Testbot, onlineTarget);
+    uint32 const rampCap = std::min(testbotWaveCap, testbotQuota);
+    testbotWaveRamp.Advance(elapsed, testbotWaveAdmitted, rampCap, testbotWaveLayout.loginsPerMinute);
+
+    if (sPlayerbotAIConfig.populationLogInterval &&
+        (!testbotWaveLastLogMs || WorldTimer::getMSTimeDiff(testbotWaveLastLogMs, now) >= sPlayerbotAIConfig.populationLogInterval))
+    {
+        testbotWaveLastLogMs = now;
+        uint32 const last = testbotWaveReleased;
+        uint32 const lastMembers = last < testbotWaveMembersPerWave.size() ? testbotWaveMembersPerWave[last] : 0;
+        uint32 const lastReached = last < testbotWaveReached.size() ? testbotWaveReached[last] : 0;
+        sLog.outString("PLAYERBOT_TESTBOT_WAVE released=%u/%u cap=%u ceiling=%u admitted=%u drainable_outside=%u frontier_members=%u frontier_reached_level_%u=%u release_percent=%u",
+            last, testbotWaveLayout.waveCount, testbotWaveCap, testbotWaveRamp.ceiling, testbotWaveAdmitted,
+            testbotWaveIneligibleOnline, lastMembers, testbotWaveLayout.releaseLevel,
+            lastReached, testbotWaveLayout.releasePercent);
+    }
 }
 
 void RandomPlayerbotMgr::ScaleBotActivity()
@@ -1321,7 +1924,9 @@ bool RandomPlayerbotMgr::GetNamedLocation(std::string const& name, WorldLocation
 uint32 RandomPlayerbotMgr::AddRandomBots()
 {
     uint32 maxAllowedBotCount = GetEventValue(0, "bot_count");    
-    uint32 currentAllowedBotCount = maxAllowedBotCount;
+    bool const testbotWaveActive = TestbotWaveActive();
+    uint32 currentAllowedBotCount = testbotWaveActive ?
+        TestbotWaveAdmissionTarget(maxAllowedBotCount) : maxAllowedBotCount;
 
     uint32 maxLevel = sWorld.getConfig(CONFIG_UINT32_MAX_PLAYER_LEVEL);
     float currentAvgLevel = 0, wantedAvgLevel = 0, randomAvgLevel = 0;
@@ -1370,9 +1975,39 @@ uint32 RandomPlayerbotMgr::AddRandomBots()
     // Counts every row this loop looks at, by level band and by the reason it
     // was skipped, so the answer comes from one startup instead of another guess.
     uint32 botProbe[7][7] = {};
-#define BOTPROBE(b, r) do { botProbe[(b)][(r)]++; } while (0)
+#define BOTPROBE(b, r) do { botProbe[(b)][(r)]++; } while (0)      
 
-        currentAllowedBotCount = currentAllowedBotCount*2;      
+        // AiPlayerbot.PopulationMode: online share per population (MIX uses
+        // PopulationRndbotPercent). Pinned characters are outside the quota.
+        bool const populationQuota = sPlayerbotAIConfig.population.ModeConfigured();
+        uint32 populationOnline[3] = { 0, 0, 0 };
+        // TestbotWave: released members per account already in currentBots.
+        // An account whose released members are all taken is skipped before
+        // its character query.
+        std::unordered_map<uint32, uint32> testbotWaveTaken;
+        uint32 testbotQueuedEligible = 0;
+        if (populationQuota)
+        {
+            for (uint32 guid : currentBots)
+            {
+                if (IsPinnedBot(guid))
+                    continue;
+                ++populationOnline[uint8(sPlayerbotAIConfig.PopulationOfAccountId(
+                    sObjectMgr.GetPlayerAccountIdByGUID(ObjectGuid(HIGHGUID_PLAYER, guid))))];
+                if (testbotWaveActive && IsTestbotWaveEligible(guid))
+                {
+                    ++testbotWaveTaken[testbotWaveMembers[guid].account];
+                    ++testbotQueuedEligible;
+                }
+            }
+        }
+        // Released members already selected, and logins already in flight.
+        // Unreleased characters in currentBots do not use this room.
+        uint32 testbotBatchAdmitted = std::max(testbotWaveAdmitted, testbotQueuedEligible);
+        auto testbotWaveSlotFree = [&]()
+        {
+            return testbotBatchAdmitted < testbotWaveRamp.ceiling;
+        };
 
         bool enoughBotsForCriteria = true;
 
@@ -1412,6 +2047,24 @@ uint32 RandomPlayerbotMgr::AddRandomBots()
             for (std::vector<uint32>::iterator i = accountOrder.begin(); i != accountOrder.end(); i++)
             {
                 uint32 accountId = *i;
+
+                ai::BotPopulation const accountPopulation = populationQuota ?
+                    sPlayerbotAIConfig.PopulationOfAccountId(accountId) : ai::BotPopulation::None;
+                if (populationQuota && !sPlayerbotAIConfig.population.QuotaAllowsLogin(
+                        accountPopulation, populationOnline[uint8(accountPopulation)], maxAllowedBotCount))
+                    continue;
+
+                if (testbotWaveActive && accountPopulation == ai::BotPopulation::Testbot)
+                {
+                    if (!testbotWaveSlotFree())
+                        continue;
+                    auto eligible = testbotWaveEligiblePerAccount.find(accountId);
+                    if (eligible == testbotWaveEligiblePerAccount.end())
+                        continue;
+                    auto taken = testbotWaveTaken.find(accountId);
+                    if (taken != testbotWaveTaken.end() && taken->second >= eligible->second)
+                        continue;
+                }
 
                 std::unique_ptr<QueryResult> result;
 
@@ -1498,10 +2151,38 @@ uint32 RandomPlayerbotMgr::AddRandomBots()
                         continue;
                     }
 
+                    if (populationQuota && !sPlayerbotAIConfig.population.QuotaAllowsLogin(
+                            accountPopulation, populationOnline[uint8(accountPopulation)], maxAllowedBotCount))
+                    {
+                        BOTPROBE(band, 5);
+                        break;
+                    }
+
+                    if (testbotWaveActive && accountPopulation == ai::BotPopulation::Testbot)
+                    {
+                        auto waveMember = testbotWaveMembers.find(guid);
+                        uint32 const wave = waveMember == testbotWaveMembers.end() ? 0u : waveMember->second.wave;
+                        // AdmitBatch: a closed wave is skipped and does not take a
+                        // slot. A full ramp stops this account.
+                        if (!ai::TestbotWaveSchedule::MayStartLogin(
+                                wave, testbotWaveReleased, testbotBatchAdmitted, testbotWaveRamp.ceiling))
+                        {
+                            BOTPROBE(band, 5);
+                            if (!ai::TestbotWaveSchedule::IsReleased(wave, testbotWaveReleased))
+                                continue;
+                            break;
+                        }
+                        ++testbotWaveTaken[accountId];
+                    }
+
                     BOTPROBE(band, 6);
                     SetEventValue(guid, "add", 1, urand(sPlayerbotAIConfig.minRandomBotInWorldTime, sPlayerbotAIConfig.maxRandomBotInWorldTime));
                     SetEventValue(guid, "logout", 0, 0);
                     currentBots.push_back(guid);
+                    if (populationQuota)
+                        ++populationOnline[uint8(accountPopulation)];
+                    if (testbotWaveActive && accountPopulation == ai::BotPopulation::Testbot)
+                        ++testbotBatchAdmitted;
 
                     if(!noCriteria)
                         classRaceAllowed[cls][race]--;
@@ -1586,15 +2267,32 @@ uint32 RandomPlayerbotMgr::AddRandomBots()
             }
         }
 
-        if (currentAllowedBotCount)
-            currentAllowedBotCount = std::max(int64(GetEventValue(0, "bot_count")) - int64(currentBots.size()), int64(0));
-
-        if(currentAllowedBotCount && sPlayerbotAIConfig.randomBotAutoCreate && !sPlayerbotAIConfig.useFixedClassRaceCounts)
+        // Account shortage is the configured login pool against the online
+        // target, not the bots this pass has not admitted yet. The old test
+        // divided that leftover by 9 with integer division, so a gap of 1..8
+        // logged "Need 0 more" on every manager pass while the accounts
+        // already held the target.
+        if (sPlayerbotAIConfig.randomBotAutoCreate && !sPlayerbotAIConfig.useFixedClassRaceCounts)
+        {
 #ifdef MANGOSBOT_TWO
-            sLog.outError("Not enough random bot accounts available. Need %d more!!", (uint32)ceil(currentAllowedBotCount / 10));
+            uint32 const charsPerAccount = 10;
 #else
-            sLog.outError("Not enough random bot accounts available. Need %d more!!", (uint32)ceil(currentAllowedBotCount / 9));
+            uint32 const charsPerAccount = 9;
 #endif
+            uint64 const accountSlots = uint64(sPlayerbotAIConfig.randomBotAccounts.size()) * charsPerAccount;
+            uint32 needAccounts = 0;
+            if (accountSlots < maxAllowedBotCount)
+                needAccounts = uint32((uint64(maxAllowedBotCount) - accountSlots + charsPerAccount - 1) / charsPerAccount);
+
+            static uint32 loggedAccountNeed = 0;
+            if (needAccounts == 0)
+                loggedAccountNeed = 0;
+            else if (needAccounts != loggedAccountNeed)
+            {
+                sLog.outError("Not enough random bot accounts available. Need %u more!!", needAccounts);
+                loggedAccountNeed = needAccounts;
+            }
+        }
       
     }
 
@@ -2376,6 +3074,13 @@ void RandomPlayerbotMgr::ResolvePinnedBots()
 {
     m_pinnedBotsResolved = true;
 
+    for (uint32 guid : sPlayerbotAIConfig.population.pinnedGuids)
+    {
+        m_pinnedBots.insert(guid);
+        sLog.outString("PinnedBotGuids: guid %u will stay online and will not be relocated", guid);
+    }
+    const bool guidListAuthoritative = !sPlayerbotAIConfig.population.pinnedGuids.empty();
+
     for (const std::string& name : sPlayerbotAIConfig.pinnedBotNames)
     {
         std::string escaped = name;
@@ -2389,6 +3094,12 @@ void RandomPlayerbotMgr::ResolvePinnedBots()
         }
 
         uint32 guid = result->Fetch()[0].GetUInt32();
+        if (guidListAuthoritative && !sPlayerbotAIConfig.population.IsPinnedGuid(guid))
+        {
+            sLog.outError("PinnedBots: '%s' resolved to guid %u, which is not in PinnedBotGuids. Not pinning that character.",
+                name.c_str(), guid);
+            continue;
+        }
         m_pinnedBots.insert(guid);
         sLog.outString("PinnedBots: '%s' (guid %u) will stay online and will not be relocated", name.c_str(), guid);
     }
@@ -2424,6 +3135,27 @@ void RandomPlayerbotMgr::ScheduleTeleport(uint32 bot, uint32 time)
     SetEventValue(bot, "teleport", 1, time);
 }
 
+// RandomBotPersistentLocation: drop the periodic change_strategy/teleport
+// events of an initialized bot once per server run (DB rows and cache), with
+// one diagnostic line. Afterwards ProcessBot never evaluates them for this bot
+// again, so nothing is rescheduled or logged per period. Returns true only on
+// the call that did the cleanup.
+bool RandomPlayerbotMgr::RetireRelocationEvents(Player* player)
+{
+    uint32 const bot = player->GetGUIDLow();
+    {
+        std::lock_guard<std::mutex> guard(m_relocationRetiredMutex);
+        if (!m_relocationRetired.insert(bot).second)
+            return false;
+    }
+
+    SetEventValue(bot, "change_strategy", 0, 0);
+    SetEventValue(bot, "teleport", 0, 0);
+    Log::Instance().out(LOG_BOT_DIAG, "[Relocate] bot=%s guid=%u level=%u map=%u zone=%u events=change_strategy,teleport retired=persistent",
+        player->GetName(), bot, player->GetLevel(), player->GetMapId(), player->GetZoneId());
+    return true;
+}
+
 void RandomPlayerbotMgr::ScheduleChangeStrategy(uint32 bot, uint32 time)
 {
     if (!time)
@@ -2446,9 +3178,16 @@ bool RandomPlayerbotMgr::AddRandomBot(uint32 bot)
 
     if (!sPlayerbotAIConfig.IsInRandomAccountList(accountId))
     {
-        SC_LOG("AddRandomBot guid=%u — NOT in random account list, FAIL", bot);
-        sLog.outError("Bot #%d login fail: Not random bot!", bot);
-        return false;
+        // Login this GUID only. Do not call AddRandomBotAccount: that would
+        // pull every character on the account into the random pool.
+        if (!accountId || !IsPinnedBot(bot))
+        {
+            SC_LOG("AddRandomBot guid=%u — NOT in random account list, FAIL", bot);
+            sLog.outError("Bot #%d login fail: Not random bot!", bot);
+            return false;
+        }
+        SC_LOG("AddRandomBot guid=%u — pinned exception, account %u stays out of the pool", bot, accountId);
+        sLog.outString("PinnedBots: logging in guid %u without adding account %u to the random pool", bot, accountId);
     }
 
     uint32 loginEv = GetEventValue(bot, "login");
@@ -2531,6 +3270,10 @@ bool RandomPlayerbotMgr::ProcessBot(uint32 bot)
     else if(!botsAllowedInWorld)                                               // Logout if all players logged out
         isValid = false;
 
+    // Pinned characters stay online when the random population logs out.
+    if (IsPinnedBot(bot))
+        isValid = true;
+
     //Log out bot
     if (!isValid)
     {
@@ -2577,8 +3320,41 @@ bool RandomPlayerbotMgr::ProcessBot(uint32 bot)
         if (!botsAllowedInWorld || !BackgroundLoginBudget(1))
             return false;
 
+        // A closed wave must not finish a login that this batch already
+        // marked, and it must not consume a slot in the batch.
+        if (TestbotWaveRejectsLogin(bot))
+        {
+            currentBots.remove(bot);
+            SetEventValue(bot, "add", 0, 0);
+            if (GetEventValue(bot, "login"))
+                SetEventValue(bot, "login", 0, 0);
+            return false;
+        }
+
         if (HasPendingBotLogin(bot) || GetEventValue(bot, "login"))
             return true;
+
+        if (sPlayerbotAIConfig.PopulationIsolationEnabled())
+        {
+            const uint32 accountId = sObjectMgr.GetPlayerAccountIdByGUID(ObjectGuid(HIGHGUID_PLAYER, bot));
+            if (!IsPinnedBot(bot) && !sPlayerbotAIConfig.IsInRandomAccountList(accountId))
+            {
+                currentBots.remove(bot);
+                return false;
+            }
+        }
+
+        // Released TESTBOTs wait until the login ramp has a slot. The batch
+        // stops at that ceiling (TestbotWaveSchedule::MayStartLogin).
+        if (IsTestbotWaveEligible(bot))
+        {
+            auto member = testbotWaveMembers.find(bot);
+            uint32 const wave = member == testbotWaveMembers.end() ? 0u : member->second.wave;
+            if (!ai::TestbotWaveSchedule::MayStartLogin(
+                    wave, testbotWaveReleased, testbotWaveAdmitted, testbotWaveRamp.ceiling))
+                return false;
+            ++testbotWaveAdmitted;
+        }
 
         // Finite retry marker even when holder initialization fails before a
         // callback exists. In-flight holders are tracked separately above.
@@ -2654,6 +3430,13 @@ bool RandomPlayerbotMgr::ProcessBot(Player* player)
     if (!player || !player->IsInWorld() || player->IsBeingTeleported() || player->GetSession()->isLogingOut())
         return false;
 
+    // OMaNGOS production fix, adapted for our random-bot manager:
+    // never relocate a dead/ghost bot. Its dead-state AI owns corpse run,
+    // reclaim and spirit-healer recovery. Moving the ghost independently
+    // from its corpse can make recovery impossible.
+    if (sServerFacade.UnitIsDead(player))
+        return false;
+
     uint32 bot = player->GetGUIDLow();
 
     if (player->InBattleGround())
@@ -2679,7 +3462,8 @@ bool RandomPlayerbotMgr::ProcessBot(Player* player)
         // Randomize() reassigns level/spec - never call it when levels are pinned
         // (DisableRandomLevels=1). Falls through to the changeStrategy/teleport checks
         // below so idle bots still get RandomTeleportForLevel()'s zone relocation.
-        if (!sPlayerbotAIConfig.disableRandomLevels && !randomize)
+        if (!sPlayerbotAIConfig.disableRandomLevels && !randomize &&
+            player->GetSession() && sPlayerbotAIConfig.AllowsRandomizeOrRelevel(player->GetSession()->GetAccountId(), bot))
         {
             bool randomiser = true;
             if (player->GetGuildId())
@@ -2705,8 +3489,21 @@ bool RandomPlayerbotMgr::ProcessBot(Player* player)
         // which for a pinned bot means being pulled out of the quest chain it is
         // being watched through. Nothing else about it differs from any other
         // random bot.
-        if (IsPinnedBot(bot))
+        if (IsPinnedBot(bot) ||
+            (player->GetSession() && !sPlayerbotAIConfig.AllowsArtificialProgress(player->GetSession()->GetAccountId(), bot)))
             return false;
+
+        // RandomBotPersistentLocation: once the factory has set a character
+        // up, the periodic relocation events below never apply to it again
+        // (change_strategy picks a random grind spot or inn - possibly another
+        // continent - and "teleport" a random grind spot). Its own travel,
+        // quest, grind, hearthstone, death and taxi/transport logic decides
+        // where it goes. The two events are retired, not rescheduled:
+        // rescheduling kept them due forever and re-fired the skip for every
+        // bot on every period. First-time setup (InstaRandomize on first
+        // login) still places a new bot.
+        if (sPlayerbotAIConfig.randomBotPersistentLocation && IsFactoryInitialized(player))
+            return RetireRelocationEvents(player);
 
         uint32 changeStrategy = GetEventValue(bot, "change_strategy");
         if (!changeStrategy)
@@ -2730,7 +3527,7 @@ bool RandomPlayerbotMgr::ProcessBot(Player* player)
             if (sPlayerbotAIConfig.enableRandomTeleports)
             {
                 sLog.outDetail("Bot #%d %s:%d <%s>: sent to grind", bot, player->GetTeam() == ALLIANCE ? "A" : "H", player->GetLevel(), player->GetName());
-                RandomTeleportForLevel(player, true);
+                RandomTeleportForLevel(player, true, "teleport_event");
                 ScheduleTeleport(bot);
             }
             else
@@ -2746,26 +3543,47 @@ bool RandomPlayerbotMgr::ProcessBot(Player* player)
 
 void RandomPlayerbotMgr::Revive(Player* player)
 {
-    uint32 bot = player->GetGUIDLow();
+    if (!player)
+        return;
 
-    //sLog.outString("Bot %d revived", bot);
+    uint32 bot = player->GetGUIDLow();
+    bool const wasCorpse = sServerFacade.GetDeathState(player) == CORPSE;
+
     SetEventValue(bot, "dead", 0, 0);
     SetEventValue(bot, "revive", 0, 0);
 
-    if (sServerFacade.GetDeathState(player) == CORPSE)
+    // This function is reached by the explicit rndbot "revive" command.
+    // Administrative resurrection is intentional here; normal autonomous
+    // death recovery never comes through this path.
+    if (sServerFacade.UnitIsDead(player))
     {
-        RandomTeleport(player);
+        player->ResurrectPlayer(1.0f);
+        player->SpawnCorpseBones();
+
+        if (PlayerbotAI* ai = GetBotAI(player))
+            ai->ResetStrategies();
     }
+
+    // Administrative resurrection above stays. The relocation is the
+    // artificial teleport, so a preserved or organic bot is left where it is.
+    if (player->GetSession() && !sPlayerbotAIConfig.AllowsArtificialProgress(player->GetSession()->GetAccountId(), bot))
+        return;
+
+    // Preserve the command's previous relocation semantics, but now without
+    // depending on Refresh() to perform a hidden resurrection.
+    if (wasCorpse)
+        RandomTeleport(player, "manual_revive_corpse");
     else
-    {
-        RandomTeleportForLevel(player, false);
-    }
+        RandomTeleportForLevel(player, false, "manual_revive");
 }
 
-void RandomPlayerbotMgr::RandomTeleport(Player* bot, std::vector<WorldLocation>& locs, bool hearth, bool activeOnly)
+void RandomPlayerbotMgr::RandomTeleport(Player* bot, std::vector<WorldLocation>& locs, bool hearth, bool activeOnly, char const* reason)
 {
-    if (!bot || !GetBotAI(bot) || locs.empty() || pendingTeleportGuids.count(bot->GetGUIDLow()))
+    if (!bot || !GetBotAI(bot) || locs.empty() ||
+        pendingTeleportGuids.count(bot->GetGUIDLow()) ||
+        sServerFacade.UnitIsDead(bot))
         return;
+
     TeleportPlan plan;
     plan.guid = bot->GetGUIDLow();
     plan.map = bot->GetMapId();
@@ -2776,6 +3594,7 @@ void RandomPlayerbotMgr::RandomTeleport(Player* bot, std::vector<WorldLocation>&
     plan.source = &locs;
     plan.hearth = hearth;
     plan.activeOnly = activeOnly;
+    plan.reason = reason ? reason : "random";
     pendingTeleportGuids.insert(plan.guid);
     teleportPlans.push_back(std::move(plan));
 }
@@ -2787,9 +3606,39 @@ void RandomPlayerbotMgr::UpdateTeleportPlans()
     // slice. Only the front request owns candidate arrays (bounded memory).
     WorkSlice slice(TurtleDiagnostics::Micros(), 8192, 2000);
     size_t completed = 0;
-    while (!teleportPlans.empty() && completed < 16)
+    size_t deferred = 0;
+    while (!teleportPlans.empty() && completed < 16 && deferred < teleportPlans.size())
     {
         auto& plan = teleportPlans.front();
+
+        // A plan commits with TeleportTo() for the bot and its bot group
+        // members, which drops any of them off a boat/zeppelin mid-dock or
+        // mid-ride. Defer - never cancel - while one of them is aboard:
+        // re-snapshot map/instance/generation (a ride may cross a map) and
+        // move the plan to the back so it does not block the queue.
+        if (Player* planBot = GetPlayerBot(plan.guid))
+        {
+            bool aboard = planBot->GetTransport() != nullptr;
+            if (!aboard && planBot->GetGroup())
+                for (GroupReference* gref = planBot->GetGroup()->GetFirstMember(); gref && !aboard; gref = gref->next())
+                    if (Player* member = gref->getSource())
+                        aboard = member != planBot && member->GetTransport() && GetBotAI(member) && !IsRealPlayer(member);
+
+            if (aboard)
+            {
+                plan.map = planBot->GetMapId();
+                plan.instance = planBot->GetInstanceId();
+                if (PlayerbotAI* planAI = GetBotAI(planBot))
+                    plan.generation = planAI->GetTransitionGeneration();
+
+                TeleportPlan waiting = std::move(plan);
+                teleportPlans.pop_front();
+                teleportPlans.push_back(std::move(waiting));
+                ++deferred;
+                continue;
+            }
+        }
+
         if (!AdvanceTeleportPlan(plan, slice))
             break;
         pendingTeleportGuids.erase(plan.guid);
@@ -2815,7 +3664,8 @@ bool RandomPlayerbotMgr::AdvanceTeleportPlan(TeleportPlan& plan, WorkSlice& slic
         bot->GetMapId() != plan.map || bot->GetInstanceId() != plan.instance ||
         bot->GetLevel() != plan.level || bot->getRace() != plan.race ||
         bot->IsBeingTeleported() || bot->InBattleGround() ||
-        bot->InBattleGroundQueue() || bot->IsInCombat() || bot->GetLevel() < 5 ||
+        bot->InBattleGroundQueue() || bot->IsInCombat() ||
+        sServerFacade.UnitIsDead(bot) || bot->GetLevel() < 5 ||
         (bot->GetGroup() && !bot->GetGroup()->IsLeader(bot->GetObjectGuid())) ||
         (bot->IsTaxiFlying() && GetBotAI(bot)->HasPlayerNearby()))
         return true;
@@ -3075,7 +3925,18 @@ bool RandomPlayerbotMgr::AdvanceTeleportPlan(TeleportPlan& plan, WorkSlice& slic
             if (hearth && !hostileHome)
                 bot->SetHomebindToLocation(loc, area->ID);
 
+            // The teleport plan may have spent multiple ticks in the queue.
+            // Never commit relocation if the bot died in the meantime.
+            if (sServerFacade.UnitIsDead(bot))
+            {
+                sLog.outDetail(
+                    "[BOT DEAD] %s: cancelling queued random teleport '%s' because bot is dead",
+                    bot->GetName(), plan.reason);
+                return true;
+            }
+
             bot->GetMotionMaster()->Clear();
+            QuestLevelingDiag::LogRelocate(bot, plan.reason, loc.mapid, x, y, z, plan.hearth);
             bot->TeleportTo(loc.mapid, x, y, z, 0);
             bot->SendHeartBeat();
             GetBotAI(bot)->Reset(true);
@@ -3086,6 +3947,7 @@ bool RandomPlayerbotMgr::AdvanceTeleportPlan(TeleportPlan& plan, WorkSlice& slic
             {
                 AiObjectContext* context = GetBotAI(bot)->GetAiObjectContext();
                 TravelTarget* travelTarget = AI_VALUE(TravelTarget*, "travel target");
+                QuestLevelingDiag::TravelStatusReason why(QuestLevelingDiag::IsFocusBot(bot->GetGUIDLow()), "random_bot_mgr", "hearth_teleport_cooldown"); // TRAVEL_STEP_DIAG_20261015
                 sTravelMgr.SetNullTravelTarget(travelTarget);
                 travelTarget->SetStatus(TravelStatus::TRAVEL_STATUS_COOLDOWN);
                 travelTarget->SetExpireIn(10 * MINUTE * IN_MILLISECONDS);
@@ -3097,7 +3959,15 @@ bool RandomPlayerbotMgr::AdvanceTeleportPlan(TeleportPlan& plan, WorkSlice& slic
                 {
                     Player* member = gref->getSource();
                     PlayerbotAI* ai = member ? GetBotAI(member) : nullptr;
-                    if (ai && !IsRealPlayer(member) && bot != member)
+                    // A member whose population may not be relocated
+                    // artificially (organic TESTBOT, preserved accounts) does
+                    // not ride along on another bot's random teleport. Same
+                    // gate as RandomPlayerbotMgr::ProcessBot and Revive.
+                    if (ai && member->GetSession() &&
+                        !sPlayerbotAIConfig.AllowsArtificialProgress(member->GetSession()->GetAccountId(), member->GetGUIDLow()))
+                        continue;
+                    if (ai && !IsRealPlayer(member) && bot != member &&
+                        !sServerFacade.UnitIsDead(member))
                     {
                         if (member->IsTaxiFlying())
                             member->GetMotionMaster()->MovementExpired();
@@ -3105,6 +3975,7 @@ bool RandomPlayerbotMgr::AdvanceTeleportPlan(TeleportPlan& plan, WorkSlice& slic
                             member->SetHomebindToLocation(loc, area->ID);
 
                         member->GetMotionMaster()->Clear();
+                        QuestLevelingDiag::LogRelocate(member, plan.reason, loc.mapid, x, y, z, plan.hearth);
                         member->TeleportTo(loc.mapid, x, y, z, 0);
                         member->SendHeartBeat();
                         GetBotAI(member)->Reset(true);
@@ -3437,13 +4308,15 @@ void RandomPlayerbotMgr::PrintTeleportCache()
     }
 }
 
-void RandomPlayerbotMgr::RandomTeleportForLevel(Player* bot, bool activeOnly)
+void RandomPlayerbotMgr::RandomTeleportForLevel(Player* bot, bool activeOnly, char const* reason)
 {
-    if (bot->InBattleGround())
+    // Death recovery is owned exclusively by the dead-state AI.
+    // Never let random relocation or Refresh() interfere with a ghost.
+    if (!bot || sServerFacade.UnitIsDead(bot) || bot->InBattleGround())
         return;
 
     sLog.outDetail("Preparing location to random teleporting bot %s for level %u", bot->GetName(), bot->GetLevel());
-    RandomTeleport(bot, locsPerLevelCache[bot->GetLevel()], false, activeOnly);
+    RandomTeleport(bot, locsPerLevelCache[bot->GetLevel()], false, activeOnly, reason);
     Refresh(bot);
 
     WorldPosition botPos(bot);
@@ -3469,9 +4342,10 @@ void RandomPlayerbotMgr::RandomTeleportForLevel(Player* bot, bool activeOnly)
     }
 }
 
-void RandomPlayerbotMgr::RandomTeleport(Player* bot)
+void RandomPlayerbotMgr::RandomTeleport(Player* bot, char const* reason)
 {
-    if (bot->InBattleGround())
+    // Do not touch position or call Refresh() for dead/ghost bots.
+    if (!bot || sServerFacade.UnitIsDead(bot) || bot->InBattleGround())
         return;
 
     auto pmo = sPerformanceMonitor.start(PERF_MON_RNDBOT, "RandomTeleport");
@@ -3500,7 +4374,7 @@ void RandomPlayerbotMgr::RandomTeleport(Player* bot)
     }
     else
     {
-        RandomTeleportForLevel(bot, true);
+        RandomTeleportForLevel(bot, true, reason);
     }
 
     pmo.reset();
@@ -3510,16 +4384,55 @@ void RandomPlayerbotMgr::RandomTeleport(Player* bot)
 
 void RandomPlayerbotMgr::InstaRandomize(Player* bot)
 {
+    if (!bot || !bot->GetSession() ||
+        !sPlayerbotAIConfig.AllowsRandomizeOrRelevel(bot->GetSession()->GetAccountId(), bot->GetGUIDLow()))
+        return;
+
     sRandomPlayerbotMgr.Randomize(bot);
 
-    if(bot->GetLevel() > sWorld.getConfig(CONFIG_UINT32_START_PLAYER_LEVEL))
-        sRandomPlayerbotMgr.RandomTeleportForLevel(bot, false);
+    if(bot->GetLevel() > sWorld.getConfig(CONFIG_UINT32_START_PLAYER_LEVEL) &&
+        sPlayerbotAIConfig.AllowsArtificialProgress(bot->GetSession()->GetAccountId(), bot->GetGUIDLow()))
+        sRandomPlayerbotMgr.RandomTeleportForLevel(bot, false, "insta_randomize");
+}
+
+// "Has the factory already set this character up?" - the same test the bot
+// login path uses to decide on first-time setup (PlayerbotHolder::OnBotLogin:
+// InstaRandomize only while GetTotalPlayedTime() == 0) and the one
+// AddRandomBots uses for "was randomized" (wasRand: totaltime with
+// InstantRandomize, level > 1 without it). No new heuristic.
+bool RandomPlayerbotMgr::IsFactoryInitialized(Player* bot) const
+{
+    return sPlayerbotAIConfig.instantRandomize ? bot->GetTotalPlayedTime() != 0 : bot->GetLevel() > 1;
 }
 
 void RandomPlayerbotMgr::Randomize(Player* bot)
 {
     if (!bot || !bot->IsInWorld() || bot->IsBeingTeleported() || bot->GetSession()->isLogingOut())
         return;
+
+    if (!sPlayerbotAIConfig.AllowsRandomizeOrRelevel(bot->GetSession()->GetAccountId(), bot->GetGUIDLow()))
+        return;
+
+    // RandomBotFactoryOnce: the factory is for first-time setup only. An
+    // existing character is never run through RandomizeFirst (which re-rolls
+    // bots still at <= RandomBotStartingLevel to a new random level) or
+    // UpdateGearSpells -> PlayerbotFactory::Randomize(true) (which clears bags,
+    // replaces a slot only after the new item is equipped, re-rewards the special
+    // quests and can clamp level/XP back). Only the next "randomize" event is
+    // scheduled, exactly as the non-upgrade branch below does. Refresh(),
+    // cheats, teleports and the bot's own AI are not affected.
+    if (sPlayerbotAIConfig.randomBotFactoryOnce && IsFactoryInitialized(bot))
+    {
+        uint32 randomTime = urand(sPlayerbotAIConfig.minRandomBotRandomizeTime, sPlayerbotAIConfig.maxRandomBotRandomizeTime);
+        SetEventValue(bot->GetGUIDLow(), "randomize", 1, randomTime);
+        Log::Instance().out(LOG_BOT_DIAG, "[FactoryOnce] bot=%s guid=%u level=%u xp=%u played=%u skipped=%s next_in=%u",
+            bot->GetName(), bot->GetGUIDLow(), bot->GetLevel(), bot->GetUInt32Value(PLAYER_XP),
+            bot->GetTotalPlayedTime(),
+            bot->GetLevel() <= sPlayerbotAIConfig.randombotStartingLevel ? "RandomizeFirst"
+                : (sPlayerbotAIConfig.randomGearUpgradeEnabled ? "UpdateGearSpells" : "none"),
+            randomTime);
+        return;
+    }
 
     bool initialRandom = false;
     if (bot->GetLevel() <= sPlayerbotAIConfig.randombotStartingLevel)
@@ -3559,6 +4472,20 @@ void RandomPlayerbotMgr::Randomize(Player* bot)
 
 void RandomPlayerbotMgr::UpdateGearSpells(Player* bot)
 {
+    if (!bot)
+        return;
+
+    // Organic create population (TESTBOT): gear comes from gameplay only.
+    // One gate for every caller - Randomize, the XpGainAction level-up hook
+    // and the "upgrade" console command. Nothing is destroyed, created or
+    // scheduled. RNDBOT and every other population are unchanged.
+    if (bot->GetSession() && sPlayerbotAIConfig.IsOrganicCreateBotAccount(bot->GetSession()->GetAccountId()))
+    {
+        Log::Instance().out(LOG_BOT_DIAG, "[OrganicGear] bot=%s guid=%u level=%u skipped=UpdateGearSpells",
+            bot->GetName(), bot->GetGUIDLow(), bot->GetLevel());
+        return;
+    }
+
     auto pmo = sPerformanceMonitor.start(PERF_MON_RNDBOT, "UpgradeGear");
 
     uint32 maxLevel = sPlayerbotAIConfig.randomBotMaxLevel;
@@ -3592,6 +4519,10 @@ void RandomPlayerbotMgr::UpdateGearSpells(Player* bot)
 
 void RandomPlayerbotMgr::RandomizeFirst(Player* bot)
 {
+    if (!bot || !bot->GetSession() ||
+        !sPlayerbotAIConfig.AllowsRandomizeOrRelevel(bot->GetSession()->GetAccountId(), bot->GetGUIDLow()))
+        return;
+
     uint32 maxLevel = sPlayerbotAIConfig.randomBotMaxLevel;
     if (maxLevel > sWorld.getConfig(CONFIG_UINT32_MAX_PLAYER_LEVEL))
         maxLevel = sWorld.getConfig(CONFIG_UINT32_MAX_PLAYER_LEVEL);
@@ -3677,12 +4608,10 @@ void RandomPlayerbotMgr::Refresh(Player* bot)
     if (bot->IsBeingTeleportedFar() || !bot->IsInWorld())
         return;
 
+    // OMaNGOS-style death ownership: Refresh is maintenance for living bots.
+    // Resurrection is handled by corpse reclaim / spirit healer, never here.
     if (sServerFacade.UnitIsDead(bot))
-    {
-        bot->ResurrectPlayer(1.0f);
-        bot->SpawnCorpseBones();
-        GetBotAI(bot)->ResetStrategies();
-    }
+        return;
 
     if (sPlayerbotAIConfig.disableRandomLevels)
         return;
@@ -3740,12 +4669,38 @@ bool RandomPlayerbotMgr::IsRandomBot(uint32 bot)
     if (sPlayerbotAIConfig.IsInRandomAccountList(sObjectMgr.GetPlayerAccountIdByGUID(guid)))
         return true;
 
+    // A stored add-event must not keep a preserved character in the pool.
+    if (sPlayerbotAIConfig.PopulationIsolationEnabled())
+        return false;
+
     return GetEventValue(bot, "add");
 }
 
 std::list<uint32> RandomPlayerbotMgr::GetBots()
 {
     if (!currentBots.empty()) return currentBots;
+
+    if (sPlayerbotAIConfig.PopulationIsolationEnabled())
+    {
+        // One join, then an in-memory membership test. Event rows are left in
+        // place so a later login-prefix change can admit the same characters.
+        auto results = CharacterDatabase.Query(
+            "SELECT r.bot, c.account FROM ai_playerbot_random_bots r "
+            "LEFT JOIN characters c ON c.guid = r.bot "
+            "WHERE r.owner = 0 AND r.event = 'add'");
+        if (results)
+        {
+            do
+            {
+                Field* fields = results->Fetch();
+                const uint32 bot = fields[0].GetUInt32();
+                const uint32 accountId = fields[1].GetUInt32();
+                if (IsPinnedBot(bot) || (accountId && sPlayerbotAIConfig.IsInRandomAccountList(accountId)))
+                    currentBots.push_back(bot);
+            } while (results->NextRow());
+        }
+        return currentBots;
+    }
 
     auto results = CharacterDatabase.Query(
             "SELECT bot FROM ai_playerbot_random_bots WHERE owner = 0 AND event = 'add'");
@@ -3962,6 +4917,267 @@ void RandomPlayerbotMgr::SetValue(Player* bot, std::string type, uint32 value, s
     SetValue(bot->GetObjectGuid().GetCounter(), type, value, data, validIn);
 }
 
+bool RandomPlayerbotMgr::HandlePurgeTestbots(ChatHandler* handler, bool isRA, std::string const& cmd)
+{
+    if (isRA)
+    {
+        if (handler)
+            handler->SendSysMessage("purge-testbots is available from the local mangosd console only.");
+        return true;
+    }
+
+    std::string value;
+    std::string const name = "purge-testbots";
+    if (cmd.size() > name.size())
+    {
+        value = cmd.substr(name.size());
+        while (!value.empty() && value.front() == ' ')
+            value.erase(value.begin());
+    }
+
+    bool confirm = false;
+    if (value.empty() || value == "dry-run")
+        confirm = false;
+    else if (value == "confirm")
+        confirm = true;
+    else
+    {
+        sLog.outError("Usage: rndbot purge-testbots [dry-run|confirm]");
+        return true;
+    }
+
+    BotPopulationPolicy const& population = sPlayerbotAIConfig.population;
+    if (BotPopulationPolicy::EqualPrefix(population.legacyPrefix, "TESTBOT"))
+    {
+        sLog.outError("TESTBOT PURGE ABORTED: RandomBotAccountPrefix is TESTBOT. No account or character was deleted.");
+        return true;
+    }
+
+    std::string accountSql =
+        "SELECT id, username FROM account "
+        "WHERE LOWER(username) LIKE 'testbot%' OR LOWER(username) LIKE 'rndbot%'";
+    if (BotPopulationPolicy::IsSafePrefix(population.legacyPrefix) &&
+        !BotPopulationPolicy::EqualPrefix(population.legacyPrefix, "RNDBOT"))
+    {
+        std::string lower = population.legacyPrefix;
+        for (char& c : lower)
+        {
+            if (c >= 'A' && c <= 'Z')
+                c = static_cast<char>(c - 'A' + 'a');
+        }
+        accountSql += " OR LOWER(username) LIKE '";
+        accountSql += lower;
+        accountSql += "%'";
+    }
+
+    std::map<uint32, std::string> testbotAccounts;
+    std::set<uint32> rndbotAccounts;
+    {
+        std::unique_ptr<QueryResult> accounts(LoginDatabase.Query(accountSql.c_str()));
+        if (accounts)
+        {
+            do
+            {
+                Field* fields = accounts->Fetch();
+                uint32 const id = fields[0].GetUInt32();
+                std::string const username = fields[1].GetCppString();
+                bool const testbot = BotPopulationPolicy::MatchesNumberedAccount(username, "TESTBOT");
+                bool const rndbot =
+                    BotPopulationPolicy::MatchesAccountPrefix(username, "RNDBOT") ||
+                    (BotPopulationPolicy::IsSafePrefix(population.legacyPrefix) &&
+                     BotPopulationPolicy::MatchesAccountPrefix(username, population.legacyPrefix));
+                if (testbot && rndbot)
+                {
+                    sLog.outError("TESTBOT PURGE SAFETY: account %u name=%s matches TESTBOT and RNDBOT. It will not be deleted.",
+                        id, username.c_str());
+                    continue;
+                }
+                if (testbot)
+                    testbotAccounts[id] = username;
+                else if (rndbot)
+                    rndbotAccounts.insert(id);
+            }
+            while (accounts->NextRow());
+        }
+    }
+
+    struct Candidate
+    {
+        uint32 guid;
+        uint32 account;
+        uint32 level;
+        std::string name;
+        std::string username;
+    };
+
+    std::vector<Candidate> candidates;
+    uint32 skipped = 0;
+    uint32 rndbotCharacters = 0;
+    uint32 otherCharacters = 0;
+    uint32 levelOne = 0;
+    {
+        std::unique_ptr<QueryResult> characters(CharacterDatabase.Query(
+            "SELECT guid, account, name, level FROM characters"));
+        if (characters)
+        {
+            do
+            {
+                Field* fields = characters->Fetch();
+                uint32 const guid = fields[0].GetUInt32();
+                uint32 const account = fields[1].GetUInt32();
+                std::string const characterName = fields[2].GetCppString();
+                uint32 const level = fields[3].GetUInt32();
+
+                auto const testbot = testbotAccounts.find(account);
+                if (testbot == testbotAccounts.end())
+                {
+                    if (rndbotAccounts.find(account) != rndbotAccounts.end())
+                        ++rndbotCharacters;
+                    else
+                        ++otherCharacters;
+                    continue;
+                }
+
+                // ProtectedBotGuids live on the config, not on the policy set.
+                // DeleteBot refuses them as well; keep them out of the census.
+                if (!population.MayPurgeTestbotCharacter(testbot->second, guid) ||
+                    sPlayerbotAIConfig.IsProtectedBot(guid))
+                {
+                    ++skipped;
+                    sLog.outError("TESTBOT PURGE SAFETY: refusing guid=%u name=%s account=%s",
+                        guid, characterName.c_str(), testbot->second.c_str());
+                    continue;
+                }
+
+                if (level == 1)
+                    ++levelOne;
+                candidates.push_back({guid, account, level, characterName, testbot->second});
+            }
+            while (characters->NextRow());
+        }
+    }
+
+    bool reservationsReady = false;
+    uint32 reservations = 0;
+    {
+        std::unique_ptr<QueryResult> table(CharacterDatabase.Query(
+            "SELECT 1 FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'ai_playerbot_testbot_names'"));
+        reservationsReady = table != nullptr;
+        if (reservationsReady)
+        {
+            std::unique_ptr<QueryResult> count(CharacterDatabase.Query(
+                "SELECT COUNT(*) FROM ai_playerbot_testbot_names"));
+            if (count)
+                reservations = count->Fetch()[0].GetUInt32();
+        }
+    }
+
+    sLog.outString(
+        "TESTBOT PURGE %s: accounts=%u characters=%u level1=%u protected_skipped=%u",
+        confirm ? "confirm" : "dry-run",
+        uint32(testbotAccounts.size()), uint32(candidates.size()), levelOne, skipped);
+    sLog.outString(
+        "TESTBOT PURGE untouched: rndbot_accounts=%u rndbot_characters=%u other_characters=%u name_reservations=%u",
+        uint32(rndbotAccounts.size()), rndbotCharacters, otherCharacters, reservations);
+    sLog.outString("TESTBOT PURGE: TESTBOT accounts and name reservations are kept. Ravanne (970) and Malurith (2190) are not targets.");
+
+    if (!confirm)
+    {
+        sLog.outString("TESTBOT PURGE dry-run finished. Nothing was deleted. To delete these characters: rndbot purge-testbots confirm");
+        return true;
+    }
+
+    if (!reservationsReady)
+    {
+        sLog.outError("TESTBOT PURGE ABORTED: ai_playerbot_testbot_names is missing. Apply sql/characters/20261017_ai_playerbot_testbot_names.sql. Nothing was deleted.");
+        return true;
+    }
+
+    if (candidates.empty())
+    {
+        sLog.outString("TESTBOT PURGE: no characters to delete.");
+        return true;
+    }
+
+    RetainAccountsGuard retain(*this);
+    uint32 deleted = 0;
+    uint32 abandonFailed = 0;
+    uint32 deleteFailed = 0;
+
+    for (auto const& candidate : candidates)
+    {
+        if (!population.MayPurgeTestbotCharacter(candidate.username, candidate.guid) ||
+            sPlayerbotAIConfig.IsProtectedBot(candidate.guid))
+        {
+            sLog.outError("TESTBOT PURGE SAFETY: refusing guid=%u name=%s account=%s",
+                candidate.guid, candidate.name.c_str(), candidate.username.c_str());
+            continue;
+        }
+
+        // Reserve the name before the character row disappears. A name in
+        // ai_playerbot_testbot_names is never offered again.
+        if (!RandomPlayerbotFactory::AbandonTestbotName(candidate.name, candidate.account, candidate.guid))
+        {
+            ++abandonFailed;
+            sLog.outError("TESTBOT PURGE: kept guid=%u name=%s because its name could not be reserved.",
+                candidate.guid, candidate.name.c_str());
+            continue;
+        }
+
+        sLog.outString("TESTBOT PURGE: deleting guid=%u name=%s level=%u account=%u (%s)",
+            candidate.guid, candidate.name.c_str(), candidate.level, candidate.account, candidate.username.c_str());
+
+        ObjectGuid guid(HIGHGUID_PLAYER, candidate.guid);
+        if (!DeleteBot(guid, true))
+        {
+            ++deleteFailed;
+            sLog.outError("TESTBOT PURGE: DeleteBot refused guid=%u name=%s. The name stays reserved.",
+                candidate.guid, candidate.name.c_str());
+            continue;
+        }
+
+        CharacterDatabase.PExecute(
+            "DELETE FROM ai_playerbot_random_bots WHERE bot = %u",
+            candidate.guid);
+        {
+            std::lock_guard<std::mutex> guard(eventCacheMutex);
+            eventCache.erase(candidate.guid);
+        }
+        currentBots.remove(candidate.guid);
+        ++deleted;
+
+        if (deleted % 100 == 0)
+            sLog.outString("TESTBOT PURGE progress deleted=%u of %u", deleted, uint32(candidates.size()));
+    }
+
+    uint32 reservationsAfter = reservations;
+    {
+        std::unique_ptr<QueryResult> count(CharacterDatabase.Query(
+            "SELECT COUNT(*) FROM ai_playerbot_testbot_names"));
+        if (count)
+            reservationsAfter = count->Fetch()[0].GetUInt32();
+    }
+
+    sLog.outString(
+        "TESTBOT PURGE done deleted=%u abandon_failed=%u delete_failed=%u accounts_kept=%u name_reservations=%u",
+        deleted, abandonFailed, deleteFailed, uint32(testbotAccounts.size()), reservationsAfter);
+    sLog.outString("TESTBOT PURGE: no TESTBOT account was deleted. Restart after setting TestbotCharacterCount to create the new level-1 population.");
+    return true;
+}
+
+static bool PopulationPurgeRefused(ChatHandler* handler, bool isRA)
+{
+    // purge-testbots does not call this. It is the only purge that may run
+    // while isolation is enabled, and only against numbered TESTBOT accounts.
+    if (sPlayerbotAIConfig.ExplicitPopulationPurgeAllowed())
+        return false;
+
+    sLog.outError("PLAYERBOT_POPULATION: purge refused while population isolation is enabled. No account or character was deleted.");
+    if (isRA && handler)
+        handler->SendSysMessage("purge refused while population isolation is enabled. No account or character was deleted.");
+    return true;
+}
+
 bool RandomPlayerbotMgr::HandlePlayerbotConsoleCommand(ChatHandler* handler, char const* args)
 {
     if (!sPlayerbotAIConfig.enabled)
@@ -3996,6 +5212,635 @@ bool RandomPlayerbotMgr::HandlePlayerbotConsoleCommand(ChatHandler* handler, cha
     }
 
     std::string cmd = args;
+
+    // Local console only. Does not use PopulationPurgeRefused: this is the
+    // one purge allowed while population isolation is on. It deletes
+    // characters on accounts named exactly TESTBOT plus digits, through
+    // DeleteBot / Player::DeleteFromDB. Accounts and name reservations stay.
+    if (cmd == "purge-testbots" || cmd.find("purge-testbots ") == 0)
+        return sRandomPlayerbotMgr.HandlePurgeTestbots(handler, isRA, cmd);
+
+    // ---------------------------------------------------------------------
+    // Temporary local-console-only cleanup for the accidentally over-created
+    // Goblin (race 9) / High Elf (race 10) random-bot population.
+    //
+    // Usage:
+    //   rndbot purge-green [count]
+    //
+    // Default batch size: 25
+    // Maximum batch size: 100
+    //
+    // This intentionally works by GUID, not character name: duplicate bot
+    // names exist in this database and are therefore unsafe for bulk delete.
+    // Characters listed in AiPlayerbot.ProtectedBotGuids are never
+    // candidates, here or in the other purge commands below, and
+    // PlayerbotHolder::DeleteBot refuses them as well.
+    // ---------------------------------------------------------------------
+    // Temporary local-console cleanup for RNDBOT accounts that were
+    // overfilled by the old RandomPlayerbotFactory non-fixed creation loop.
+    //
+    // Usage:
+    //   rndbot purge-overfull [count]
+    //
+    // Deletes the highest-GUID characters from accounts with >9 characters,
+    // until every account is back to the intended 9-character capacity.
+    // Temporary local-console cleanup that trims the existing RNDBOT
+    // population down to the configured class/race probability targets.
+    //
+    // Usage:
+    //   rndbot purge-to-target [count]
+    //
+    // The configured probabilities are scaled to the full random-bot
+    // character capacity, using largest-remainder allocation so all target
+    // slots add up exactly to the pool capacity.
+    if (cmd == "purge-to-target" || cmd.find("purge-to-target ") == 0)
+    {
+        if (isRA)
+        {
+            handler->SendSysMessage("purge-to-target is available from the local mangosd console only.");
+            return true;
+        }
+
+        if (PopulationPurgeRefused(handler, isRA))
+            return true;
+
+        uint32 batchLimit = 100;
+
+        if (cmd.size() > std::string("purge-to-target").size())
+        {
+            std::string value = cmd.substr(std::string("purge-to-target").size());
+
+            while (!value.empty() && value.front() == ' ')
+                value.erase(value.begin());
+
+            if (!value.empty())
+            {
+                char* end = nullptr;
+                unsigned long parsed = std::strtoul(value.c_str(), &end, 10);
+
+                if (!end || *end != '\0' || parsed < 1 || parsed > 100)
+                {
+                    sLog.outError("Usage: rndbot purge-to-target [1..100]");
+                    return true;
+                }
+
+                batchLimit = uint32(parsed);
+            }
+        }
+
+#ifdef MANGOSBOT_TWO
+        uint32 const charsPerAccount = 10;
+#else
+        uint32 const charsPerAccount = 9;
+#endif
+
+        uint32 const targetPool =
+            sPlayerbotAIConfig.randomBotAccountCount * charsPerAccount;
+
+        uint64 const totalWeight =
+            sPlayerbotAIConfig.classRaceProbabilityTotal;
+
+        if (!totalWeight)
+        {
+            sLog.outError("TARGET PURGE ABORTED: class/race probability total is zero.");
+            return true;
+        }
+
+        struct TargetShare
+        {
+            uint8 cls;
+            uint8 race;
+            uint32 target;
+            uint64 remainder;
+        };
+
+        std::vector<TargetShare> shares;
+        uint32 allocated = 0;
+
+        for (uint32 cls = 1; cls < MAX_CLASSES; ++cls)
+        {
+            for (uint32 race = 1; race < MAX_RACES; ++race)
+            {
+                uint32 weight =
+                    sPlayerbotAIConfig.classRaceProbability[cls][race];
+
+                if (!weight)
+                    continue;
+
+                uint64 scaled = uint64(weight) * uint64(targetPool);
+
+                TargetShare share;
+                share.cls = uint8(cls);
+                share.race = uint8(race);
+                share.target = uint32(scaled / totalWeight);
+                share.remainder = scaled % totalWeight;
+
+                allocated += share.target;
+                shares.push_back(share);
+            }
+        }
+
+        // Largest-remainder apportionment: targets add up exactly to
+        // randomBotAccountCount * charsPerAccount.
+        std::sort(
+            shares.begin(),
+            shares.end(),
+            [](TargetShare const& a, TargetShare const& b)
+            {
+                if (a.remainder != b.remainder)
+                    return a.remainder > b.remainder;
+
+                if (a.race != b.race)
+                    return a.race < b.race;
+
+                return a.cls < b.cls;
+            });
+
+        uint32 leftover = targetPool - allocated;
+
+        for (uint32 i = 0; i < leftover && i < shares.size(); ++i)
+            ++shares[i].target;
+
+        std::map<std::pair<uint8, uint8>, uint32> targets;
+
+        for (auto const& share : shares)
+            targets[{share.cls, share.race}] = share.target;
+
+        // Only characters on actual random-bot accounts may ever be touched.
+        std::set<uint32> randomAccounts;
+
+        auto accountResult = LoginDatabase.PQuery(
+            "SELECT id FROM account "
+            "WHERE LOWER(username) LIKE LOWER('%s%%')",
+            sPlayerbotAIConfig.randomBotAccountPrefix.c_str());
+
+        if (accountResult)
+        {
+            do
+            {
+                randomAccounts.insert(
+                    accountResult->Fetch()[0].GetUInt32());
+            }
+            while (accountResult->NextRow());
+        }
+
+        struct TargetPurgeCandidate
+        {
+            uint32 guid;
+            uint32 account;
+            uint8 race;
+            uint8 cls;
+            std::string name;
+        };
+
+        typedef std::pair<uint8, uint8> ClassRace;
+
+        std::map<ClassRace, std::vector<TargetPurgeCandidate>> botsByPair;
+
+        auto result = CharacterDatabase.Query(
+            "SELECT guid, account, race, class, name "
+            "FROM characters "
+            "ORDER BY race, class, guid DESC");
+
+        uint32 totalCurrent = 0;
+
+        if (result)
+        {
+            do
+            {
+                Field* fields = result->Fetch();
+
+                TargetPurgeCandidate candidate;
+                candidate.guid = fields[0].GetUInt32();
+                candidate.account = fields[1].GetUInt32();
+                candidate.race = fields[2].GetUInt8();
+                candidate.cls = fields[3].GetUInt8();
+                candidate.name = fields[4].GetString();
+
+                if (randomAccounts.find(candidate.account) ==
+                    randomAccounts.end())
+                    continue;
+
+                ++totalCurrent;
+
+                botsByPair[{candidate.cls, candidate.race}]
+                    .push_back(candidate);
+            }
+            while (result->NextRow());
+        }
+
+        std::vector<TargetPurgeCandidate> candidates;
+        uint32 totalExcess = 0;
+
+        for (auto const& entry : botsByPair)
+        {
+            ClassRace const key = entry.first;
+            auto const& bots = entry.second;
+
+            uint32 target = 0;
+
+            auto targetIt = targets.find(key);
+            if (targetIt != targets.end())
+                target = targetIt->second;
+
+            if (bots.size() <= target)
+                continue;
+
+            uint32 excess = uint32(bots.size()) - target;
+            totalExcess += excess;
+
+            uint32 selected = 0;
+
+            // Query ordering makes these highest GUID first: remove the
+            // newest characters from an overrepresented combination.
+            for (auto const& candidate : bots)
+            {
+                if (selected >= excess)
+                    break;
+
+                // Absolute safety belt.
+                if (sPlayerbotAIConfig.IsProtectedBot(candidate.guid))
+                    continue;
+
+                candidates.push_back(candidate);
+                ++selected;
+            }
+
+            if (selected != excess)
+            {
+                sLog.outError(
+                    "TARGET PURGE SAFETY: class=%u race=%u needs %u deletes "
+                    "but only %u unprotected candidates are available",
+                    uint32(key.first),
+                    uint32(key.second),
+                    excess,
+                    selected);
+            }
+        }
+
+        sLog.outString(
+            "TARGET PURGE: pool=%u current=%u excess=%u candidates=%u batch=%u",
+            targetPool,
+            totalCurrent,
+            totalExcess,
+            uint32(candidates.size()),
+            batchLimit);
+
+        uint32 attempted = 0;
+
+        for (auto const& candidate : candidates)
+        {
+            if (attempted >= batchLimit)
+                break;
+
+            if (sPlayerbotAIConfig.IsProtectedBot(candidate.guid))
+                continue;
+
+            sLog.outString(
+                "TARGET PURGE: deleting guid=%u name=%s race=%u class=%u account=%u",
+                candidate.guid,
+                candidate.name.c_str(),
+                uint32(candidate.race),
+                uint32(candidate.cls),
+                candidate.account);
+
+            ObjectGuid guid(HIGHGUID_PLAYER, candidate.guid);
+
+            if (!sRandomPlayerbotMgr.DeleteBot(guid, true))
+                continue;
+
+            CharacterDatabase.PExecute(
+                "DELETE FROM ai_playerbot_random_bots WHERE bot = %u",
+                candidate.guid);
+
+            ++attempted;
+        }
+
+        sLog.outString(
+            "TARGET PURGE: batch finished, delete attempts=%u",
+            attempted);
+
+        return true;
+    }
+
+    if (cmd == "purge-overfull" || cmd.find("purge-overfull ") == 0)
+    {
+        if (isRA)
+        {
+            handler->SendSysMessage("purge-overfull is available from the local mangosd console only.");
+            return true;
+        }
+
+        if (PopulationPurgeRefused(handler, isRA))
+            return true;
+
+        uint32 batchLimit = 100;
+
+        if (cmd.size() > std::string("purge-overfull").size())
+        {
+            std::string value = cmd.substr(std::string("purge-overfull").size());
+            while (!value.empty() && value.front() == ' ')
+                value.erase(value.begin());
+
+            if (!value.empty())
+            {
+                char* end = nullptr;
+                unsigned long parsed = std::strtoul(value.c_str(), &end, 10);
+
+                if (!end || *end != '\0' || parsed < 1 || parsed > 100)
+                {
+                    sLog.outError("Usage: rndbot purge-overfull [1..100]");
+                    return true;
+                }
+
+                batchLimit = uint32(parsed);
+            }
+        }
+
+        std::set<uint32> randomAccounts;
+
+        auto accountResult = LoginDatabase.PQuery(
+            "SELECT id FROM account "
+            "WHERE LOWER(username) LIKE LOWER('%s%%')",
+            sPlayerbotAIConfig.randomBotAccountPrefix.c_str());
+
+        if (accountResult)
+        {
+            do
+            {
+                randomAccounts.insert(accountResult->Fetch()[0].GetUInt32());
+            }
+            while (accountResult->NextRow());
+        }
+
+        struct OverfullCandidate
+        {
+            uint32 guid;
+            uint32 account;
+            uint8 race;
+            uint8 cls;
+            std::string name;
+        };
+
+        std::vector<OverfullCandidate> candidates;
+        std::map<uint32, uint32> selectedPerAccount;
+        std::set<uint32> overfullAccounts;
+
+        auto result = CharacterDatabase.Query(
+            "SELECT c.guid, c.account, c.race, c.class, c.name, x.cnt "
+            "FROM characters c "
+            "JOIN ("
+            "  SELECT account, COUNT(*) AS cnt "
+            "  FROM characters "
+            "  WHERE account <> 0 "
+            "  GROUP BY account "
+            "  HAVING COUNT(*) > 9"
+            ") x ON x.account = c.account "
+            "ORDER BY c.account, c.guid DESC");
+
+        if (result)
+        {
+            do
+            {
+                Field* fields = result->Fetch();
+
+                uint32 guid = fields[0].GetUInt32();
+                uint32 account = fields[1].GetUInt32();
+                uint8 race = fields[2].GetUInt8();
+                uint8 cls = fields[3].GetUInt8();
+                std::string name = fields[4].GetString();
+                uint32 count = fields[5].GetUInt32();
+
+                if (randomAccounts.find(account) == randomAccounts.end())
+                    continue;
+
+                overfullAccounts.insert(account);
+
+                uint32 excess = count - 9;
+                uint32& selected = selectedPerAccount[account];
+
+                if (selected >= excess)
+                    continue;
+
+                // Absolute safety belt.
+                if (sPlayerbotAIConfig.IsProtectedBot(guid))
+                    continue;
+
+                candidates.push_back({guid, account, race, cls, name});
+                ++selected;
+            }
+            while (result->NextRow());
+        }
+
+        sLog.outString(
+            "OVERFULL PURGE: accounts=%u excess=%u batch=%u",
+            uint32(overfullAccounts.size()),
+            uint32(candidates.size()),
+            batchLimit);
+
+        uint32 attempted = 0;
+
+        for (auto const& candidate : candidates)
+        {
+            if (attempted >= batchLimit)
+                break;
+
+            if (sPlayerbotAIConfig.IsProtectedBot(candidate.guid))
+                continue;
+
+            sLog.outString(
+                "OVERFULL PURGE: deleting guid=%u name=%s race=%u class=%u account=%u",
+                candidate.guid,
+                candidate.name.c_str(),
+                uint32(candidate.race),
+                uint32(candidate.cls),
+                candidate.account);
+
+            ObjectGuid guid(HIGHGUID_PLAYER, candidate.guid);
+            if (!sRandomPlayerbotMgr.DeleteBot(guid, true))
+                continue;
+
+            CharacterDatabase.PExecute(
+                "DELETE FROM ai_playerbot_random_bots WHERE bot = %u",
+                candidate.guid);
+
+            ++attempted;
+        }
+
+        sLog.outString(
+            "OVERFULL PURGE: batch finished, delete attempts=%u",
+            attempted);
+
+        return true;
+    }
+
+    if (cmd == "purge-green" || cmd.find("purge-green ") == 0)
+    {
+        // Never expose this destructive maintenance command to an ingame
+        // client or RA connection. Local mangosd console only.
+        if (isRA)
+        {
+            handler->SendSysMessage("purge-green is available from the local mangosd console only.");
+            return true;
+        }
+
+        if (PopulationPurgeRefused(handler, isRA))
+            return true;
+
+        uint32 batchLimit = 25;
+
+        if (cmd.size() > std::string("purge-green").size())
+        {
+            std::string value = cmd.substr(std::string("purge-green").size());
+            while (!value.empty() && value.front() == ' ')
+                value.erase(value.begin());
+
+            if (!value.empty())
+            {
+                char* end = nullptr;
+                unsigned long parsed = std::strtoul(value.c_str(), &end, 10);
+
+                if (!end || *end != '\0' || parsed < 1 || parsed > 100)
+                {
+                    sLog.outError("Usage: rndbot purge-green [1..100]");
+                    return true;
+                }
+
+                batchLimit = uint32(parsed);
+            }
+        }
+
+        // Build the allowed random-account set from the actual configured
+        // random-bot account prefix in the login database.
+        std::set<uint32> randomAccounts;
+
+        auto accountResult = LoginDatabase.PQuery(
+            "SELECT id FROM account "
+            "WHERE LOWER(username) LIKE LOWER('%s%%')",
+            sPlayerbotAIConfig.randomBotAccountPrefix.c_str());
+
+        if (accountResult)
+        {
+            do
+            {
+                randomAccounts.insert(accountResult->Fetch()[0].GetUInt32());
+            }
+            while (accountResult->NextRow());
+        }
+
+        if (randomAccounts.empty())
+        {
+            sLog.outError(
+                "GREEN PURGE ABORTED: no accounts found with prefix '%s'",
+                sPlayerbotAIConfig.randomBotAccountPrefix.c_str());
+            return true;
+        }
+
+        struct GreenPurgeCandidate
+        {
+            uint32 guid;
+            uint32 account;
+            uint8 race;
+            std::string name;
+        };
+
+        std::vector<GreenPurgeCandidate> candidates;
+
+        auto result = CharacterDatabase.Query(
+            "SELECT guid, account, race, name "
+            "FROM characters "
+            "WHERE race IN (9,10) "
+            "ORDER BY race, guid");
+
+        if (result)
+        {
+            do
+            {
+                Field* fields = result->Fetch();
+
+                GreenPurgeCandidate candidate;
+                candidate.guid = fields[0].GetUInt32();
+                candidate.account = fields[1].GetUInt32();
+                candidate.race = fields[2].GetUInt8();
+                candidate.name = fields[3].GetString();
+
+                if (randomAccounts.find(candidate.account) == randomAccounts.end())
+                    continue;
+
+                if (sPlayerbotAIConfig.IsProtectedBot(candidate.guid))
+                    continue;
+
+                candidates.push_back(candidate);
+            }
+            while (result->NextRow());
+        }
+
+        uint32 goblins = 0;
+        uint32 highElves = 0;
+
+        for (auto const& candidate : candidates)
+        {
+            if (candidate.race == 9)
+                ++goblins;
+            else if (candidate.race == 10)
+                ++highElves;
+        }
+
+        sLog.outString(
+            "GREEN PURGE: candidates=%u goblin=%u high-elf=%u batch=%u",
+            uint32(candidates.size()), goblins, highElves, batchLimit);
+
+        uint32 attempted = 0;
+
+        for (auto const& candidate : candidates)
+        {
+            if (attempted >= batchLimit)
+                break;
+
+            // Hard safety guards immediately before deletion.
+            if (sPlayerbotAIConfig.IsProtectedBot(candidate.guid))
+            {
+                sLog.outError(
+                    "GREEN PURGE SAFETY: refusing protected guid=%u name=%s",
+                    candidate.guid, candidate.name.c_str());
+                continue;
+            }
+
+            if (candidate.race != 9 && candidate.race != 10)
+                continue;
+
+            if (randomAccounts.find(candidate.account) == randomAccounts.end())
+                continue;
+
+            ObjectGuid guid(HIGHGUID_PLAYER, candidate.guid);
+
+            sLog.outString(
+                "GREEN PURGE: deleting guid=%u name=%s race=%u account=%u",
+                candidate.guid,
+                candidate.name.c_str(),
+                uint32(candidate.race),
+                candidate.account);
+
+            if (!sRandomPlayerbotMgr.DeleteBot(guid, true))
+                continue;
+
+            // Delete this bot's random-bot scheduler state explicitly.
+            // Character deletion may complete asynchronously, so a generic
+            // "bot NOT IN characters" cleanup here can run too early.
+            CharacterDatabase.PExecute(
+                "DELETE FROM ai_playerbot_random_bots WHERE bot = %u",
+                candidate.guid);
+
+            ++attempted;
+        }
+
+        sLog.outString(
+            "GREEN PURGE: batch finished, delete attempts=%u. "
+            "Wait for DB/monitor update before running the next batch.",
+            attempted);
+
+        return true;
+    }
 
     std::map<std::string, ConsoleCommandHandler> handlers;
     handlers["help"] = &RandomPlayerbotMgr::HandleHelp;
@@ -4608,19 +6453,24 @@ void RandomPlayerbotMgr::ChangeStrategy(Player* player)
     {
         sLog.outDetail("Bot #%d %s:%d <%s>: sent to grind spot", bot, player->GetTeam() == ALLIANCE ? "A" : "H", player->GetLevel(), player->GetName());
         // teleport in different places only if players are online
-        RandomTeleportForLevel(player, players.size());
+        RandomTeleportForLevel(player, players.size(), "change_strategy_grind");
         ScheduleTeleport(bot);
     }
     else
     {
         sLog.outDetail("Bot #%d %s:%d <%s>: sent to inn", bot, player->GetTeam() == ALLIANCE ? "A" : "H", player->GetLevel(), player->GetName());
-        RandomTeleportForRpg(player, players.size());
+        RandomTeleportForRpg(player, players.size(), "change_strategy_rpg");
         ScheduleTeleport(bot);
     }
 }
 
-void RandomPlayerbotMgr::RandomTeleportForRpg(Player* bot, bool activeOnly)
+void RandomPlayerbotMgr::RandomTeleportForRpg(Player* bot, bool activeOnly, char const* reason)
 {
+    // Same invariant as the other random relocation paths:
+    // a dead bot belongs to the dead-state AI.
+    if (!bot || sServerFacade.UnitIsDead(bot))
+        return;
+
     uint32 race = bot->getRace();
     uint32 level = bot->GetLevel();
 
@@ -4636,7 +6486,7 @@ void RandomPlayerbotMgr::RandomTeleportForRpg(Player* bot, bool activeOnly)
         locs = &locsPerLevelCache[level];
 
     sLog.outDetail("Random teleporting bot %s for RPG (%zu locations available)", bot->GetName(), locs->size());
-    RandomTeleport(bot, *locs, true, activeOnly);
+    RandomTeleport(bot, *locs, true, activeOnly, reason);
     Refresh(bot);
 
     //Travel cooldown for 10 minutes.
@@ -4645,6 +6495,7 @@ void RandomPlayerbotMgr::RandomTeleportForRpg(Player* bot, bool activeOnly)
         AiObjectContext* context = GetBotAI(bot)->GetAiObjectContext();
         TravelTarget* travelTarget = AI_VALUE(TravelTarget*, "travel target");
 
+        QuestLevelingDiag::TravelStatusReason why(QuestLevelingDiag::IsFocusBot(bot->GetGUIDLow()), "random_bot_mgr", "teleport_cooldown"); // TRAVEL_STEP_DIAG_20261015
         sTravelMgr.SetNullTravelTarget(travelTarget);
         travelTarget->SetStatus(TravelStatus::TRAVEL_STATUS_COOLDOWN);
         travelTarget->SetExpireIn(10 * MINUTE * IN_MILLISECONDS);
@@ -4925,7 +6776,8 @@ std::unordered_map<std::string, std::string> RandomPlayerbotMgr::GetCommandTexts
         {"clean map", "Unload and reload map files.\nUsage: clean map"},
         {"login debug", "Toggle login debug mode.\nUsage: login debug"},
         {"cmd", "Send command to a bot.\nUsage: cmd <botname> <command>"},
-        {"help", "Show help for commands.\nUsage: help [command]"}
+        {"help", "Show help for commands.\nUsage: help [command]"},
+        {"purge-testbots", "Delete characters on accounts named TESTBOT plus digits. Dry-run unless confirm is given.\nUsage: purge-testbots [dry-run|confirm]\nKeeps those accounts and ai_playerbot_testbot_names. Does not touch RNDBOT, player characters, Ravanne or Malurith."}
     };
 }
 
@@ -4981,6 +6833,11 @@ std::list<std::string> RandomPlayerbotMgr::HandleUpdateGearSpells(Player* bot)
     if (!bot)
     {
         messages.push_back("Bot not found");
+        return messages;
+    }
+    if (bot->GetSession() && sPlayerbotAIConfig.IsOrganicCreateBotAccount(bot->GetSession()->GetAccountId()))
+    {
+        messages.push_back(std::string(bot->GetName()) + " is an organic bot; upgrade not applied");
         return messages;
     }
     UpdateGearSpells(bot);
@@ -5075,6 +6932,12 @@ std::list<std::string> RandomPlayerbotMgr::HandleRemove(Player* bot)
         return messages;
     }
     std::string const name = bot->GetName();
+    // ProtectedBotGuids: not removed from the random bot pool by maintenance.
+    if (sPlayerbotAIConfig.IsProtectedBot(bot->GetGUIDLow()))
+    {
+        messages.push_back(name + " is in ProtectedBotGuids, not removed");
+        return messages;
+    }
     Remove(bot);
     messages.push_back("remove applied to " + name);
     return messages;
@@ -5085,9 +6948,31 @@ std::list<std::string> RandomPlayerbotMgr::HandleConsoleReset(std::string param)
     std::list<std::string> messages;
     {
         std::lock_guard<std::mutex> guard(sRandomPlayerbotMgr.eventCacheMutex);
-        CharacterDatabase.PExecute("delete from ai_playerbot_random_bots where event not in ('temporary')");
-        sRandomPlayerbotMgr.eventCache.clear();
-        sRandomPlayerbotMgr.loadedEventBots.clear();
+
+        // ProtectedBotGuids keep their scheduler rows and cached events.
+        std::string keep;
+        for (uint32 guid : sPlayerbotAIConfig.protectedBotGuids)
+            keep += (keep.empty() ? "" : ",") + std::to_string(guid);
+
+        if (keep.empty())
+            CharacterDatabase.PExecute("delete from ai_playerbot_random_bots where event not in ('temporary')");
+        else
+            CharacterDatabase.PExecute("delete from ai_playerbot_random_bots where event not in ('temporary') and bot not in (%s)", keep.c_str());
+
+        for (auto it = sRandomPlayerbotMgr.eventCache.begin(); it != sRandomPlayerbotMgr.eventCache.end();)
+        {
+            if (sPlayerbotAIConfig.IsProtectedBot(it->first))
+                ++it;
+            else
+                it = sRandomPlayerbotMgr.eventCache.erase(it);
+        }
+        for (auto it = sRandomPlayerbotMgr.loadedEventBots.begin(); it != sRandomPlayerbotMgr.loadedEventBots.end();)
+        {
+            if (sPlayerbotAIConfig.IsProtectedBot(*it))
+                ++it;
+            else
+                it = sRandomPlayerbotMgr.loadedEventBots.erase(it);
+        }
         ++sRandomPlayerbotMgr.eventCacheGeneration;
     }
     std::string msg = "Random bots were reset for all players. Please restart the Server.";
@@ -5214,11 +7099,26 @@ uint32 RandomPlayerbotMgr::GetOrCreateAccount(Player* master, std::string& error
     maxCharsPerAccount = 10;
 #endif
 
-    auto accountNrQr = LoginDatabase.PQuery("SELECT max(replace(lower(username), lower('%s'), '') + 1 - 1) maxAccountNr FROM account WHERE replace(lower(username), lower('%s'), '') != 0", sPlayerbotAIConfig.randomBotAccountPrefix.c_str(), sPlayerbotAIConfig.randomBotAccountPrefix.c_str());
+    const std::string accountPrefix = sPlayerbotAIConfig.BotCreateAccountPrefix();
+    if (sPlayerbotAIConfig.population.IsPreservedPrefix(accountPrefix))
+    {
+        error = "Refusing to create or reuse preserved bot accounts (" + accountPrefix + ").";
+        return 0;
+    }
+    // PopulationMode: TESTBOT accounts hold only factory characters (level 1,
+    // reserved names, capped at TestbotCharacterCount). A manual bot would
+    // bypass all three, and RNDBOT is never a create target.
+    if (sPlayerbotAIConfig.population.ModeConfigured())
+    {
+        error = "Manual random-bot creation is disabled while AiPlayerbot.PopulationMode is set.";
+        return 0;
+    }
+
+    auto accountNrQr = LoginDatabase.PQuery("SELECT max(replace(lower(username), lower('%s'), '') + 1 - 1) maxAccountNr FROM account WHERE replace(lower(username), lower('%s'), '') != 0", accountPrefix.c_str(), accountPrefix.c_str());
 
     if (!accountNrQr)
     {
-        error = "Failed to find last " + sPlayerbotAIConfig.randomBotAccountPrefix + " account nr.";
+        error = "Failed to find last " + accountPrefix + " account nr.";
         return 0;
     }
 
@@ -5237,7 +7137,7 @@ uint32 RandomPlayerbotMgr::GetOrCreateAccount(Player* master, std::string& error
     for (uint32 i = 0; i < 10000; i++)
     {
         std::ostringstream accountNameStr;
-        accountNameStr << sPlayerbotAIConfig.randomBotAccountPrefix << accountNumber;
+        accountNameStr << accountPrefix << accountNumber;
         std::string accountName = accountNameStr.str();
 
         uint32 accountId = sAccountMgr.GetId(accountName);
@@ -5267,7 +7167,8 @@ uint32 RandomPlayerbotMgr::GetOrCreateAccount(Player* master, std::string& error
                 uint32 accountId = sAccountMgr.GetId(accountName);
                 if (accountId)
                 {
-                    sPlayerbotAIConfig.randomBotAccounts.push_back(accountId);
+                    sPlayerbotAIConfig.AddRandomBotAccount(accountId);
+                    sPlayerbotAIConfig.NoteBotAccount(accountId, accountName);
                     return accountId;
                 }
             }
@@ -5282,7 +7183,8 @@ uint32 RandomPlayerbotMgr::GetOrCreateAccount(Player* master, std::string& error
         {
             if (!sPlayerbotAIConfig.IsInRandomAccountList(accountId))
             {
-                sPlayerbotAIConfig.randomBotAccounts.push_back(accountId);
+                sPlayerbotAIConfig.AddRandomBotAccount(accountId);
+                sPlayerbotAIConfig.NoteBotAccount(accountId, accountName);
             }
             return accountId;
         }
@@ -5296,6 +7198,9 @@ uint32 RandomPlayerbotMgr::GetOrCreateAccount(Player* master, std::string& error
 
 void RandomPlayerbotMgr::OnBotDeleted(uint32 botGuid, uint32 accountId)
 {
+    if (m_retainAccountsOnCharacterDelete)
+        return;
+
     if (accountId > 0 && sPlayerbotAIConfig.IsInRandomAccountList(accountId))
     {
         uint32 maxCharsPerAccount = 9;
@@ -5306,7 +7211,7 @@ void RandomPlayerbotMgr::OnBotDeleted(uint32 botGuid, uint32 accountId)
         if (sAccountMgr.GetCharactersCount(accountId) == 0)
         {
             std::ostringstream prefix;
-            prefix << sPlayerbotAIConfig.randomBotAccountPrefix;
+            prefix << sPlayerbotAIConfig.BotCreateAccountPrefix();
             size_t prefixLen = prefix.str().length();
             
             auto result = LoginDatabase.PQuery("SELECT username FROM account WHERE id = '%u'", accountId);
@@ -5316,8 +7221,17 @@ void RandomPlayerbotMgr::OnBotDeleted(uint32 botGuid, uint32 accountId)
                 if (username.substr(0, prefixLen) == prefix.str())
                 {
                     uint32 accountNum = std::stoul(username.substr(prefixLen));
-                    if (accountNum >= sPlayerbotAIConfig.randomBotAccountCount)
+                    // PopulationMode sizes randomBotAccountCount to the
+                    // current character limit; the configured TESTBOT range
+                    // is the one that must stay.
+                    uint32 const keepBelow = sPlayerbotAIConfig.population.ModeConfigured() ?
+                        std::max(sPlayerbotAIConfig.randomBotAccountCount, sPlayerbotAIConfig.population.testbotAccountCount) :
+                        sPlayerbotAIConfig.randomBotAccountCount;
+                    if (accountNum >= keepBelow)
                     {
+                        if (sPlayerbotAIConfig.population.IsPreservedAccount(username) ||
+                            sPlayerbotAIConfig.population.IsPreservedPrefix(prefix.str()))
+                            return;
                         sAccountMgr.DeleteAccount(accountId);
                         sLog.outString("Deleted empty random bot account: %s (id: %u)", username.c_str(), accountId);
                     }

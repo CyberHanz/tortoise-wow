@@ -27,6 +27,7 @@
 #include "Conditions.h"
 #include "BattleGroundMgr.h"
 #include "Player.h"
+#include "Map.h"
 #include "SpellAuraDefines.h"
 #include "SpellAuras.h"
 
@@ -624,6 +625,23 @@ QuestItemList* Loot::FillFFALoot(Player* player)
     return ql;
 }
 
+namespace
+{
+    // Same test as the quest half of LootView. An offline owner keeps the
+    // claim; an online owner counts only while the slot would be sent.
+    bool QuestSlotReceivable(Loot const& loot, LootItem const& item, QuestItem const& slot, uint32 ownerLow)
+    {
+        if (slot.is_looted || item.is_looted)
+            return false;
+
+        Player const* player = ObjectAccessor::FindPlayer(ObjectGuid(HIGHGUID_PLAYER, ownerLow));
+        if (!player || !player->IsInWorld())
+            return true;
+
+        return item.AllowedForPlayer(player, loot.GetLootTarget());
+    }
+}
+
 QuestItemList* Loot::FillQuestLoot(Player* player)
 {
     if (!player->IsInWorld())
@@ -639,13 +657,9 @@ QuestItemList* Loot::FillQuestLoot(Player* player)
         {
             ql->push_back(QuestItem(i));
 
-            // questitems get blocked when they first apper in a
-            // player's quest vector
-            //
-            // increase once if one looter only, looter-times if free for all
-            if (item.freeforall || !item.is_blocked)
-                ++unlootedCount;
-
+            // One slot per player low GUID. The count is not raised here:
+            // a shared copy is one, party loot is one per receivable slot,
+            // and a slot this player cannot see must not move the count.
             item.is_blocked = true;
 
             if (items.size() + ql->size() == MAX_NR_LOOT_ITEMS)
@@ -656,10 +670,12 @@ QuestItemList* Loot::FillQuestLoot(Player* player)
     if (ql->empty())
     {
         delete ql;
+        TrimUnlootedCount();
         return nullptr;
     }
 
     m_playerQuestItems[player->GetGUIDLow()] = ql;
+    TrimUnlootedCount();
     return ql;
 }
 
@@ -692,6 +708,99 @@ QuestItemList* Loot::FillNonQuestNonFFAConditionalLoot(Player* player)
 
     m_playerNonQuestNonFFAConditionalItems[player->GetGUIDLow()] = ql;
     return ql;
+}
+
+void Loot::ReleaseUnclaimableLoot()
+{
+    for (uint8 i = 0; i < m_questItems.size(); ++i)
+    {
+        LootItem& item = m_questItems[i];
+        if (item.is_looted)
+            continue;
+
+        for (auto& entry : m_playerQuestItems)
+        {
+            QuestItemList* list = entry.second;
+            if (!list)
+                continue;
+
+            for (QuestItem& qi : *list)
+            {
+                if (qi.index != i || qi.is_looted)
+                    continue;
+
+                // Leave the shared LootItem in place. A later player who can
+                // still receive it gets a slot; marking the item looted here
+                // used to consume that copy because someone else had opened it.
+                Player const* player = ObjectAccessor::FindPlayer(ObjectGuid(HIGHGUID_PLAYER, entry.first));
+                if (player && player->IsInWorld() && !item.AllowedForPlayer(player, GetLootTarget()))
+                    qi.is_looted = true;
+            }
+        }
+    }
+
+    // One assignment from the slots that remain. Decrementing here as well
+    // ate a second copy the last time a slot was filtered out of the count.
+    TrimUnlootedCount();
+}
+
+void Loot::TrimUnlootedCount()
+{
+    uint32 expected = 0;
+
+    for (uint8 i = 0; i < items.size(); ++i)
+    {
+        LootItem const& item = items[i];
+        if (item.is_looted)
+            continue;
+
+        if (item.freeforall)
+        {
+            for (auto const& entry : m_playerFFAItems)
+            {
+                QuestItemList const* list = entry.second;
+                if (!list)
+                    continue;
+                for (QuestItem const& qi : *list)
+                    if (qi.index == i && !qi.is_looted)
+                        ++expected;
+            }
+        }
+        else if (item.conditionId)
+        {
+            if (item.is_counted)
+                ++expected;
+        }
+        else
+            ++expected;
+    }
+
+    for (uint8 i = 0; i < m_questItems.size(); ++i)
+    {
+        LootItem const& item = m_questItems[i];
+        if (item.is_looted)
+            continue;
+
+        uint32 slots = 0;
+        for (auto const& entry : m_playerQuestItems)
+        {
+            QuestItemList const* list = entry.second;
+            if (!list)
+                continue;
+            for (QuestItem const& qi : *list)
+                if (qi.index == i && QuestSlotReceivable(*this, item, qi, entry.first))
+                    ++slots;
+        }
+
+        if (!slots)
+            continue;
+
+        // Party loot is one count per player who can still receive it.
+        // Anything else is one shared copy, however many slots point at it.
+        expected += item.freeforall ? slots : 1u;
+    }
+
+    unlootedCount = expected > 255u ? 255u : uint8(expected);
 }
 
 //===================================================
@@ -747,11 +856,15 @@ void Loot::RemoveLooter(Player* player)
     m_playersLooting.erase(player->GetObjectGuid());
     if (reassign)
     {
+        Map* map = player->FindMap();
+        if (!map)
+            return;
+
         for (const auto& guid : m_playersLooting)
         {
-            if (auto player = ObjectAccessor::FindPlayer(guid); player && player->GetGroup())
+            if (Player* looter = map->GetPlayer(guid); looter && looter->GetGroup())
             {
-                groupLeaderGuid = player->GetGroup()->GetLeaderGuid();
+                groupLeaderGuid = looter->GetGroup()->GetLeaderGuid();
                 break;
             }
         }
@@ -1013,9 +1126,10 @@ ByteBuffer& operator<<(ByteBuffer& b, LootView const& lv)
             if (qi->is_looted || item.is_looted)
                 continue;
 
-            // Allow only the round robin player unless that player is not elligible for item
-            if (!item.freeforall && l.roundRobinPlayer != 0 && lv.viewer->GetGUID() != l.roundRobinPlayer
-                && lootPlayerQuestItems.find(l.roundRobinPlayer) != lootPlayerQuestItems.end())
+            // The slot is this viewer's (map key = player low GUID). Round robin
+            // applies to normal loot only. Hiding the quest slot left the shared
+            // count up while this window was empty.
+            if (!item.AllowedForPlayer(lv.viewer, l.GetLootTarget()))
                 continue;
 
             // allow loot
@@ -1118,6 +1232,37 @@ bool Loot::hasItemFor(Player* player) const
     if (nn_itr != lootPlayerNonQuestNonFFAConditionalItems.end())
     {
         QuestItemList* conditional_list =  nn_itr->second;
+        for (const auto& ci : *conditional_list)
+        {
+            LootItem const& item = items[ci.index];
+            if (!ci.is_looted && !item.is_looted)
+                return true;
+        }
+    }
+
+    return false;
+}
+
+bool Loot::hasNonQuestItemFor(Player* player) const
+{
+    QuestItemMap const& lootPlayerFFAItems = GetPlayerFFAItems();
+    QuestItemMap::const_iterator ffa_itr = lootPlayerFFAItems.find(player->GetGUIDLow());
+    if (ffa_itr != lootPlayerFFAItems.end())
+    {
+        QuestItemList* ffa_list = ffa_itr->second;
+        for (const auto& fi : *ffa_list)
+        {
+            LootItem const& item = items[fi.index];
+            if (!fi.is_looted && !item.is_looted)
+                return true;
+        }
+    }
+
+    QuestItemMap const& lootPlayerNonQuestNonFFAConditionalItems = GetPlayerNonQuestNonFFAConditionalItems();
+    QuestItemMap::const_iterator nn_itr = lootPlayerNonQuestNonFFAConditionalItems.find(player->GetGUIDLow());
+    if (nn_itr != lootPlayerNonQuestNonFFAConditionalItems.end())
+    {
+        QuestItemList* conditional_list = nn_itr->second;
         for (const auto& ci : *conditional_list)
         {
             LootItem const& item = items[ci.index];

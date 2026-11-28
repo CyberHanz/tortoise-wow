@@ -1,12 +1,85 @@
 
 #include "playerbot/playerbot.h"
 #include "PartyMemberValue.h"
+#include "playerbot/PartySearchDiag.h"
 #include "playerbot/PlayerbotAIConfig.h"
 #include "playerbot/ServerFacade.h"
 #include "FreeMoveValues.h"
 #include "LastMovementValue.h"
+#include <cinttypes>
+#include <cstdio>
 
 using namespace ai;
+
+namespace ai::party_search_diag
+{
+Scope::Scope(Player const& bot, char const* label)
+{
+    current = nullptr;
+    if (!enabled.load(std::memory_order_relaxed) || !BgAi::Current())
+        return;
+
+    // Private PRNG: do not perturb any gameplay draws or sample on bot GUID.
+    static thread_local uint32_t sequence = static_cast<uint32_t>(BgAi::SteadyNs());
+    sequence = sequence * 1664525u + 1013904223u;
+    if (sequence >> 24)
+        return;
+
+    sample = {};
+    value = label;
+    map = bot.GetMapId();
+    instance = bot.GetInstanceId();
+    wallStart = BgAi::SteadyNs();
+    sample.cpuOk = BgAi::ThreadCpuNs(cpuStart);
+    current = &sample;
+}
+
+Scope::~Scope()
+{
+    current = previous;
+    if (!value)
+        return;
+
+    uint64_t const wallNs = BgAi::SteadyNs() - wallStart;
+    uint64_t cpuEnd;
+    bool const cpuOk = sample.cpuOk && BgAi::ThreadCpuNs(cpuEnd);
+    char line[1536];
+    int size = std::snprintf(line, sizeof(line),
+        "PARTY_SEARCH_DIAG value=%s map=%" PRIu32 " inst=%" PRIu32 " sample_every=256 cpu_ok=%d"
+        " wall_ns=%" PRIu64 " cpu_ns=%" PRIu64 " grouped=%d"
+        " group_refs=%" PRIu64 " group_guids=%" PRIu64 " nearby_guids=%" PRIu64 " nearby_used=%" PRIu64
+        " candidate_guids=%" PRIu64 " classified=%" PRIu64 " player_checks=%" PRIu64 " pet_checks=%" PRIu64
+        " rpg_checks=%" PRIu64 " talent_under10=%" PRIu64 " aura_holders=%" PRIu64 " dispel_holders=%" PRIu64,
+        value, map, instance, cpuOk, wallNs, cpuOk ? cpuEnd - cpuStart : uint64_t{0}, sample.grouped,
+        sample.groupRefs, sample.groupGuids, sample.nearbyGuids, sample.nearbyUsed,
+        sample.candidateGuids, sample.classified, sample.playerChecks, sample.petChecks,
+        sample.rpgChecks, sample.talentUnder10, sample.auraHolders, sample.dispelHolders);
+
+    static constexpr char const* phases[] = {
+        "group", "nearby", "nearby_scan", "classify", "heal", "tank", "contains", "engine_contains",
+        "talent", "predicate", "aura", "dispel"
+    };
+    static_assert(sizeof(phases) / sizeof(phases[0]) == PhaseCount);
+    for (unsigned i = 0; i < PhaseCount && size > 0 && size < int(sizeof(line)); ++i)
+        size += std::snprintf(line + size, sizeof(line) - size, " %s_n=%" PRIu64 " %s_cpu_ns=%" PRIu64,
+            phases[i], sample.timings[i].calls, phases[i], cpuOk ? sample.timings[i].cpuNs : uint64_t{0});
+
+    if (size > 0 && size < int(sizeof(line)))
+        Log::Instance().out(LOG_PERFORMANCE, "%s", line);
+}
+}
+
+namespace
+{
+bool CheckPartyPredicate(FindPlayerPredicate& predicate, Unit* target,
+                         uint64_t party_search_diag::Sample::* counter)
+{
+    if (auto* sample = party_search_diag::current)
+        ++(sample->*counter);
+    party_search_diag::Timer timing(party_search_diag::Predicate);
+    return predicate.Check(target);
+}
+}
 
 Unit* PartyMemberValue::FindPartyMember(std::list<Player*>* party, FindPlayerPredicate &predicate, bool ignoreTanks)
 {
@@ -38,11 +111,11 @@ Unit* PartyMemberValue::FindPartyMember(std::list<Player*>* party, FindPlayerPre
         if (bot->GetGroup() && !player->IsInGroup(bot) && !CanFreeMoveValue::CanFreeMoveTo(ai, player))
             continue;
 
-        if (Check(player) && predicate.Check(player))
+        if (Check(player) && CheckPartyPredicate(predicate, player, &party_search_diag::Sample::playerChecks))
             return player;
 
         Pet* pet = player->GetPet();
-        if (pet && Check(pet) && predicate.Check(pet))
+        if (pet && Check(pet) && CheckPartyPredicate(predicate, pet, &party_search_diag::Sample::petChecks))
             return pet;
     }
 
@@ -51,6 +124,7 @@ Unit* PartyMemberValue::FindPartyMember(std::list<Player*>* party, FindPlayerPre
 
 Unit* PartyMemberValue::FindPartyMember(FindPlayerPredicate &predicate, bool ignoreOutOfGroup, bool ignoreTanks)
 {
+    auto* const sample = party_search_diag::current;
     Player* master = GetMaster();
 
     std::list<ObjectGuid> nearestPlayers;
@@ -58,8 +132,13 @@ Unit* PartyMemberValue::FindPartyMember(FindPlayerPredicate &predicate, bool ign
     Group* group = bot->GetGroup();
     if (group)
     {
+        party_search_diag::Timer groupTiming(party_search_diag::Group);
+        if (sample)
+            sample->grouped = true;
         for (GroupReference *ref = group->GetFirstMember(); ref; ref = ref->next())
         {
+            if (sample)
+                ++sample->groupRefs;
             if (!ref->getSource() || bot->GetMapId() != ref->getSource()->GetMapId()) continue;
 
             if (ref->getSource() != bot)
@@ -74,6 +153,8 @@ Unit* PartyMemberValue::FindPartyMember(FindPlayerPredicate &predicate, bool ign
                 }
             }
         }
+        if (sample)
+            sample->groupGuids += nearestPlayers.size();
     }
     
     bool allowBufOutOfGroupPlayers = !ignoreOutOfGroup;
@@ -92,16 +173,26 @@ Unit* PartyMemberValue::FindPartyMember(FindPlayerPredicate &predicate, bool ign
 
     if (allowBufOutOfGroupPlayers)
     {
+        party_search_diag::Timer nearbyTiming(party_search_diag::Nearby);
         std::list<ObjectGuid> nearestOutOfGroupPlayers;
         if (ai->AllowActivity(OUT_OF_PARTY_ACTIVITY))
             nearestOutOfGroupPlayers = AI_VALUE(std::list<ObjectGuid>, "nearest friendly players");
 
+        if (sample)
+            sample->nearbyGuids += nearestOutOfGroupPlayers.size();
         if (nearestOutOfGroupPlayers.size() < 100)
-            nearestPlayers.insert(nearestPlayers.end(), nearestOutOfGroupPlayers.begin(), nearestOutOfGroupPlayers.end());
+        {
+            if (sample)
+                sample->nearbyUsed += nearestOutOfGroupPlayers.size();
+            nearestPlayers.splice(nearestPlayers.end(), nearestOutOfGroupPlayers);
+        }
     }
 
     std::list<Player*> healers, tanks, others, masters;
     if (master) masters.push_back(master);
+    party_search_diag::Timer classifyTiming(party_search_diag::Classify);
+    if (sample)
+        sample->candidateGuids += nearestPlayers.size();
     for (std::list<ObjectGuid>::iterator i = nearestPlayers.begin(); i != nearestPlayers.end(); ++i)
     {
         Player* player = dynamic_cast<Player*>(ai->GetUnit(*i));
@@ -110,11 +201,20 @@ Unit* PartyMemberValue::FindPartyMember(FindPlayerPredicate &predicate, bool ign
             continue;
         }
 
-        if (ai->IsHeal(player))
+        // PARTY_ROLE_DEDUP_OPT_20261111: resolve exact map ownership before
+        // reading another bot's strategies. Keep the later check at selection.
+        Map const* candidateMap = player->FindMap();
+        if (!candidateMap || candidateMap != bot->FindMap())
+            continue;
+
+        if (sample)
+            ++sample->classified;
+        StrategyType const role = ai->GetPartyMemberRole(player, ignoreTanks);
+        if (role == STRATEGY_TYPE_HEAL)
         {
             healers.push_back(player);
         }
-        else if (ai->IsTank(player) && !ignoreTanks)
+        else if (role == STRATEGY_TYPE_TANK)
         {
             tanks.push_back(player);
         }
@@ -123,16 +223,10 @@ Unit* PartyMemberValue::FindPartyMember(FindPlayerPredicate &predicate, bool ign
             others.push_back(player);
         }
     }
+    classifyTiming.Stop();
 
-    std::list<std::list<Player*>* > lists;
-    lists.push_back(&healers);
-    lists.push_back(&tanks);
-    lists.push_back(&masters);
-    lists.push_back(&others);
-
-    for (std::list<std::list<Player*>* >::iterator i = lists.begin(); i != lists.end(); ++i)
+    for (auto* party : { &healers, &tanks, &masters, &others })
     {
-        std::list<Player*>* party = *i;
         Unit* target = FindPartyMember(party, predicate, ignoreTanks);
         if (target)
             return target;
@@ -144,7 +238,9 @@ Unit* PartyMemberValue::FindPartyMember(FindPlayerPredicate &predicate, bool ign
         {
             Unit* target = rpgTarget.GetCreature(bot->GetInstanceId());
 
-            if (target && sServerFacade.IsFriendlyTo(bot, target) && predicate.Check(target) && CanFreeMoveValue::CanFreeMoveTo(ai, target))
+            if (target && sServerFacade.IsFriendlyTo(bot, target) &&
+                CheckPartyPredicate(predicate, target, &party_search_diag::Sample::rpgChecks) &&
+                CanFreeMoveValue::CanFreeMoveTo(ai, target))
                 return target;
         }
     }

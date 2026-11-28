@@ -8,6 +8,7 @@
 #include "PvpTriggers.h"
 #include "RpgTriggers.h"
 #include "TravelTriggers.h"
+#include "playerbot/strategy/actions/TaxiDiscoveryAction.h"
 #include "RtiTriggers.h"
 #include "CureTriggers.h"
 #include "GuildTriggers.h"
@@ -85,6 +86,7 @@ namespace ai
             creators["enemy player near"] = [](PlayerbotAI* ai) { return new EnemyPlayerNear(ai); };
 
             creators["combat start"] = [](PlayerbotAI* ai) { return new CombatStartTrigger(ai); };
+            creators["sickness defense"] = [](PlayerbotAI* ai) { return new SicknessDefenseTrigger(ai); };
             creators["combat end"] = [](PlayerbotAI* ai) { return new CombatEndTrigger(ai); };
             creators["death"] = [](PlayerbotAI* ai) { return new DeathTrigger(ai); };
             creators["resurrect"] = [](PlayerbotAI* ai) { return new ResurrectTrigger(ai); };
@@ -155,6 +157,7 @@ namespace ai
 
             creators["far from loot target"] = [](PlayerbotAI* ai) { return new FarFromCurrentLootTrigger(ai); };
             creators["can loot"] = [](PlayerbotAI* ai) { return new CanLootTrigger(ai); };
+            creators["nearby quest object"] = [](PlayerbotAI* ai) { return new NearbyQuestObjectTrigger(ai); };
             creators["swimming"] = [](PlayerbotAI* ai) { return new IsSwimmingTrigger(ai); };
             creators["target changed"] = [](PlayerbotAI* ai) { return new TargetChangedTrigger(ai); };
 
@@ -172,6 +175,7 @@ namespace ai
             creators["no rpg target"] = [](PlayerbotAI* ai) { return new NoRpgTargetTrigger(ai); };
             creators["has rpg target"] = [](PlayerbotAI* ai) { return new HasRpgTargetTrigger(ai); };
             creators["far from rpg target"] = [](PlayerbotAI* ai) { return new FarFromRpgTargetTrigger(ai); };
+            creators["near undiscovered flight master"] = [](PlayerbotAI* ai) { return new NearUndiscoveredFlightMasterTrigger(ai); };
             creators["near rpg target"] = [](PlayerbotAI* ai) { return new NearRpgTargetTrigger(ai); };
             creators["no rti target"] = [](PlayerbotAI* ai) { return new NoRtiTrigger(ai); };
 
@@ -275,6 +279,10 @@ namespace ai
             creators["rpg enchant"] = [](PlayerbotAI* ai) { return new RpgEnchantTrigger(ai); };
             creators["rpg duel"] = [](PlayerbotAI* ai) { return new RpgDuelTrigger(ai); };
             creators["rpg item"] = [](PlayerbotAI* ai) { return new RpgItemTrigger(ai); };
+            creators["quest item use"] = [](PlayerbotAI* ai) { return new QuestItemUseTrigger(ai); };
+            creators["quest start item"] = [](PlayerbotAI* ai) { return new QuestStartItemTrigger(ai); }; // QUEST_ITEM_USE_20261122
+            creators["has nearby quest taker"] = [](PlayerbotAI* ai) { return new HasNearbyQuestTakerTrigger(ai); }; // CLASS_QUEST_TRAINER_PLAN_20261121
+            creators["travel taker in range"] = [](PlayerbotAI* ai) { return new TravelTakerInRangeTrigger(ai); }; // QUESTTAKER_WORK_FOCUS_20261122
             creators["rpg gossip talk"] = [](PlayerbotAI* ai) { return new RpgGossipTalkTrigger(ai); };
 
             creators["random jump"] = [](PlayerbotAI* ai) { return new RandomJumpTrigger(ai); };

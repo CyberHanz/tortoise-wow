@@ -14,6 +14,8 @@
 #include "playerbot/OrganicQuestCycle.h" // QUEST_CITY_GATE_R7_20261024
 #include "playerbot/PlayerbotAIConfig.h" // QUEST_CITY_GATE_R7_20261024
 #include "playerbot/FacilityTravelLimit.h" // FACILITY_TRAVEL_LIMIT_20261030
+#include "playerbot/ClassQuestTrainerPlan.h" // CLASS_QUEST_TRAINER_PLAN_20261121
+#include "TrainerValues.h" // CLASS_QUEST_TRAINER_PLAN_20261121
 #include "playerbot/ExplorationQuestTravel.h" // EXPLORATION_QUEST_TRAVEL_FIX_20261106
 
 static_assert(ai::facility_travel::PurposeGenericRpg == (uint32)ai::TravelDestinationPurpose::GenericRpg &&
@@ -733,6 +735,19 @@ bool ShouldTravelNamedValue::Calculate()
 
         if (AI_VALUE2(uint32, "train cost", trainerType) == 0) //Has nothing to train
             return false;
+
+        // CLASS_QUEST_TRAINER_PLAN_20261121: one rank the bot can pay for is
+        // enough to visit a class trainer. Learn() still skips the ranks
+        // that cost more than the money left for spells. Mount, trade and
+        // pet trainers keep the full-budget check.
+        if (trainerType == TRAINER_TYPE_CLASS)
+        {
+            uint32 const money = AI_VALUE2(uint32, "free money for", (uint32)NeedMoneyFor::spells);
+            uint32 affordable = 0;
+            uint32 cheapest = 0;
+            CountAffordableTrainerSpells(ai, trainerType, money, affordable, cheapest);
+            return class_quest_trainer::CanAffordPartialTraining(money, cheapest, affordable);
+        }
 
         if (!AI_VALUE2(bool, "has all money for", (uint32)budgetType))
             return false;

@@ -14,5 +14,8 @@ namespace ai
     protected:
         void FindUnits(std::list<Unit*> &targets) override;
         virtual bool AcceptUnit(Unit* unit) override;
+        // AI_VALUE_COST_20261106: the whole AcceptUnit test (a guid compare) runs
+        // before line of sight, so friendly creatures get no raycast.
+        virtual bool PreAcceptUnit(Unit* unit) override { return AcceptUnit(unit); }
 	};
 }

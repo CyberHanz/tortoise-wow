@@ -2,6 +2,7 @@
 #include "playerbot/playerbot.h"
 #include "HunterTriggers.h"
 #include "HunterActions.h"
+#include "CharacterDatabaseCache.h"
 
 using namespace ai;
 
@@ -29,6 +30,41 @@ bool HuntersPetLowHealthTrigger::IsActive()
 bool HunterPetNotHappy::IsActive()
 {
     return !AI_VALUE(bool, "pet happy") && !AI_VALUE2(bool, "mounted", "self target");
+}
+
+static bool HasCallableStoredPet(Player* player)
+{
+    return player && sCharacterDatabaseCache.GetCharacterPetByOwner(player->GetGUIDLow());
+}
+
+bool HunterNoPet::IsActive()
+{
+    if (AI_VALUE2(bool, "mounted", "self target"))
+        return false;
+
+    if (bot->GetPetGuid() || bot->GetPet())
+        return false;
+
+    // CanCastSpell("call pet") is true with no stored pet. Tame only when Call
+    // Pet's own lookup finds nothing, so an existing pet is never replaced.
+    if (HasCallableStoredPet(bot))
+        return false;
+
+    return ai->CanCastSpell("tame beast", bot, 0);
+}
+
+bool HunterCallPetTrigger::IsActive()
+{
+    if (AI_VALUE2(bool, "mounted", "self target"))
+        return false;
+
+    if (bot->GetPetGuid() || bot->GetPet())
+        return false;
+
+    if (!HasCallableStoredPet(bot))
+        return false;
+
+    return ai->CanCastSpell("call pet", bot, 0);
 }
 
 bool ViperStingOnAttackerTrigger::IsActive()

@@ -14,6 +14,7 @@
 #include "ItemEnchantmentMgr.h"
 
 #include "strategy/values/SharedValueContext.h"
+#include "playerbot/GearProgress.h" // GEAR_PROGRESS_W1_20261026
 
 char * strstri (const char* str1, const char* str2);
 
@@ -218,8 +219,8 @@ void RandomItemMgr::BuildRandomItemCache()
     }
     else
     {
-        sLog.outString("Building random item cache from %u items", sItemStorage.GetMaxEntry());
-        for (uint32 itemId = 0; itemId < sItemStorage.GetMaxEntry(); ++itemId)
+        sLog.outString("Building random item cache from %u items", sItemStorage.GetLegacyMaxEntry());
+        for (uint32 itemId = 0; itemId < sItemStorage.GetLegacyMaxEntry(); ++itemId) // TEMPLATE_RANGE_C1_20261025: legacy RNDBOT/shared range (not an organic limit)
         {
             ItemPrototype const* proto = sObjectMgr.GetItemPrototype(itemId);
             if (!proto)
@@ -949,7 +950,7 @@ void RandomItemMgr::BuildItemInfoCache()
 
     int32 sEntry;
 
-    for (uint32 entry = 0; entry < sCreatureStorage.GetMaxEntry(); entry++)
+    for (uint32 entry = 0; entry < sCreatureStorage.GetLegacyMaxEntry(); entry++) // TEMPLATE_RANGE_C1_20261025: legacy RNDBOT/shared range (not an organic limit)
     {
         sEntry = entry;
 
@@ -960,7 +961,7 @@ void RandomItemMgr::BuildItemInfoCache()
                 dropMap->insert(std::make_pair(lItem.itemid, sEntry));
     }
 
-    for (uint32 entry = 0; entry < sGOStorage.GetMaxEntry(); entry++)
+    for (uint32 entry = 0; entry < sGOStorage.GetLegacyMaxEntry(); entry++) // TEMPLATE_RANGE_C1_20261025: legacy RNDBOT/shared range (not an organic limit)
     {
         sEntry = entry;
 
@@ -973,13 +974,13 @@ void RandomItemMgr::BuildItemInfoCache()
 
     sLog.outString("Loaded %d loot templates...", (uint32)dropMap->size());
 
-    sLog.outString("Calculating stat weights for %d items...", sItemStorage.GetMaxEntry());
-    BarGoLink bar(sItemStorage.GetMaxEntry());
+    sLog.outString("Calculating stat weights for %d items...", sItemStorage.GetLegacyMaxEntry());
+    BarGoLink bar(sItemStorage.GetLegacyMaxEntry());
 
     CharacterDatabase.BeginTransaction();
 
     // generate stat weights for classes/specs
-    for (uint32 itemId = 0; itemId < sItemStorage.GetMaxEntry(); ++itemId)
+    for (uint32 itemId = 0; itemId < sItemStorage.GetLegacyMaxEntry(); ++itemId) // TEMPLATE_RANGE_C1_20261025: legacy RNDBOT/shared range (not an organic limit)
     {
         bar.step();
 
@@ -1474,7 +1475,7 @@ void RandomItemMgr::BuildItemInfoCache()
     delete dropMap;
 }
 
-uint32 RandomItemMgr::CalculateStatWeight(uint8 playerclass, uint8 spec, ItemPrototype const* proto, ItemSpecType& itSpec)
+uint32 RandomItemMgr::CalculateStatWeight(uint8 playerclass, uint8 spec, ItemPrototype const* proto, ItemSpecType& itSpec, bool preciseDps)
 {
     uint32 specType = ITEM_SPEC_NONE;
     uint32 statWeight = 0;
@@ -1640,6 +1641,21 @@ uint32 RandomItemMgr::CalculateStatWeight(uint8 playerclass, uint8 spec, ItemPro
         {
             if (proto->Damage[i].DamageMax == 0)
                 break;
+
+            // GEAR_WARRIOR_W2_20261026 F4: organic TESTBOTs (preciseDps) weigh dps with its decimals;
+            // the uint32 truncation below stays for every other caller (equip cache, RNDBOTs).
+            if (preciseDps)
+            {
+                float const preciseDpsValue = (proto->Damage[i].DamageMin + proto->Damage[i].DamageMax) / (float)(proto->Delay / 1000.0f) / 2;
+                char const* const dpsStat = proto->IsRangedWeapon() ? "rgddps" : "mledps";
+                for (auto const& scaleStat : m_weightScales[spec].stats)
+                    if (scaleStat.stat == dpsStat)
+                    {
+                        statWeight += ai::gear_progress::PreciseDpsWeight(std::int32_t(scaleStat.weight), preciseDpsValue);
+                        break;
+                    }
+                continue;
+            }
 
             dps = (proto->Damage[i].DamageMin + proto->Damage[i].DamageMax) / (float)(proto->Delay / 1000.0f) / 2;
             if (dps)
@@ -2065,6 +2081,8 @@ uint32 RandomItemMgr::CalculateStatWeight(uint8 playerclass, uint8 spec, ItemPro
 #endif
 
     // limit speed for tank weapons
+    // GEAR_WARRIOR_W2_20261026 F3: organic warriors without a real spec no longer weigh as
+    // spec 3 (GetPlayerSpecName F1), so this limit only applies to real prot warriors.
     if (!isWhitelist && spec == 3 && proto->IsWeapon() && proto->Delay > 2300)
         return 0;
 
@@ -2459,32 +2477,73 @@ uint32 RandomItemMgr::CalculateSocketWeight(uint8 playerclass, ItemQualifier& qu
 }
 
 
-uint32 RandomItemMgr::ItemStatWeight(Player* player, ItemQualifier& qualifier)
+uint32 RandomItemMgr::ItemStatWeight(Player* player, ItemQualifier& qualifier, uint32 specId)
 {
     ItemSpecType itSpec;
-    uint32 weight = CalculateStatWeight(player->getClass(), GetPlayerSpecId(player), qualifier.GetProto(), itSpec);
+    specId = specId ? specId : GetPlayerSpecId(player);
+    // GEAR_WARRIOR_W2_20261026 F4: dps with decimals for organic TESTBOTs only.
+    bool const organicPreciseDps = player->GetSession() &&
+        sPlayerbotAIConfig.IsOrganicCreateBotAccount(player->GetSession()->GetAccountId());
+    uint32 weight = CalculateStatWeight(player->getClass(), specId, qualifier.GetProto(), itSpec, organicPreciseDps);
     if(qualifier.GetEnchantId())
-        weight += CalculateEnchantWeight(player->getClass(), GetPlayerSpecId(player), qualifier.GetEnchantId());
+        weight += CalculateEnchantWeight(player->getClass(), specId, qualifier.GetEnchantId());
     if (qualifier.GetRandomPropertyId())
-        weight += CalculateRandomPropertyWeight(player->getClass(), GetPlayerSpecId(player), qualifier.GetRandomPropertyId());
+        weight += CalculateRandomPropertyWeight(player->getClass(), specId, qualifier.GetRandomPropertyId());
     if(qualifier.GetGem1())
-        weight += CalculateGemWeight(player->getClass(), GetPlayerSpecId(player), qualifier.GetGem1());
+        weight += CalculateGemWeight(player->getClass(), specId, qualifier.GetGem1());
     if (qualifier.GetGem2())
-        weight += CalculateGemWeight(player->getClass(), GetPlayerSpecId(player), qualifier.GetGem2());
+        weight += CalculateGemWeight(player->getClass(), specId, qualifier.GetGem2());
     if (qualifier.GetGem3())
-        weight += CalculateGemWeight(player->getClass(), GetPlayerSpecId(player), qualifier.GetGem3());
+        weight += CalculateGemWeight(player->getClass(), specId, qualifier.GetGem3());
     if (qualifier.GetGem4())
-        weight += CalculateGemWeight(player->getClass(), GetPlayerSpecId(player), qualifier.GetGem4());
+        weight += CalculateGemWeight(player->getClass(), specId, qualifier.GetGem4());
 
-    weight += CalculateSocketWeight(player->getClass(), qualifier, GetPlayerSpecId(player));
+    weight += CalculateSocketWeight(player->getClass(), qualifier, specId);
+
+    // GEAR_PROGRESS_W1_20261026 P: organic TESTBOTs below level 20 also value armor
+    // and stamina for every spec (most weight scales have neither, so white gear
+    // scored 0), plus weapon dps for specs whose scale has no dps weight (casters).
+    // Full bonus up to level 10, linear to 0 at level 20. Every other player and
+    // bot, and every level >= 20, get the unchanged weight.
+    ItemPrototype const* const proto = qualifier.GetProto();
+    if (proto && player->GetLevel() < ai::gear_progress::kMaxLevel && player->GetSession() &&
+        sPlayerbotAIConfig.IsOrganicCreateBotAccount(player->GetSession()->GetAccountId()))
+    {
+        int32 stamina = 0;
+        for (int i = 0; i < MAX_ITEM_PROTO_STATS; ++i)
+            if (proto->ItemStat[i].ItemStatType == ITEM_MOD_STAMINA && proto->ItemStat[i].ItemStatValue > 0)
+                stamina += proto->ItemStat[i].ItemStatValue;
+
+        uint32 dpsTenths = 0;
+        bool dpsUnweighted = false;
+        if (proto->Class == ITEM_CLASS_WEAPON)
+        {
+            for (int i = 0; i < MAX_ITEM_PROTO_DAMAGES; ++i)
+            {
+                if (proto->Damage[i].DamageMax == 0)
+                    break;
+                dpsTenths += ai::gear_progress::DpsTenths(proto->Damage[i].DamageMin, proto->Damage[i].DamageMax, proto->Delay);
+            }
+
+            dpsUnweighted = true;
+            auto const scale = m_weightScales.find(specId);
+            if (scale != m_weightScales.end())
+                for (auto const& stat : scale->second.stats)
+                    if ((stat.stat == "mledps" || stat.stat == "rgddps") && stat.weight > 0)
+                        dpsUnweighted = false;
+        }
+
+        uint32 const bonus = ai::gear_progress::LevelingBonus(player->GetLevel(), proto->Armor, stamina, dpsTenths, dpsUnweighted);
+        weight = (weight > 0xFFFFFFFFu - bonus) ? 0xFFFFFFFFu : weight + bonus;
+    }
 
     return weight;
 }
 
-uint32 RandomItemMgr::ItemStatWeight(Player* player, Item* item)
+uint32 RandomItemMgr::ItemStatWeight(Player* player, Item* item, uint32 specId)
 {
     ItemQualifier itemQualifier(item);
-    return ItemStatWeight(player, itemQualifier);
+    return ItemStatWeight(player, itemQualifier, specId);
 }
 
 uint32 RandomItemMgr::CalculateSingleStatWeight(uint8 playerclass, uint8 spec, std::string stat, int32 value)
@@ -2618,7 +2677,18 @@ std::string RandomItemMgr::GetPlayerSpecName(Player* player)
         break;
     case CLASS_WARRIOR:
         if (tab == 2)
+        {
             specName = "prot";
+            // GEAR_WARRIOR_W2_20261026 F1: tab 2 is also the AiFactory default for a warrior
+            // below level 10 / without spent talents. Organic TESTBOTs then weigh gear as arms
+            // (no tank weights, no prot armor whitelist, no prot weapon-speed limit). The
+            // combat strategy uses AiFactory::GetPlayerSpecTab and is unchanged.
+            if (player->GetSession() &&
+                ai::gear_progress::UseLevelingWarriorGearSpec(
+                    sPlayerbotAIConfig.IsOrganicCreateBotAccount(player->GetSession()->GetAccountId()),
+                    player->GetLevel(), player->CalculateTalentsPoints() > player->GetFreeTalentPoints()))
+                specName = "arms";
+        }
         else if (tab == 1)
             specName = "fury";
         else
@@ -2638,7 +2708,10 @@ std::string RandomItemMgr::GetPlayerSpecName(Player* player)
         else if (tab == 1)
         {
             specName = "feraltank";
-            if (player->GetLevel() > 19 && urand(0, 100) > 50)
+            // GEAR_PIPELINE_W1_20261124: bot comparisons need a stable role;
+            // real-player callers retain their previous behavior. No weight changes.
+            if (player->GetLevel() > 19 && (GetBotAI(player) && !GetBotAI(player)->IsRealPlayer()
+                ? !GetBotAI(player)->IsTank(player) : urand(0, 100) > 50))
                 specName = "feraldps";
         }
         else if (tab == 2)
@@ -3312,7 +3385,7 @@ void RandomItemMgr::BuildEquipCache()
     if (results)
     {
         sLog.outString("Loading equipment cache for %d classes, %d levels, %d slots, %d quality from %d items",
-                MAX_CLASSES, maxLevel, EQUIPMENT_SLOT_END, ITEM_QUALITY_ARTIFACT, sItemStorage.GetMaxEntry());
+                MAX_CLASSES, maxLevel, EQUIPMENT_SLOT_END, ITEM_QUALITY_ARTIFACT, sItemStorage.GetLegacyMaxEntry());
         int count = 0;
         do
         {
@@ -3335,7 +3408,7 @@ void RandomItemMgr::BuildEquipCache()
     {
         uint64 total = uint64(MAX_CLASSES * 3 * maxLevel * EQUIPMENT_SLOT_END * ITEM_QUALITY_ARTIFACT);
         sLog.outString("Building equipment cache for %d classes, %d specs, %d levels, %d slots, %d quality from %d items (%zu total)",
-                MAX_CLASSES, MAX_STAT_SCALES, maxLevel, EQUIPMENT_SLOT_END, ITEM_QUALITY_ARTIFACT, sItemStorage.GetMaxEntry(), total);
+                MAX_CLASSES, MAX_STAT_SCALES, maxLevel, EQUIPMENT_SLOT_END, ITEM_QUALITY_ARTIFACT, sItemStorage.GetLegacyMaxEntry(), total);
 
         BarGoLink bar(total);
         // Tracks how many items were cached for each stat-weight spec, so we can
@@ -3378,7 +3451,7 @@ void RandomItemMgr::BuildEquipCache()
                             BotEquipKey key(level, clazz, spec, slot, quality);
 
                             RandomItemList items;
-                            for (uint32 itemId = 0; itemId < sItemStorage.GetMaxEntry(); ++itemId)
+                            for (uint32 itemId = 0; itemId < sItemStorage.GetLegacyMaxEntry(); ++itemId) // TEMPLATE_RANGE_C1_20261025: legacy RNDBOT/shared range (not an organic limit)
                             {
                                 ItemPrototype const* proto = sObjectMgr.GetItemPrototype(itemId);
                                 if (!proto)
@@ -3560,7 +3633,7 @@ void RandomItemMgr::BuildPotionCache()
         {
             uint32 effect = effects[i];
 
-            for (uint32 itemId = 0; itemId < sItemStorage.GetMaxEntry(); ++itemId)
+            for (uint32 itemId = 0; itemId < sItemStorage.GetLegacyMaxEntry(); ++itemId) // TEMPLATE_RANGE_C1_20261025: legacy RNDBOT/shared range (not an organic limit)
             {
                 ItemPrototype const* proto = sObjectMgr.GetItemPrototype(itemId);
                 if (!proto)
@@ -3631,7 +3704,7 @@ void RandomItemMgr::BuildFoodCache()
         {
             uint32 category = categories[i];
 
-            for (uint32 itemId = 0; itemId < sItemStorage.GetMaxEntry(); ++itemId)
+            for (uint32 itemId = 0; itemId < sItemStorage.GetLegacyMaxEntry(); ++itemId) // TEMPLATE_RANGE_C1_20261025: legacy RNDBOT/shared range (not an organic limit)
             {
                 ItemPrototype const* proto = sObjectMgr.GetItemPrototype(itemId);
                 if (!proto)
@@ -3775,7 +3848,7 @@ void RandomItemMgr::BuildTradeCache()
 	int counter4 = 0;
     for (uint32 level = 1; level <= maxLevel+1; level+=10)
     {
-        for (uint32 itemId = 0; itemId < sItemStorage.GetMaxEntry(); ++itemId)
+        for (uint32 itemId = 0; itemId < sItemStorage.GetLegacyMaxEntry(); ++itemId) // TEMPLATE_RANGE_C1_20261025: legacy RNDBOT/shared range (not an organic limit)
         {
             ItemPrototype const* proto = sObjectMgr.GetItemPrototype(itemId);
             if (!proto)
@@ -3820,7 +3893,7 @@ std::vector<uint32> RandomItemMgr::GetGemsList()
 #ifndef MANGOSBOT_ZERO
     if (_gems.empty())
     {
-        for (uint32 itemId = 0; itemId < sItemStorage.GetMaxEntry(); ++itemId)
+        for (uint32 itemId = 0; itemId < sItemStorage.GetLegacyMaxEntry(); ++itemId) // TEMPLATE_RANGE_C1_20261025: legacy RNDBOT/shared range (not an organic limit)
         {
             ItemPrototype const* proto = sObjectMgr.GetItemPrototype(itemId);
             if (!proto)
@@ -3860,9 +3933,9 @@ void RandomItemMgr::BuildRarityCache()
     }
     else
     {
-        sLog.outBasic("Building item rarity cache from %u items", sItemStorage.GetMaxEntry());
-        BarGoLink bar(sItemStorage.GetMaxEntry());
-        for (uint32 itemId = 0; itemId < sItemStorage.GetMaxEntry(); ++itemId)
+        sLog.outBasic("Building item rarity cache from %u items", sItemStorage.GetLegacyMaxEntry());
+        BarGoLink bar(sItemStorage.GetLegacyMaxEntry());
+        for (uint32 itemId = 0; itemId < sItemStorage.GetLegacyMaxEntry(); ++itemId) // TEMPLATE_RANGE_C1_20261025: legacy RNDBOT/shared range (not an organic limit)
         {
             bar.step();
             ItemPrototype const* proto = sObjectMgr.GetItemPrototype(itemId);
@@ -3974,15 +4047,15 @@ void RandomItemMgr::BuildRarityCache()
                 }
             }
         }
-        sLog.outString("Item rarity cache built from %u items", sItemStorage.GetMaxEntry());
+        sLog.outString("Item rarity cache built from %u items", sItemStorage.GetLegacyMaxEntry());
     }
 }
 
 #ifdef MANGOSBOT_TWO
 void RandomItemMgr::BuildGlyphCache()
 {
-    sLog.outString("Building glyphCache", sItemStorage.GetMaxEntry());
-    for (uint32 itemId = 0; itemId < sItemStorage.GetMaxEntry(); ++itemId)
+    sLog.outString("Building glyphCache", sItemStorage.GetLegacyMaxEntry());
+    for (uint32 itemId = 0; itemId < sItemStorage.GetLegacyMaxEntry(); ++itemId) // TEMPLATE_RANGE_C1_20261025: legacy RNDBOT/shared range (not an organic limit)
     {
         ItemPrototype const* proto = sObjectMgr.GetItemPrototype(itemId);
         if (!proto)

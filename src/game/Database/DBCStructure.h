@@ -829,6 +829,19 @@ struct TaxiPathNodeEntry
     uint32    delay;                                        // 8        m_delay
 };
 
+// TransportAnimation.dbc: client animation key frames of GAMEOBJECT_TYPE_TRANSPORT
+// (elevators, trams). Offsets are relative to the game object's spawn position.
+struct TransportAnimationEntry
+{
+    //uint32  Id;                                           // 0        m_ID (sort key, not stored)
+    uint32    TransportEntry;                               // 1        m_TransportID (gameobject entry)
+    uint32    TimeSeg;                                      // 2        m_TimeIndex (ms)
+    float     X;                                            // 3        m_PosX
+    float     Y;                                            // 4        m_PosY
+    float     Z;                                            // 5        m_PosZ
+    //uint32  MovementId;                                   // 6        m_SequenceID
+};
+
 struct WMOAreaTableEntry
 {
     uint32 Id;                                              // 0        m_ID index

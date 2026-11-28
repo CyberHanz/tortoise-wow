@@ -3,6 +3,8 @@
 #include "playerbot/strategy/Action.h"
 #include "MovementActions.h"
 #include "playerbot/strategy/values/LastMovementValue.h"
+#include "EnvHazardGeometry.h" // ENV_HAZARD_ENDPOINT_20261020
+#include "playerbot/NpcLosCache.h" // NPC_LOS_FIX_20261101
 
 namespace ai
 {
@@ -25,6 +27,9 @@ namespace ai
         virtual std::vector<std::string> GetUsedActions() { return {}; }
         virtual std::vector<std::string> GetUsedValues() { return { "rpg target" , "ignore rpg target" ,  "travel target" , "can move around" }; }
 #endif 
+    private:
+        env_hazard::EndpointCache m_envHazardCache; // ENV_HAZARD_ENDPOINT_20261020: per bot
+        npc_los_fix::ApproachCache m_npcLosCache; // NPC_LOS_FIX_20261101: per bot
     };
 
 }

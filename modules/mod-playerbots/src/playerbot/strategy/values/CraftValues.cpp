@@ -170,6 +170,7 @@ bool ShouldCraftSpellValue::Calculate()
                 }
                 case ItemUsage::ITEM_USAGE_NONE:
                 case ItemUsage::ITEM_USAGE_KEEP:
+                case ItemUsage::ITEM_USAGE_FUTURE:
                 case ItemUsage::ITEM_USAGE_BROKEN_EQUIP:
                 case ItemUsage::ITEM_USAGE_GUILD_TASK:
                 {

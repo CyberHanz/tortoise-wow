@@ -90,10 +90,7 @@ namespace ai
     public:
         LeaveFarAwayAction(PlayerbotAI* ai) : LeaveGroupAction(ai, "leave far away") {}
 
-        virtual bool Execute(Event& event) override
-        {
-            return Leave(ai->GetGroupMaster());
-        }
+        virtual bool Execute(Event& event) override;
 
         virtual bool isUseful() override;
 

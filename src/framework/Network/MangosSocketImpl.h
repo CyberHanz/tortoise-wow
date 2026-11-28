@@ -94,7 +94,9 @@ int MangosSocket<SessionType, SocketName, Crypt>::SendPacket(const WorldPacket& 
     if (closing_)
         return -1;
 
-    if (((SocketName*)this)->iSendPacket(pct) == -1)
+    // A queued packet precedes every new packet, even if a smaller new packet
+    // would fit in the output buffer. Encrypt only when appending to that buffer.
+    if (!m_PacketQueue.is_empty() || ((SocketName*)this)->iSendPacket(pct) == -1)
     {
         WorldPacket* npct;
 

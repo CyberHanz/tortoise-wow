@@ -703,6 +703,32 @@ namespace
 
         return name;
     }
+
+    // Equipped-item clickability (2026-09-20): BuildItemContextBlock()
+    // already resolves the current slot item via CurrentItemInSlot() and
+    // writes its display name as currentEquipped=. LinkifyItemMentions()
+    // can only wrap that name when a real qualifier is in the caller's
+    // linkable set. Construct the qualifier from the live Item* (item id,
+    // enchant, random property) -- never from the display name -- and store
+    // GetLinkQualifier(), the same format parseItemQualifiers() /
+    // LinkifyItemMentions() already use (linkQualifier=true). Weapon,
+    // armor, ring, and trinket all go through this same CurrentItemInSlot()
+    // result; empty/unresolvable items are skipped, not guessed.
+    void AddEquippedItemToLinkableQualifiers(std::set<std::string>* outLinkableQualifiers, Item* item)
+    {
+        if (!outLinkableQualifiers || !item)
+            return;
+
+        ItemPrototype const* proto = item->GetProto();
+        if (!proto || !proto->ItemId)
+            return;
+
+        ItemQualifier qualifier(item);
+        if (!qualifier.GetId() || !qualifier.GetProto())
+            return;
+
+        outLinkableQualifiers->insert(qualifier.GetLinkQualifier());
+    }
 }
 
 // Speaker/player-grounding, step 1 -- see the declaration in ChatHelper.h
@@ -804,7 +830,7 @@ std::string ChatHelper::BuildItemContextBlock(const std::string& message, Player
     return BuildItemContextBlock(parseItemQualifiers(message), bot);
 }
 
-std::string ChatHelper::BuildItemContextBlock(std::set<std::string> const& qualifierStrings, Player* bot, std::set<std::string>* outResolvedQualifiers)
+std::string ChatHelper::BuildItemContextBlock(std::set<std::string> const& qualifierStrings, Player* bot, std::set<std::string>* outResolvedQualifiers, std::set<std::string>* outLinkableQualifiers)
 {
     if (qualifierStrings.empty())
         return "";
@@ -829,6 +855,8 @@ std::string ChatHelper::BuildItemContextBlock(std::set<std::string> const& quali
         ++resolvedCount;
         if (outResolvedQualifiers)
             outResolvedQualifiers->insert(qualifierString);
+        if (outLinkableQualifiers)
+            outLinkableQualifiers->insert(qualifierString);
 
         std::string name = proto->Name1;
         if (loc_idx >= 0)
@@ -895,7 +923,10 @@ std::string ChatHelper::BuildItemContextBlock(std::set<std::string> const& quali
                 // stat-weight/comparison logic is introduced here.
                 Item* currentItem = ItemUsageValue::CurrentItemInSlot(proto, bot);
                 if (currentItem)
+                {
                     out << " currentEquipped=\"" << GetItemDisplayName(currentItem, loc_idx) << "\"";
+                    AddEquippedItemToLinkableQualifiers(outLinkableQualifiers, currentItem);
+                }
                 else
                     out << " currentEquipped=empty";
 
@@ -1016,10 +1047,13 @@ std::string ChatHelper::BuildItemContextBlock(std::set<std::string> const& quali
 // it) and swaps every plain-text occurrence for formatItem()'s real link.
 // count=1/total=0 in the formatItem() call below reproduces exactly
 // "|c<color>|Hitem:<qualifier>|h[<name>]|h|r" with no "xN"/"(N)" suffix.
+// A name already wrapped as |h[Name]|h is skipped (never double-wrap); a
+// line that already contains some other itemlink is still scanned so a
+// later plain-text equipped-item name on the same line can be linkified.
 std::string ChatHelper::LinkifyItemMentions(const std::string& line, const std::set<std::string>& qualifierStrings)
 {
-    if (qualifierStrings.empty() || line.find("|Hitem:") != std::string::npos)
-        return line; // nothing to link, or the reply already contains a real item link -- never double-wrap.
+    if (qualifierStrings.empty())
+        return line;
 
     auto isBoundaryChar = [](unsigned char c) { return std::isalnum(c) == 0; };
 
@@ -1079,6 +1113,16 @@ std::string ChatHelper::LinkifyItemMentions(const std::string& line, const std::
 
                 if (leftOk && rightOk)
                 {
+                    // Already wrapped as |h[Name]|h -- the player's original
+                    // itemlink, or a qualifier we already replaced on this
+                    // line. Skip rather than double-wrap, but keep scanning
+                    // so a later plain-text name on the same line can still
+                    // be linkified.
+                    if (pos >= 3 && result.compare(pos - 3, 3, "|h[") == 0)
+                    {
+                        pos += name.size();
+                        continue;
+                    }
                     result.replace(pos, name.size(), link);
                     pos += link.size(); // skip past the inserted link -- its own "[name]" text must not be re-matched.
                     continue;
@@ -2430,6 +2474,13 @@ std::vector<uint32> ChatHelper::SpellIds(const std::string& name)
         return {};
 
     return spells->second;
+}
+
+// AI_VALUE_COST2_20261107: see ChatHelper.h.
+std::vector<uint32> const* ChatHelper::SpellIdsPtr(const std::string& name)
+{
+    auto const spells = spellIds.find(name);
+    return spells == spellIds.end() ? nullptr : &spells->second;
 }
 
 std::vector<std::string> ChatHelper::splitString(const std::string& text, const std::string& delimiter)

@@ -9,6 +9,20 @@
 namespace BackgroundWorld
 {
 enum class Motion { Idle, Random, Other };
+
+enum ScriptReason : uint8_t
+{
+    ScriptReasonNone          = 0,
+    ScriptReasonScriptId      = 1u << 0,
+    ScriptReasonNonOrdinaryAI = 1u << 1,
+    ScriptReasonZoneScript    = 1u << 2,
+    ScriptReasonWorldBoss     = 1u << 3,
+    ScriptReasonEscort        = 1u << 4,
+    ScriptReasonInitAI        = 1u << 5,
+    ScriptReasonEvade         = 1u << 6,
+    ScriptReasonNoAI          = 1u << 7
+};
+
 struct CreatureState
 {
     bool continent = false;
@@ -20,6 +34,7 @@ struct CreatureState
     bool auras = false;
     bool casting = false;
     bool scripted = false;
+    uint8_t scriptReasons = ScriptReasonNone;
     bool active = false;
     bool transport = false;
     Motion motion = Motion::Other;

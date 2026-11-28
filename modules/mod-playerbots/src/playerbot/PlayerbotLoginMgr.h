@@ -20,6 +20,9 @@ namespace ai
 		// a server configured above 60 the old DEFAULT_MAX_LEVEL + 1 array was
 		// indexed out of bounds by GetLevel() below - a silent write past the end.
 		int32 levelBucket[PLAYER_STRONG_MAX_LEVEL + 1];
+		// Online room per ai::BotPopulation (none, rndbot, testbot) for
+		// AiPlayerbot.PopulationMode. Unused without a mode.
+		int32 populationBucket[3];
 		RealPlayerInfos realPlayerInfos;
 	};
 
@@ -62,6 +65,7 @@ namespace ai
 		BG,
 		ARENA,
 		INSTANCE,
+		POPULATION,
 		LOGIN_OK
 	};
 
@@ -81,6 +85,7 @@ namespace ai
 		,{LoginCriterionFailType::BG , "BG"}
 		,{LoginCriterionFailType::ARENA , "ARENA"}
 		,{LoginCriterionFailType::INSTANCE , "INSTANCE"}
+		,{LoginCriterionFailType::POPULATION , "POPULATION"}
 		,{LoginCriterionFailType::LOGIN_OK, "LOGIN_OK"} };
 
 	typedef std::vector <std::pair<LoginCriterionFailType, std::function<bool(const PlayerLoginInfo&, const LoginSpace&)>>> LoginCriteria;
@@ -97,6 +102,7 @@ namespace ai
 		uint8 GetRace() const { return race; }
 		uint8 GetClass() const { return cls; }
 		uint32 GetLevel() const;
+		uint8 GetPopulation() const { return population; }
 		Player* GetPlayer() const { return sObjectMgr.GetPlayer(ObjectGuid(HIGHGUID_PLAYER, guid), false); }
 		bool IsNearPlayer(const LoginSpace& space) const;
 		bool IsOnPlayerMap(const LoginSpace& space) const;
@@ -134,6 +140,7 @@ namespace ai
 		WorldPosition position;
 		uint32 groupId;
 		uint32 guildId;
+		uint8 population = 0;
 
 		SqlQueryHolder* holder = nullptr;
 		HolderState holderState = HolderState::HOLDER_EMPTY;

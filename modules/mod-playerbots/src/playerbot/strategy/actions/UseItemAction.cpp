@@ -1,5 +1,6 @@
 
 #include "playerbot/playerbot.h"
+#include "playerbot/DisableProfessions.h" // DISABLE_PROFESSIONS_20261104
 #include "UseItemAction.h"
 
 #include "playerbot/PlayerbotAIConfig.h"
@@ -11,6 +12,9 @@
 #include "TellLosAction.h"
 #include "playerbot/strategy/values/ItemUsageValue.h"
 #include "playerbot/strategy/values/ItemCountValue.h"
+#include "playerbot/QuestLockKeyUse.h" // QUEST_LOCK_KEY_USE_20261107
+#include "playerbot/GoItemTarget.h" // GO_ITEM_TARGET_FIX_20261107
+#include "playerbot/strategy/values/QuestValues.h" // QUEST_ITEM_USE_20261122
 #include "playerbot/TravelMgr.h"
 
 using namespace ai;
@@ -192,6 +196,25 @@ bool IsTargetValidForItemUse(uint32 itemID, Unit* target)
     }
 
     return false;
+}
+
+// QUEST_LOCK_KEY_USE_20261107: the gameobject's lock has a LOCK_KEY_ITEM case
+// for exactly this item (one DBC lookup, no world scan).
+static bool GameObjectLockTakesKeyItem(GameObject* gameObject, uint32 itemId)
+{
+    GameObjectInfo const* goInfo = gameObject ? gameObject->GetGOInfo() : nullptr;
+    uint32 const lockId = goInfo ? goInfo->GetLockId() : 0;
+    LockEntry const* lock = lockId ? sLockStore.LookupEntry(lockId) : nullptr;
+    if (!lock)
+        return false;
+    uint32 types[MAX_LOCK_CASE];
+    uint32 indexes[MAX_LOCK_CASE];
+    for (int i = 0; i < MAX_LOCK_CASE; ++i)
+    {
+        types[i] = uint32(lock->Type[i]);
+        indexes[i] = uint32(lock->Index[i]);
+    }
+    return quest_lock_key::LockAcceptsKeyItem(types, indexes, MAX_LOCK_CASE, itemId);
 }
 
 bool RequiresItemToUse(const ItemPrototype* itemProto, PlayerbotAI* ai, Player* bot)
@@ -385,6 +408,7 @@ bool UseAction::UseItem(Player* requester, uint32 itemId, Item* target)
 
 bool UseAction::UseItemInternal(Player* requester, uint32 itemId, Unit* unit, GameObject* gameObject, Item* item)
 {
+    lastItemUse = ItemUseOutcome(); // QUEST_ITEM_CAST_STOP_20261122
     // Check for valid item ID
     const ItemPrototype* proto = sObjectMgr.GetItemPrototype(itemId);
     if (!proto)
@@ -409,8 +433,10 @@ bool UseAction::UseItemInternal(Player* requester, uint32 itemId, Unit* unit, Ga
     }
 
     // If bot has no item cheat (or other conditions) it needs to own the item to cast
+    // QUEST_LOCK_KEY_USE_20261107: also when the target gameobject's lock opens
+    // with this item: Spell::CanOpenLock needs it as the cast item.
     Item* itemUsed = nullptr;
-    if (RequiresItemToUse(proto, ai, bot))
+    if (RequiresItemToUse(proto, ai, bot) || (gameObject && GameObjectLockTakesKeyItem(gameObject, itemId)))
     {
         std::list<Item*> items = AI_VALUE2(std::list<Item*>, "inventory items", ChatHelper::formatQItem(itemId));
         if (!items.empty())
@@ -487,6 +513,7 @@ bool UseAction::UseItemInternal(Player* requester, uint32 itemId, Unit* unit, Ga
     // Check for item cooldown
     if (HasItemCooldown(itemId))
     {
+        lastItemUse.itemCooldown = true; // QUEST_ITEM_CAST_STOP_20261122
         if (verbose)
         {
             std::map<std::string, std::string> replyArgs;
@@ -592,7 +619,26 @@ bool UseAction::UseItemInternal(Player* requester, uint32 itemId, Unit* unit, Ga
             }
         }
         
-        if ((spellTargets & TARGET_FLAG_GAMEOBJECT || spellTargets & TARGET_FLAG_LOCKED) && !validTarget)
+        // GO_ITEM_TARGET_FIX_20261107: a given gameobject is also the target
+        // when an effect of the item spell targets TARGET_GAMEOBJECT. The
+        // Targets mask alone missed core flag 0x4000 (lock/open spells): the
+        // shim's TARGET_FLAG_LOCKED is 0x100 here, so those casts went to self.
+        bool goTargetEffect = false;
+        if (gameObject)
+        {
+            uint32 effects[MAX_EFFECT_INDEX];
+            uint32 targetsA[MAX_EFFECT_INDEX];
+            uint32 targetsB[MAX_EFFECT_INDEX];
+            for (int e = 0; e < MAX_EFFECT_INDEX; ++e)
+            {
+                effects[e] = uint32(spellInfo->Effect[e]);
+                targetsA[e] = uint32(spellInfo->EffectImplicitTargetA[e]);
+                targetsB[e] = uint32(spellInfo->EffectImplicitTargetB[e]);
+            }
+            goTargetEffect = go_item_target::HasGameObjectTargetEffect(effects, targetsA, targetsB, MAX_EFFECT_INDEX, TARGET_GAMEOBJECT);
+        }
+
+        if ((spellTargets & TARGET_FLAG_GAMEOBJECT || spellTargets & TARGET_FLAG_LOCKED || goTargetEffect) && !validTarget)
         {
             if (gameObject && gameObject->IsSpawned())
             {
@@ -680,7 +726,18 @@ bool UseAction::UseItemInternal(Player* requester, uint32 itemId, Unit* unit, Ga
                 ai->StopMoving();
             }
 
+            // QUEST_ITEM_CAST_STOP_20261122: the spell id is read before the
+            // start (a failed start deletes the spell); the cast time after a
+            // good start, as the SetDuration below does.
+            uint32 const startedSpell = spellInfo->Id;
             const SpellCastResult result = spell->ForceSpellStart(&targets);
+            if (lastItemUse.castResult < 0 || result != SPELL_CAST_OK)
+                lastItemUse.castResult = int32(result);
+            if (result == SPELL_CAST_OK && !lastItemUse.spellId)
+            {
+                lastItemUse.spellId = startedSpell;
+                lastItemUse.castMs = ai->GetSpellCastDuration(spell);
+            }
 
             // Check for using item on trade item
             bool successCast = result == SPELL_CAST_OK;
@@ -960,12 +1017,17 @@ bool UseAction::UseQuestGiverItem(Player* requester, Item* item)
     if (!bot->CanAddQuest(quest, true))
         return false;
 
-    bot->AddQuest(quest, nullptr);
+    // QUEST_START_ITEM_KEEP_20261121. Pass the item as the giver, the same way
+    // CMSG_QUESTGIVER_ACCEPT_QUEST does. Player::AddQuest keeps that slot when
+    // the item is a required objective or the quest source item, and destroys
+    // it only when it is neither. GiveQuestSourceItemIfNeed then supplies a
+    // missing source item up to SrcItemCount and does not add another copy
+    // once that amount is already held. Do not destroy the item here: the
+    // pointer may already have been freed inside AddQuest.
+    bot->AddQuest(quest, item);
 
     if (bot->CanCompleteQuest(quest->GetQuestId()))
         bot->CompleteQuest(quest->GetQuestId());
-
-    bot->DestroyItemCount(proto->ItemId, 1, true);
 
     if (verbose)
     {
@@ -1250,6 +1312,24 @@ bool UseSpellItemAction::isUseful()
 
 bool UseHearthStoneAction::Execute(Event& event)
 {
+    // GENERIC_DANGER_ESCAPE_FIX_20261115: use a real inventory item through
+    // the client opcode, including the core's spell start and item rules.
+    if (event.getSource() == "danger escape")
+    {
+        if (!bot->IsAlive() || bot->IsInCombat() || bot->GetTransport() ||
+            bot->IsTaxiFlying() || bot->IsBeingTeleported() || bot->IsMoving())
+            return false;
+        Item* stone = bot->GetItemByEntry(6948);
+        if (!stone || !AI_VALUE2(bool, "spell ready", 8690))
+            return false;
+
+        WorldPacket packet(CMSG_USE_ITEM, 5);
+        packet << uint8(stone->GetBagSlot()) << uint8(stone->GetSlot()) << uint8(0) << uint16(TARGET_FLAG_SELF);
+        bot->GetSession()->HandleUseItemOpcode(packet);
+        Spell const* cast = bot->GetCurrentSpell(CURRENT_GENERIC_SPELL);
+        return cast && cast->m_spellInfo->Id == 8690;
+    }
+
     if (bot->IsMoving())
     {
         ai->StopMoving();
@@ -1320,6 +1400,9 @@ bool UseHearthStoneAction::isUseful()
 
 bool UseRandomRecipeAction::isUseful()
 {
+   if (disable_professions::Active(ai)) // DISABLE_PROFESSIONS_20261104: recipes are not learned
+      return false;
+
    return !bot->IsInCombat() && !bot->InBattleGround();
 }
 
@@ -1412,69 +1495,29 @@ bool UseRandomQuestItemAction::Execute(Event& event)
     if (questItems.empty())
         return false;
 
+    // QUEST_ITEM_USE_20261122: every carried start item is checked, in bag
+    // order, instead of five random draws. One that may not start its quest
+    // now (level, class, log full, cooling down after failed starts) is
+    // skipped; the next one still gets its turn.
     Item* item = nullptr;
-    for (uint8 i = 0; i< 5;i++)
+    uint32 startQuest = 0;
+    uint32 startItemId = 0; // kept by value: AddQuest may destroy the item
+    for (Item* questItem : questItems)
     {
-        auto itr = questItems.begin();
-        std::advance(itr, urand(0, questItems.size()- 1));
-        Item* questItem = *itr;
-
-        const ItemPrototype* proto = questItem->GetProto();
-        if (proto->StartQuest)
-        {
-            Quest const* qInfo = sObjectMgr.GetQuestTemplate(proto->StartQuest);
-            if (bot->CanTakeQuest(qInfo, false))
-            {
-                item = questItem;
-                break;
-            }
-        }
-        /*
-        uint32 spellId = proto->Spells[0].SpellId;
-        if (spellId)
-        {
-            SpellEntry const* spellInfo = sServerFacade.LookupSpellInfo(spellId);
-
-            std::list<ObjectGuid> npcs = AI_VALUE(std::list<ObjectGuid>, ("nearest npcs"));
-            for (auto& npc : npcs)
-            {
-                Unit* unit = ai->GetUnit(npc);
-                if (ai->CanCastSpell(spellId, unit, 0, false))
-                {
-                    item = questItem;
-                    unitTarget = unit;
-                    break;
-                }
-            }
-
-            std::list<ObjectGuid> gos = AI_VALUE(std::list<ObjectGuid>, ("nearest game objects no los"));
-            for (auto& go : gos)
-            {
-                GameObject* gameObject = ai->GetGameObject(go);
-                GameObjectInfo const* goInfo = gameObject->GetGOInfo();
-                if (!goInfo->GetLockId())
-                    continue;
-
-                LockEntry const* lock = sLockStore.LookupEntry(goInfo->GetLockId());
-
-                for (uint8 i = 0; i < MAX_LOCK_CASE; ++i)
-                {
-                    if (!lock->Type[i])
-                        continue;
-                    if (lock->Type[i] != LOCK_KEY_ITEM)
-                        continue;
-
-                    if (lock->Index[i] == proto->ItemId)
-                    {
-                        item = questItem;
-                        goTarget = go;
-                        unitTarget = nullptr;
-                        break;
-                    }
-                }               
-            }
-        }
-        */
+        ItemPrototype const* proto = questItem ? questItem->GetProto() : nullptr;
+        if (!proto || !proto->StartQuest)
+            continue;
+        Quest const* qInfo = sObjectMgr.GetQuestTemplate(proto->StartQuest);
+        if (!qInfo)
+            continue;
+        bool const cooling = QuestItemUseCoolingDown(bot, qInfo->GetQuestId(), quest_item_use::kStartObjective, proto->ItemId);
+        if (!quest_item_use::StartItemUsable(qInfo->GetQuestId(), bot->CanTakeQuest(qInfo, false),
+                bot->CanAddQuest(qInfo, false), ai->HasActivePlayerMaster(), bot->IsInCombat(), cooling))
+            continue;
+        item = questItem;
+        startQuest = qInfo->GetQuestId();
+        startItemId = proto->ItemId;
+        break;
     }
 
     bool success = false;
@@ -1482,12 +1525,26 @@ bool UseRandomQuestItemAction::Execute(Event& event)
     {
         if (goTarget)
         {
-            success = UseItem(requester, item->GetEntry(), goTarget);
+            success = UseItem(requester, startItemId, goTarget);
         }
         else
         {
-            success = UseItem(requester, item->GetEntry(), unitTarget);
+            success = UseItem(requester, startItemId, unitTarget);
         }
+    }
+
+    // QUEST_ITEM_USE_20261122: an accepted start item is done; a refused one
+    // counts toward the cooldown so it is not retried every tick.
+    if (startItemId && startQuest)
+    {
+        uint32 const itemId = startItemId;
+        if (quest_item_use::ForgetAfterStart(success))
+        {
+            QuestItemUseForget(bot, startQuest, quest_item_use::kStartObjective, itemId);
+            QuestItemUseNote(bot, "start", startQuest, quest_item_use::kStartObjective, itemId, "result=accepted");
+        }
+        else
+            QuestItemUseRecord(bot, startQuest, quest_item_use::kStartObjective, itemId, false, "start_item");
     }
 
     if (success)

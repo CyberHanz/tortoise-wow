@@ -383,6 +383,23 @@ logFiles[LOG_RACE_CHANGE] = fopen((m_logsDir + "racechange.log").c_str(), "a+");
 #ifdef ENABLE_ELUNA
 logFiles[LOG_ELUNA] = openLogFile("ElunaErrorLogFile", nullptr, "a+");
 #endif
+// Temporary playerbot diagnostics ([TravelPick], [QuestTurnIn], [Relocate],
+// [TurnInResult], [FactoryLevel], [XpGate], TRANSPORT_*_DIAG). File only, so
+// they never reach the live console. On by default with its own name, so a
+// live mangosd.conf that predates the key still gets the file.
+{
+    std::string const botDiagName = sConfig.GetStringDefault("BotDiagLogFile", "botdiag.log");
+    if (!botDiagName.empty())
+    {
+        uint32 const maxSizeMb = std::max<int32>(0, sConfig.GetIntDefault("LogRotateSizeMB", 100));
+        uint32 const keep = std::max<int32>(0, sConfig.GetIntDefault("LogRotateKeep", 5));
+        RotateLogFile(m_logsDir + botDiagName, static_cast<uint64>(maxSizeMb) * 1024u * 1024u, keep);
+        logFiles[LOG_BOT_DIAG] = fopen((m_logsDir + botDiagName).c_str(), "a+");
+    }
+}
+
+if (sConfig.GetBoolDefault("GoLootLockDiag.Enable", false))
+    logFiles[LOG_GO_LOOT_LOCK_DIAG] = openLogFile("GoLootLockDiag.File", nullptr, "a+", "go-loot-lock.log");
 
 timestampPrefix[LOG_DBERRFIX] = false;
 
@@ -407,9 +424,9 @@ for (int i = 0; i < LOG_FILTER_COUNT; ++i)
 m_charLog_Dump = sConfig.GetBoolDefault("CharLogDump", false);
 }
 
-FILE* Log::openLogFile(char const* configFileName, char const* configTimeStampFlag, char const* mode)
+FILE* Log::openLogFile(char const* configFileName, char const* configTimeStampFlag, char const* mode, char const* defaultName)
 {
-    std::string logfn = sConfig.GetStringDefault(configFileName, "");
+    std::string logfn = sConfig.GetStringDefault(configFileName, defaultName);
     if (logfn.empty())
         return nullptr;
 

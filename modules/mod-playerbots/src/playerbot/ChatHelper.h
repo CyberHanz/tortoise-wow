@@ -268,7 +268,21 @@ namespace ai
         // way the rendered block itself is) -- the only qualifiers a
         // caller should ever feed back into its own cache; unresolved
         // qualifiers are never guessed at or carried forward.
-        static std::string BuildItemContextBlock(std::set<std::string> const& qualifierStrings, Player* bot, std::set<std::string>* outResolvedQualifiers = nullptr);
+        //
+        // `outLinkableQualifiers` (equipped-item clickability, 2026-09-20),
+        // when non-null, is filled with every qualifier this block actually
+        // resolved and reported real data for -- the candidate item(s)
+        // (same as `outResolvedQualifiers`) PLUS each currently-equipped
+        // comparison item CurrentItemInSlot() returned for those candidates
+        // (the name written as currentEquipped=). Those equipped qualifiers
+        // come from the live Item* (item id + enchant + random property via
+        // ItemQualifier), never from the display name. This is the set a
+        // caller should feed to LinkifyItemMentions(); using
+        // `outResolvedQualifiers` alone would leave the equipped comparison
+        // name as plain text. Deliberately kept separate from the cache set:
+        // a follow-up turn must keep tracking only the candidate item(s),
+        // then re-resolve whatever is currently equipped live.
+        static std::string BuildItemContextBlock(std::set<std::string> const& qualifierStrings, Player* bot, std::set<std::string>* outResolvedQualifiers = nullptr, std::set<std::string>* outLinkableQualifiers = nullptr);
 
         // Speaker/player-grounding, step 1 (2026-09-19 addition, Hans's
         // live-test feedback: gear-comparison replies must ground against
@@ -325,16 +339,18 @@ namespace ai
         // Ticket 4a debug fix: deterministic clickable-itemlink post-
         // processing. Scans one already-generated bot reply `line` for a
         // plain-text mention of any item resolved from `qualifierStrings`
-        // (the same qualifier set BuildItemContextBlock() resolves for the
-        // incoming message) and replaces it with a real, clickable
-        // |Hitem:...|h[name]|h|r link via formatItem() -- so the LLM is
-        // never asked to produce link control codes itself, and the
-        // enchant/gem/random-property qualifier of the ORIGINAL link the
-        // player sent is preserved exactly (same qualifier string in,
-        // formatItem() reproduces it in the link out). A line that already
-        // contains a raw item link is returned unchanged (nothing to do,
-        // and never double-wrap). No DB query, no extra LLM call -- same
-        // in-memory item cache lookups as BuildItemContextBlock() above.
+        // (BuildItemContextBlock()'s outLinkableQualifiers: candidate
+        // item(s) plus each currently-equipped comparison item that same
+        // block resolved from a live Item*) and replaces it with a real,
+        // clickable |Hitem:...|h[name]|h|r link via formatItem() -- so the
+        // LLM is never asked to produce link control codes itself, and the
+        // enchant/gem/random-property qualifier of a resolved item is
+        // preserved exactly (same qualifier string in, formatItem()
+        // reproduces it in the link out). A name already wrapped as
+        // |h[Name]|h is left alone (never double-wrap); other plain-text
+        // names on the same line are still linkified. No DB query, no extra
+        // LLM call -- same in-memory item cache lookups as
+        // BuildItemContextBlock() above.
         static std::string LinkifyItemMentions(const std::string& line, const std::set<std::string>& qualifierStrings);
 
         // Quest-link clickability. Mirrors LinkifyItemMentions() above --
@@ -400,6 +416,9 @@ namespace ai
 
         static void PopulateSpellNameList();
         static std::vector<uint32> SpellIds(const std::string& name);
+        // AI_VALUE_COST2_20261107: the same list as SpellIds(), read in place
+        // (nullptr if the name is unknown). Valid until PopulateSpellNameList().
+        static std::vector<uint32> const* SpellIdsPtr(const std::string& name);
 
         static std::vector<std::string> splitString(const std::string& text, const std::string& delimiter);
         static std::vector<std::string> findSubstringsBetween(const std::string& input, const std::string& start, const std::string& end, bool includeDelimiters = false);

@@ -1,6 +1,6 @@
---- tmp/steep-start-tie-fix-20261121/backups/PathFinder.cpp.pre	2026-11-20 22:43:50.325992832 +0100
-+++ src/game/Maps/PathFinder.cpp	2026-11-21 09:21:51.389205253 +0100
-@@ -422,8 +422,58 @@
+--- tmp/steep-start-tie-fix-20261121/backups/PathFinder.cpp.pre	2026-11-21 10:54:15.017570154 +0100
++++ src/game/Maps/PathFinder.cpp	2026-11-21 10:54:15.017570154 +0100
+@@ -422,8 +422,61 @@
              dtPolyRef normalPoly = getPolyByLocation(startPoint, &distToNormalPoly, 0, NAV_STEEP_SLOPES);
              if (normalPoly != INVALID_POLYREF && distToNormalPoly <= distToStartPoly + STEEP_START_TIE_DIST)
              {
@@ -13,6 +13,8 @@
 +                // non-steep neighbours — the native leaky-start behaviour.
 +                // Swimmers still take the tie so GHOST_STEEP_START_POCKET can
 +                // recover a lake-bed pocket via a validated surface swim.
++                // Neighbour acceptance matches dtQueryFilter::passFilter
++                // (flags only): valid off-mesh exits count the same as ground.
 +                bool hasUsableNonSteepNeighbour = false;
 +                {
 +                    auto navRead = m_navMesh->acquireRead();
@@ -30,6 +32,8 @@
 +                                continue;
 +                            // Same test as dtQueryFilter::passFilter() under the
 +                            // steep-exclusion filter already applied in calculate().
++                            // Do not require DT_POLYTYPE_GROUND: findPath also
++                            // expands onto off-mesh connections that pass flags.
 +                            if (neighbourFlags & NAV_STEEP_SLOPES)
 +                                continue;
 +                            if (!(neighbourFlags & m_filter.getIncludeFlags()) ||
@@ -37,8 +41,7 @@
 +                                continue;
 +                            const dtMeshTile* neighbourTile = nullptr;
 +                            const dtPoly* neighbourPoly = nullptr;
-+                            if (dtStatusFailed(m_navMesh->getTileAndPolyByRef(neighbour, &neighbourTile, &neighbourPoly)) ||
-+                                neighbourPoly->getType() != DT_POLYTYPE_GROUND)
++                            if (dtStatusFailed(m_navMesh->getTileAndPolyByRef(neighbour, &neighbourTile, &neighbourPoly)))
 +                                continue;
 +                            hasUsableNonSteepNeighbour = true;
 +                            break;

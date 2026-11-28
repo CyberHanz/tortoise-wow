@@ -51,6 +51,7 @@
 #include "GameEventMgr.h"
 #include "Anticheat/Warden/Warden.hpp"
 #include "TWDebuff/TWDebuff.hpp"
+#include "DeeprunTriggerDiag.h" // TEMP DRT-DIAG phase 2
 
 #ifdef WIN32
 #include "..\zlib\zlib.h"
@@ -795,19 +796,37 @@ void WorldSession::HandleResurrectResponseOpcode(WorldPacket & recv_data)
     GetPlayer()->ResurectUsingRequestData();                // will call spawncorpsebones
 }
 
+// TEMP DRT-DIAG (2026-10-16): name of the exit HandleAreaTriggerOpcode() took
+// on this thread, for the playerbot Deeprun Tram transition diagnostics
+// (modules/mod-playerbots/src/playerbot/DeeprunTransitionDiag.h). Store only:
+// no logging here and no influence on any decision below. The module resets it
+// before its own synchronous call and reads it right after.
+thread_local char const* g_drtAreaTriggerResult = nullptr;
+
 void WorldSession::HandleAreaTriggerOpcode(WorldPacket & recv_data)
 {
     DEBUG_LOG("WORLD: Received CMSG_AREATRIGGER");
+    g_drtAreaTriggerResult = "entered"; // TEMP DRT-DIAG
 
     uint32 triggerId;
     recv_data >> triggerId;
     //printf("Trigger ID: %u\n", triggerId);
+
+    // TEMP DRT-DIAG phase 2: observation only, for the four Deeprun Tram
+    // triggers. Snapshot now, one log line from the destructor naming the
+    // exit taken (g_drtAreaTriggerResult). Reads the movement queue length
+    // (LockedQueue::size(), its own lock); never changes the queue or any
+    // decision below. Inactive for every other trigger id.
+    int32 const drtMovementQueue = drttram::IsTramTrigger(triggerId) ?
+        int32(_recvQueue[PACKET_PROCESS_MOVEMENT].size()) : -1;
+    drttram::HandlerScope drtScope(GetPlayer(), triggerId, recv_data.GetPacketTime(), drtMovementQueue);
 
     Player* const pPlayer = GetPlayer();
 
     if (pPlayer->IsTaxiFlying())
     {
         DEBUG_LOG("Player '%s' (GUID: %u) in flight, ignore Area Trigger ID: %u", pPlayer->GetName(), pPlayer->GetGUIDLow(), triggerId);
+        g_drtAreaTriggerResult = "taxi_flying"; // TEMP DRT-DIAG
         return;
     }
 
@@ -815,17 +834,22 @@ void WorldSession::HandleAreaTriggerOpcode(WorldPacket & recv_data)
     if (!pTrigger)
     {
         DEBUG_LOG("Player '%s' (GUID: %u) send unknown (by DBC) Area Trigger ID: %u", pPlayer->GetName(), pPlayer->GetGUIDLow(), triggerId);
+        g_drtAreaTriggerResult = "unknown_trigger"; // TEMP DRT-DIAG
         return;
     }
 
     if (!IsPointInAreaTriggerZone(pTrigger, pPlayer->GetMapId(), pPlayer->GetPositionX(), pPlayer->GetPositionY(), pPlayer->GetPositionZ(), 5.0f))
     {
         DEBUG_LOG("Player '%s' (GUID: %u) too far, ignore Area Trigger ID: %u", pPlayer->GetName(), pPlayer->GetGUIDLow(), triggerId);
+        g_drtAreaTriggerResult = "too_far_delta5"; // TEMP DRT-DIAG
         return;
     }
 
     if (sScriptMgr.OnAreaTrigger(pPlayer, pTrigger))
+    {
+        g_drtAreaTriggerResult = "script_handled"; // TEMP DRT-DIAG
         return;
+    }
 
     uint32 quest_id = sObjectMgr.GetQuestForAreaTrigger(triggerId);
     if (quest_id && pPlayer->IsAlive() && pPlayer->IsActiveQuest(quest_id))
@@ -846,11 +870,13 @@ void WorldSession::HandleAreaTriggerOpcode(WorldPacket & recv_data)
         // set resting flag we are in the inn
         if (pPlayer->GetRestType() != REST_TYPE_IN_CITY)
             pPlayer->SetRestType(REST_TYPE_IN_TAVERN, triggerId);
+        g_drtAreaTriggerResult = "tavern"; // TEMP DRT-DIAG
         return;
     }
 
     if (BattlegroundEntranceTrigger const* pBgEntrance = sObjectMgr.GetBattlegroundEntranceTrigger(triggerId))
     {
+        g_drtAreaTriggerResult = "bg_entrance"; // TEMP DRT-DIAG
         BattleGround *bg = sBattleGroundMgr.GetBattleGroundTemplate(pBgEntrance->bgTypeId);
         if (!bg)
             return;
@@ -868,6 +894,7 @@ void WorldSession::HandleAreaTriggerOpcode(WorldPacket & recv_data)
 
     if (pPlayer->InBattleGround())
     {
+        g_drtAreaTriggerResult = "in_battleground"; // TEMP DRT-DIAG
         if (BattleGround* bg = pPlayer->GetBattleGround())
             bg->HandleAreaTrigger(pPlayer, triggerId);
         return;
@@ -875,20 +902,30 @@ void WorldSession::HandleAreaTriggerOpcode(WorldPacket & recv_data)
     if (ZoneScript* pZoneScript = pPlayer->GetZoneScript())
     {
         if (pZoneScript->HandleAreaTrigger(_player, triggerId))
+        {
+            g_drtAreaTriggerResult = "zonescript_handled"; // TEMP DRT-DIAG
             return;
+        }
     }
 
     // nullptr if all values default (non teleport trigger)
     AreaTriggerTeleport const* pTeleTrigger = sObjectMgr.GetAreaTriggerTeleport(triggerId);
     if (!pTeleTrigger)
+    {
+        g_drtAreaTriggerResult = "no_teleport_entry"; // TEMP DRT-DIAG
         return;
+    }
 
     MapEntry const* pTargetMap = sMapStorage.LookupEntry<MapEntry>(pTeleTrigger->destination.mapId);
     if (!pTargetMap)
+    {
+        g_drtAreaTriggerResult = "no_target_map"; // TEMP DRT-DIAG
         return;
+    }
 
     if (pTeleTrigger->requiredPhase > sWorld.GetContentPhase())
     {
+        g_drtAreaTriggerResult = "content_phase"; // TEMP DRT-DIAG
         SendAreaTriggerMessage(GetMangosString(LANG_INSTANCE_AVAILABLE_IN_PHASE), pTeleTrigger->requiredPhase + 1);
         return;
     }
@@ -917,6 +954,7 @@ void WorldSession::HandleAreaTriggerOpcode(WorldPacket & recv_data)
         if (!instance_map)
         {
             pPlayer->GetSession()->SendAreaTriggerMessage("You cannot enter %s while in ghost form.", pTargetMap->name);
+            g_drtAreaTriggerResult = "ghost_no_corpse_path"; // TEMP DRT-DIAG
             return;
         }
 
@@ -946,6 +984,7 @@ void WorldSession::HandleAreaTriggerOpcode(WorldPacket & recv_data)
 
         if (bBlockedByLevel || bConditionCheck)
         {
+            g_drtAreaTriggerResult = bBlockedByLevel ? "blocked_level" : "blocked_condition"; // TEMP DRT-DIAG
             if (pTeleTrigger->message.empty())
             {
                 if (bBlockedByLevel)
@@ -962,11 +1001,15 @@ void WorldSession::HandleAreaTriggerOpcode(WorldPacket & recv_data)
         if (pPlayer->IsInCombat() && pTargetMap->IsContinent() && pPlayer->GetMap()->IsRaid())
         {
             SendAreaTriggerMessage("You are in combat.");
+            g_drtAreaTriggerResult = "raid_combat"; // TEMP DRT-DIAG
             return;
         }
     }
 
-    pPlayer->TeleportTo(pTeleTrigger->destination);
+    // TEMP DRT-DIAG: same call, its (previously ignored) return value is only
+    // recorded for the diagnostics.
+    bool const drtTeleportStarted = pPlayer->TeleportTo(pTeleTrigger->destination);
+    g_drtAreaTriggerResult = drtTeleportStarted ? "teleport_ok" : "teleport_refused";
 }
 
 void WorldSession::HandleUpdateAccountData(WorldPacket & recv_data)

@@ -1,6 +1,32 @@
 cmake_minimum_required(VERSION 3.16)
 project(TurtleArchitectureTests LANGUAGES C CXX)
 enable_testing()
+# LOCAL_PULL_SAFETY_20261123: execute production adapter/ClipPath/assist
+# fragments with deterministic object storage, without linking the realm.
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    add_test(NAME TravelPrepareSchedulingTest
+        COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../../modules/mod-playerbots/tests/TravelPrepareSchedulingTest.py"
+            --out "${CMAKE_CURRENT_BINARY_DIR}/travel-prepare-scheduling")
+    set_tests_properties(TravelPrepareSchedulingTest PROPERTIES TIMEOUT 20)
+    add_test(NAME LocalPullSafetyRegressionTest
+        COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../../modules/mod-playerbots/tests/LocalPullSafetyRegressionTest.py"
+            --compiler "${CMAKE_CXX_COMPILER}"
+            --out "${CMAKE_CURRENT_BINARY_DIR}/local-pull-safety")
+    set_tests_properties(LocalPullSafetyRegressionTest PROPERTIES TIMEOUT 60)
+endif()
+# TRAVEL_LIFECYCLE_20261122: source-derived regression, no server required.
+find_program(TRAVEL_LIFECYCLE_NODE_EXECUTABLE NAMES node nodejs)
+if(TRAVEL_LIFECYCLE_NODE_EXECUTABLE)
+    add_test(NAME TravelLifecycleTest COMMAND "${TRAVEL_LIFECYCLE_NODE_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../modules/mod-playerbots/tests/TravelLifecycleTest.js")
+    set_tests_properties(TravelLifecycleTest PROPERTIES TIMEOUT 20)
+    add_test(NAME QuestActivityTest COMMAND "${TRAVEL_LIFECYCLE_NODE_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../modules/mod-playerbots/tests/QuestActivityTest.js")
+    set_tests_properties(QuestActivityTest PROPERTIES TIMEOUT 20)
+endif()
 add_executable(BoundedBotTraceTest BoundedBotTraceTest.cpp)
 target_compile_features(BoundedBotTraceTest PRIVATE cxx_std_17)
 target_include_directories(BoundedBotTraceTest PRIVATE ../../src/shared)
@@ -18,15 +44,155 @@ function(extract_native_fragment source start end output)
         message(FATAL_ERROR "Cannot find native regression start: ${output}")
     endif()
     string(SUBSTRING "${body}" ${first} -1 body)
-    string(FIND "${body}" "${end}" length)
-    if(length LESS 0)
-        message(FATAL_ERROR "Cannot extract native regression fragment: ${output}")
+    if(end STREQUAL "")
+        string(LENGTH "${body}" length)
+    else()
+        string(FIND "${body}" "${end}" length)
+        if(length LESS 0)
+            message(FATAL_ERROR "Cannot extract native regression fragment: ${output}")
+        endif()
     endif()
     string(SUBSTRING "${body}" 0 ${length} fragment)
     file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/${output}" "${fragment}")
 endfunction()
 set(CORE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME DeadPartyFollowRegressionTest
+            COMMAND "${CMAKE_COMMAND}" -E env "CXX=${CMAKE_CXX_COMPILER}"
+                "${Python3_EXECUTABLE}" "${CORE_ROOT}/tests/DeadPartyFollowRegressionTest.py")
+        set_tests_properties(DeadPartyFollowRegressionTest PROPERTIES TIMEOUT 30)
+    endif()
+endif()
+set(socket_impl "${CORE_ROOT}/src/framework/Network/MangosSocketImpl.h")
+set(socket_template "template <typename SessionType, typename SocketName, typename Crypt>\n")
+extract_native_fragment("${socket_impl}"
+    "${socket_template}int MangosSocket<SessionType, SocketName, Crypt>::SendPacket("
+    "${socket_template}int MangosSocket<SessionType, SocketName, Crypt>::open(" NativeSocketSend.inc)
+extract_native_fragment("${socket_impl}"
+    "${socket_template}int MangosSocket<SessionType, SocketName, Crypt>::handle_output("
+    "${socket_template}int MangosSocket<SessionType, SocketName, Crypt>::handle_close(" NativeSocketOutput.inc)
+extract_native_fragment("${socket_impl}"
+    "${socket_template}int MangosSocket<SessionType, SocketName, Crypt>::iSendPacket("
+    "" NativeSocketSerialize.inc)
+set(spline_dir "${CORE_ROOT}/src/game/Movement/spline")
+extract_native_fragment("${spline_dir}/MoveSplineFlag.h"
+    "namespace Movement\n" "#endif // MANGOSSERVER_MOVESPLINEFLAG_H" NativeMoveSplineFlag.inc)
+extract_native_fragment("${spline_dir}/MoveSpline.cpp"
+    "void MoveSpline::Initialize(" "MoveSpline::MoveSpline()" NativeSplineInitialize.inc)
+extract_native_fragment("${spline_dir}/MoveSpline.cpp"
+    "int32 MoveSpline::UpdateFromTime(" "/// ============================================================================================" NativeSplineClock.inc)
+extract_native_fragment("${spline_dir}/MoveSpline.cpp"
+    "Location MoveSpline::ComputePosition()" "void MoveSpline::computeFallElevation(" NativeSplinePosition.inc)
+extract_native_fragment("${spline_dir}/MoveSpline.cpp"
+    "MoveSpline::UpdateResult MoveSpline::_updateState(" "std::string MoveSpline::ToString()" NativeSplineUpdate.inc)
+extract_native_fragment("${spline_dir}/MoveSpline.cpp"
+    "void MoveSpline::_Finalize()" "int32 MoveSpline::currentPathIdx()" NativeSplineFinalize.inc)
+extract_native_fragment("${spline_dir}/MoveSpline.h"
+    "            void updateState(int32 difftime)" "            Location ComputePosition()" NativeSplineAdvance.inc)
+extract_native_fragment("${spline_dir}/packet_builder.cpp"
+    "namespace Movement\n" "" NativeMovementPacketBuilder.inc)
+extract_native_fragment("${CORE_ROOT}/src/game/Objects/Unit.cpp"
+    "void Unit::BuildSplineMovementUpdate(" "void Unit::UpdateSplineMovement()" NativeObserverSplineUpdate.inc)
+extract_native_fragment("${CORE_ROOT}/src/game/Objects/UpdateData.cpp"
+    "void UpdateData::Send(" "void MovementData::SetSplineOpcode(" NativeMovementUpdateSend.inc)
+extract_native_fragment("${CORE_ROOT}/src/game/Objects/Unit.cpp"
+    "void Unit::BeginMotionUpdate(" "void Unit::Update(uint32" NativeMotionTimeScope.inc)
+extract_native_fragment("${CORE_ROOT}/src/game/Objects/Unit.cpp"
+    "void Unit::UpdateSplineMovement()" "void Unit::MonsterMove(" NativeOwnerSplineUpdate.inc)
+extract_native_fragment("${CORE_ROOT}/src/game/Objects/Unit.cpp"
+    "void Unit::StopMoving(" "void Unit::SetFleeing(" NativeMotionStop.inc)
+extract_native_fragment("${CORE_ROOT}/src/game/Objects/Unit.cpp"
+    "void Unit::DisableSpline()" "void Unit::SendSpellGo(" NativeMotionDisable.inc)
+extract_native_fragment("${CORE_ROOT}/src/game/Objects/Unit.h"
+    "        void ClearUnitState(" "        uint32 GetUnitState()" NativeMotionClearState.inc)
+extract_native_fragment("${CORE_ROOT}/src/game/Objects/UnitDefines.h"
+    "enum UnitState\n" "enum UnitVisibility" NativeMotionStates.inc)
+extract_native_fragment("${CORE_ROOT}/src/game/Movement/RandomMovementGenerator.h"
+    "class RandomMovementGenerator :" "#endif" NativeRandomMovementClass.inc)
+extract_native_fragment("${CORE_ROOT}/src/game/Movement/RandomMovementGenerator.cpp"
+    "void RandomMovementGenerator::_setRandomLocation(" "bool RandomMovementGenerator::GetResetPosition(" NativeRandomMovement.inc)
+extract_native_fragment("${CORE_ROOT}/src/game/Movement/MotionMaster.cpp"
+    "void MotionMaster::UpdateMotion(" "void MotionMaster::DirectClean(" NativeMotionDispatch.inc)
+extract_native_fragment("${spline_dir}/MoveSplineInit.cpp"
+    "    // A replacement cannot inherit" "    /*if (Player* pPlayer" NativeSplineTimingReset.inc)
+extract_native_fragment("${CORE_ROOT}/src/game/Spells/Spell.cpp"
+    "    // Cast completion may release movement" "    // BotActionLog hook: cast start." NativeCastPauseRelease.inc)
+extract_native_fragment("${CORE_ROOT}/src/game/Spells/Spell.cpp"
+    "    if (m_casterUnit && m_casterUnit->IsCreature() && m_casterUnit->IsNoMovementSpellCasted())\n        m_casterUnit->InvalidateMotionTime();\n\n    m_spellState = SPELL_STATE_FINISHED;"
+    "    // BotActionLog hook: cast result." NativeFinishPauseRelease.inc)
+extract_native_fragment("${CORE_ROOT}/src/game/Movement/MotionMaster.cpp"
+    "void Creature::PauseOutOfCombatMovement(" "" NativeRandomInteractionPause.inc)
+find_package(Threads REQUIRED)
+foreach(test SocketPacketOrderTest CreatureMovementSyncTest)
+    add_executable(${test} ${test}.cpp)
+    target_compile_features(${test} PRIVATE cxx_std_17)
+    target_include_directories(${test} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${spline_dir}")
+    target_link_libraries(${test} PRIVATE Threads::Threads)
+    if(MSVC)
+        target_compile_options(${test} PRIVATE /EHsc)
+    endif()
+    add_test(NAME ${test} COMMAND ${test})
+    set_tests_properties(${test} PROPERTIES TIMEOUT 30)
+endforeach()
 set(TRAVEL_ROOT "${CORE_ROOT}/modules/mod-playerbots/src/playerbot")
+# TRIGGER_RELEVANCE_CACHE_20261114: use the production constructors and getter.
+extract_native_fragment("${TRAVEL_ROOT}/strategy/Trigger.h"
+    "    class TriggerNode\n" "\n}\n" NativeTriggerNode.inc)
+extract_native_fragment("${TRAVEL_ROOT}/strategy/Trigger.cpp"
+    "TriggerNode::TriggerNode(" "" NativeTriggerNodeMethods.inc)
+extract_native_fragment("${TRAVEL_ROOT}/strategy/Action.h"
+    "    class NextAction\n" "    //----------------------------------------------------------------" NativeNextAction.inc)
+extract_native_fragment("${TRAVEL_ROOT}/strategy/Action.cpp"
+    "int NextAction::size(" "Value<Unit*>* Action::GetTargetValue()" NativeNextActionMethods.inc)
+add_executable(TriggerRelevanceCacheTest TriggerRelevanceCacheTest.cpp)
+target_compile_features(TriggerRelevanceCacheTest PRIVATE cxx_std_17)
+target_include_directories(TriggerRelevanceCacheTest PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+add_test(NAME TriggerRelevanceCacheTest COMMAND TriggerRelevanceCacheTest)
+set_tests_properties(TriggerRelevanceCacheTest PROPERTIES TIMEOUT 20)
+
+# AI_ACTIONNODE_CACHE_20261108: exercise production lookup, mutation and queue bodies.
+extract_native_fragment("${TRAVEL_ROOT}/strategy/Engine.h"
+    "        struct ActionNodeLookup" "        void LogAction(" ActionNodeCacheMembers.inc)
+extract_native_fragment("${TRAVEL_ROOT}/strategy/Engine.cpp"
+    "void Engine::InvalidateActionNodeLookups()" "ActionResult Engine::ExecuteAction(" ActionNodeCachePush.inc)
+extract_native_fragment("${TRAVEL_ROOT}/strategy/Engine.cpp"
+    "void Engine::addStrategy(" "void Engine::addStrategies(" ActionNodeCacheAdd.inc)
+extract_native_fragment("${TRAVEL_ROOT}/strategy/Engine.cpp"
+    "bool Engine::removeStrategy(" "void Engine::toggleStrategy(" ActionNodeCacheRemove.inc)
+extract_native_fragment("${TRAVEL_ROOT}/strategy/Strategy.h"
+    "enum StrategyType" "enum ActionPriority" StrategyTypeEnum.inc)
+extract_native_fragment("${TRAVEL_ROOT}/strategy/Engine.cpp"
+    "StrategyType Engine::FindPreferredStrategyType(" "Action* Engine::InitializeAction(" StrategyTypeLookup.inc)
+extract_native_fragment("${TRAVEL_ROOT}/strategy/Queue.cpp"
+    "bool Queue::Merge(" "bool Queue::Find(" ActionNodeCacheQueue.inc)
+extract_native_fragment("${TRAVEL_ROOT}/strategy/Queue.cpp"
+    "bool Queue::Find(" "int Queue::Size(" ActionNodeCacheFind.inc)
+extract_native_fragment("${TRAVEL_ROOT}/strategy/Engine.cpp"
+    "// An action can teleport the bot." "        float relevance = " MinimalTransitionGuard.inc)
+extract_native_fragment("${TRAVEL_ROOT}/strategy/Engine.cpp"
+    "                if (minimal && (relevance < 100))" "                // NOTE: queue.Pop()" MinimalBasketGate.inc)
+extract_native_fragment("${TRAVEL_ROOT}/strategy/Engine.cpp"
+    "    queue.RemoveExpired();" "    return actionExecuted;" MinimalCandidateTail.inc)
+extract_native_fragment("${TRAVEL_ROOT}/AiEngineCostDiag.h"
+    "        void MinimalSpin(" "        ExecScope(ExecScope const&)" MinimalSpinCounter.inc)
+file(READ "${CMAKE_CURRENT_BINARY_DIR}/MinimalBasketGate.inc" minimal_gate)
+string(REGEX REPLACE [=[engineCostDiag\.MinimalSpin\(iterations, iterationsPerTick\);[ \t\r\n]+break;]=]
+    "++lowBasketVisits; continue;" legacy_minimal_gate "${minimal_gate}")
+if(legacy_minimal_gate STREQUAL minimal_gate)
+    message(FATAL_ERROR "Cannot reconstruct the legacy minimal basket gate")
+endif()
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/LegacyMinimalBasketGate.inc" "${legacy_minimal_gate}")
+file(READ "${TRAVEL_ROOT}/strategy/Queue.cpp" queue_source)
+string(FIND "${queue_source}" "int Queue::Size()" queue_tail_start)
+string(SUBSTRING "${queue_source}" ${queue_tail_start} -1 queue_tail)
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/ActionNodeCacheQueueTail.inc" "${queue_tail}")
+add_executable(ActionNodeCacheTest ActionNodeCacheTest.cpp)
+target_compile_features(ActionNodeCacheTest PRIVATE cxx_std_17)
+target_include_directories(ActionNodeCacheTest PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${TRAVEL_ROOT}/strategy")
+add_test(NAME ActionNodeCacheTest COMMAND ActionNodeCacheTest)
+set_tests_properties(ActionNodeCacheTest PROPERTIES TIMEOUT 20)
 extract_native_fragment("${TRAVEL_ROOT}/TravelNode.cpp"
     "void TravelNodeMap::generateTaxiPaths()" "void TravelNodeMap::removeLowNodes()" NativeTaxiGeneration.inc)
 extract_native_fragment("${TRAVEL_ROOT}/TravelNode.cpp"
@@ -70,7 +236,7 @@ endif()
 add_test(NAME NpcInteractionTraceTest COMMAND NpcInteractionTraceTest)
 set_tests_properties(NpcInteractionTraceTest PROPERTIES TIMEOUT 20)
 extract_native_fragment("${TRAVEL_ROOT}/strategy/actions/MovementActions.cpp"
-    "void MovementAction::DispatchMovement(" "Unit* MovementAction::GetMover(" BotMoveDispatch.inc)
+    "bool MovementAction::DispatchMovement(" "Unit* MovementAction::GetMover(" BotMoveDispatch.inc)
 extract_native_fragment("${CORE_ROOT}/src/game/Movement/MotionMaster.cpp"
     "void MotionMaster::MovePath(" "void MotionMaster::MoveWaypointAsDefault(" BotNativeMovePath.inc)
 extract_native_fragment("${CORE_ROOT}/src/game/Movement/PointMovementGenerator.cpp"
@@ -86,6 +252,13 @@ if(MSVC)
 endif()
 add_test(NAME BotMovementDispatchTest COMMAND BotMovementDispatchTest)
 set_tests_properties(BotMovementDispatchTest PROPERTIES TIMEOUT 20)
+add_executable(RouteOrderJoinTest RouteOrderJoinTest.cpp)
+target_compile_features(RouteOrderJoinTest PRIVATE cxx_std_17)
+if(MSVC)
+    target_compile_options(RouteOrderJoinTest PRIVATE /EHsc)
+endif()
+add_test(NAME RouteOrderJoinTest COMMAND RouteOrderJoinTest)
+set_tests_properties(RouteOrderJoinTest PROPERTIES TIMEOUT 20)
 extract_native_fragment("${TRAVEL_ROOT}/RandomPlayerbotFactory.cpp"
     "    std::vector<std::future<void>> account_creations;" "    //LoginDatabase.PExecute" BotAccountCreation.inc)
 extract_native_fragment("${TRAVEL_ROOT}/RandomPlayerbotFactory.cpp"
@@ -99,10 +272,24 @@ if(MSVC)
 endif()
 add_test(NAME BotCreationLifecycleTest COMMAND BotCreationLifecycleTest)
 set_tests_properties(BotCreationLifecycleTest PROPERTIES TIMEOUT 60)
+add_executable(BotPopulationPolicyTest BotPopulationPolicyTest.cpp)
+target_compile_features(BotPopulationPolicyTest PRIVATE cxx_std_17)
+if(MSVC)
+    target_compile_options(BotPopulationPolicyTest PRIVATE /EHsc)
+endif()
+add_test(NAME BotPopulationPolicyTest COMMAND BotPopulationPolicyTest)
+set_tests_properties(BotPopulationPolicyTest PROPERTIES TIMEOUT 20)
+add_executable(TestbotWaveScheduleTest TestbotWaveScheduleTest.cpp)
+target_compile_features(TestbotWaveScheduleTest PRIVATE cxx_std_17)
+if(MSVC)
+    target_compile_options(TestbotWaveScheduleTest PRIVATE /EHsc)
+endif()
+add_test(NAME TestbotWaveScheduleTest COMMAND TestbotWaveScheduleTest)
+set_tests_properties(TestbotWaveScheduleTest PROPERTIES TIMEOUT 20)
 extract_native_fragment("${TRAVEL_ROOT}/WorldPosition.cpp"
     "bool WorldPosition::ClosestCorrectPoint(" "bool WorldPosition::GetReachableRandomPointOnGround(" BotRpgPoint.inc)
 extract_native_fragment("${TRAVEL_ROOT}/strategy/actions/ChooseRpgTargetAction.cpp"
-    "std::unordered_map<ObjectGuid, uint32> ChooseRpgTargetAction::GetTargetCounts(" "#define SkipRpgTarget" BotRpgCrowd.inc)
+    "std::unordered_map<ObjectGuid, uint32> ChooseRpgTargetAction::GetTargetCounts(" "// RPG_TARGET_REUSE_20261114: one selection" BotRpgCrowd.inc)
 extract_native_fragment("${TRAVEL_ROOT}/strategy/actions/MoveToRpgTargetAction.cpp"
     "    WorldPosition movePos(mapId, x, y, z);" "    if ((ai->HasStrategy(\"debug rpg\"" BotRpgApproach.inc)
 extract_native_fragment("${TRAVEL_ROOT}/strategy/actions/MoveToRpgTargetAction.cpp"
@@ -115,6 +302,15 @@ if(MSVC)
 endif()
 add_test(NAME BotRpgMovementTest COMMAND BotRpgMovementTest)
 set_tests_properties(BotRpgMovementTest PROPERTIES TIMEOUT 20)
+extract_native_fragment("${TRAVEL_ROOT}/strategy/actions/ChooseRpgTargetAction.cpp"
+    "struct ChooseRpgTargetAction::CandidateDefinitions" "// FACILITY_VISIT_20261030: also remember" BotRpgCandidateDefinitions.inc)
+extract_native_fragment("${TRAVEL_ROOT}/strategy/actions/ChooseRpgTargetAction.cpp"
+    "float ChooseRpgTargetAction::getMaxRelevance(" "bool ChooseRpgTargetAction::Execute(" BotRpgCandidateScore.inc)
+add_executable(BotRpgTargetReuseTest BotRpgTargetReuseTest.cpp)
+target_compile_features(BotRpgTargetReuseTest PRIVATE cxx_std_17)
+target_include_directories(BotRpgTargetReuseTest PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${TRAVEL_ROOT}")
+add_test(NAME BotRpgTargetReuseTest COMMAND BotRpgTargetReuseTest)
+set_tests_properties(BotRpgTargetReuseTest PROPERTIES TIMEOUT 20)
 add_executable(StableTargetPositionTest StableTargetPositionTest.cpp)
 target_compile_features(StableTargetPositionTest PRIVATE cxx_std_17)
 if(MSVC)
@@ -122,6 +318,13 @@ if(MSVC)
 endif()
 add_test(NAME StableTargetPositionTest COMMAND StableTargetPositionTest)
 set_tests_properties(StableTargetPositionTest PROPERTIES TIMEOUT 20)
+add_executable(DuelWatchdogTest DuelWatchdogTest.cpp)
+target_compile_features(DuelWatchdogTest PRIVATE cxx_std_17)
+if(MSVC)
+    target_compile_options(DuelWatchdogTest PRIVATE /EHsc)
+endif()
+add_test(NAME DuelWatchdogTest COMMAND DuelWatchdogTest)
+set_tests_properties(DuelWatchdogTest PROPERTIES TIMEOUT 20)
 add_executable(TravelRoutePolicyTest TravelRoutePolicyTest.cpp)
 target_compile_features(TravelRoutePolicyTest PRIVATE cxx_std_17)
 if(MSVC)
@@ -129,6 +332,71 @@ if(MSVC)
 endif()
 add_test(NAME TravelRoutePolicyTest COMMAND TravelRoutePolicyTest)
 set_tests_properties(TravelRoutePolicyTest PROPERTIES TIMEOUT 20)
+add_executable(AmmoRestockPolicyTest AmmoRestockPolicyTest.cpp)
+target_compile_features(AmmoRestockPolicyTest PRIVATE cxx_std_17)
+if(MSVC)
+    target_compile_options(AmmoRestockPolicyTest PRIVATE /EHsc)
+endif()
+add_test(NAME AmmoRestockPolicyTest COMMAND AmmoRestockPolicyTest)
+set_tests_properties(AmmoRestockPolicyTest PROPERTIES TIMEOUT 20)
+# HUNTER_AMMO_FIX_C2_20261018
+add_executable(TravelReportPurposeTest TravelReportPurposeTest.cpp)
+target_compile_features(TravelReportPurposeTest PRIVATE cxx_std_17)
+if(MSVC)
+    target_compile_options(TravelReportPurposeTest PRIVATE /EHsc)
+endif()
+add_test(NAME TravelReportPurposeTest COMMAND TravelReportPurposeTest)
+set_tests_properties(TravelReportPurposeTest PROPERTIES TIMEOUT 20)
+add_executable(TravelLevelGuardTest TravelLevelGuardTest.cpp)
+target_compile_features(TravelLevelGuardTest PRIVATE cxx_std_17)
+if(MSVC)
+    target_compile_options(TravelLevelGuardTest PRIVATE /EHsc)
+endif()
+add_test(NAME TravelLevelGuardTest COMMAND TravelLevelGuardTest)
+set_tests_properties(TravelLevelGuardTest PROPERTIES TIMEOUT 20)
+add_executable(TravelWorkRecoveryTest TravelWorkRecoveryTest.cpp)
+target_compile_features(TravelWorkRecoveryTest PRIVATE cxx_std_17)
+if(MSVC)
+    target_compile_options(TravelWorkRecoveryTest PRIVATE /EHsc)
+endif()
+add_test(NAME TravelWorkRecoveryTest COMMAND TravelWorkRecoveryTest)
+set_tests_properties(TravelWorkRecoveryTest PROPERTIES TIMEOUT 20)
+add_executable(GroupObjectiveProgressTest GroupObjectiveProgressTest.cpp)
+target_compile_features(GroupObjectiveProgressTest PRIVATE cxx_std_17)
+if(MSVC)
+    target_compile_options(GroupObjectiveProgressTest PRIVATE /EHsc)
+endif()
+add_test(NAME GroupObjectiveProgressTest COMMAND GroupObjectiveProgressTest)
+set_tests_properties(GroupObjectiveProgressTest PROPERTIES TIMEOUT 20)
+# QUEST_ITEM_KILL_HANDOFF_20261122: header rules plus no-build source/data regression.
+add_executable(QuestItemUseTest "${CORE_ROOT}/modules/mod-playerbots/tests/QuestItemUseTest.cpp")
+target_compile_features(QuestItemUseTest PRIVATE cxx_std_17)
+target_include_directories(QuestItemUseTest PRIVATE "${CORE_ROOT}/modules/mod-playerbots/src")
+if(MSVC)
+    target_compile_options(QuestItemUseTest PRIVATE /EHsc)
+endif()
+add_test(NAME QuestItemUseTest COMMAND QuestItemUseTest)
+set_tests_properties(QuestItemUseTest PROPERTIES TIMEOUT 20)
+find_program(QUEST_ITEM_NODE_EXECUTABLE NAMES node nodejs)
+if(QUEST_ITEM_NODE_EXECUTABLE)
+    add_test(NAME QuestItemKillHandoffTest
+        COMMAND "${QUEST_ITEM_NODE_EXECUTABLE}" "${CORE_ROOT}/modules/mod-playerbots/tests/QuestItemKillHandoffTest.js")
+    set_tests_properties(QuestItemKillHandoffTest PROPERTIES TIMEOUT 20)
+endif()
+add_executable(QuestTravelSelectionTest QuestTravelSelectionTest.cpp)
+target_compile_features(QuestTravelSelectionTest PRIVATE cxx_std_17)
+if(MSVC)
+    target_compile_options(QuestTravelSelectionTest PRIVATE /EHsc)
+endif()
+add_test(NAME QuestTravelSelectionTest COMMAND QuestTravelSelectionTest)
+set_tests_properties(QuestTravelSelectionTest PROPERTIES TIMEOUT 20)
+add_executable(QuestObjectiveUseTest QuestObjectiveUseTest.cpp)
+target_compile_features(QuestObjectiveUseTest PRIVATE cxx_std_17)
+if(MSVC)
+    target_compile_options(QuestObjectiveUseTest PRIVATE /EHsc)
+endif()
+add_test(NAME QuestObjectiveUseTest COMMAND QuestObjectiveUseTest)
+set_tests_properties(QuestObjectiveUseTest PROPERTIES TIMEOUT 20)
 extract_native_fragment("${TRAVEL_ROOT}/strategy/Engine.cpp"
     "void Engine::UpdateActionFailureCachePeak(" "std::string Engine::GetFailureKey(" BotRetryPeak.inc)
 extract_native_fragment("${TRAVEL_ROOT}/strategy/Engine.cpp"
@@ -161,7 +429,7 @@ extract_native_fragment("${TRAVEL_ROOT}/BroadcastHelper.cpp"
 extract_native_fragment("${TRAVEL_ROOT}/strategy/values/StatsValues.cpp"
     "bool PetIsDeadValue::Calculate()" "bool PetIsHappyValue::Calculate()" ForkPetDead.inc)
 extract_native_fragment("${TRAVEL_ROOT}/strategy/actions/BattleGroundTactics.cpp"
-    "        // Ground-level static rays" "        closePlayers =" ForkBannerCandidates.inc)
+    "        // NOT \"closest game objects static los\":" "        closePlayers =" ForkBannerCandidates.inc)
 add_executable(ForkIntegrationTest ForkIntegrationTest.cpp)
 target_compile_features(ForkIntegrationTest PRIVATE cxx_std_17)
 target_include_directories(ForkIntegrationTest PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
@@ -171,6 +439,9 @@ endif()
 add_test(NAME ForkIntegrationTest COMMAND ForkIntegrationTest)
 extract_native_fragment("${TRAVEL_ROOT}/strategy/values/TravelValues.h"
     "inline bool IsTravelSearchPending(" "    typedef std::set<uint32>" TravelPending.inc)
+extract_native_fragment("${TRAVEL_ROOT}/strategy/actions/UnstuckAction.cpp"
+    "    if (target->GetStatus() == TravelStatus::TRAVEL_STATUS_PREPARE ||"
+    "    route_safety::Context const safety" TravelUnstuckSearch.inc)
 extract_native_fragment("${TRAVEL_ROOT}/PlayerbotAI.cpp"
     "FutureDestinations* future = AI_VALUE(FutureDestinations*, \"future travel destinations\");"
     "        RESET_AI_VALUE2(std::string" TravelReset.inc)
@@ -310,6 +581,32 @@ set_tests_properties(MapDiscoveryTest PROPERTIES TIMEOUT 60)
 add_executable(BackgroundWorldSchedulingTest BackgroundWorldSchedulingTest.cpp)
 target_compile_features(BackgroundWorldSchedulingTest PRIVATE cxx_std_17)
 target_include_directories(BackgroundWorldSchedulingTest PRIVATE ../../src/shared)
+add_executable(IdleAiScheduleTest IdleAiScheduleTest.cpp)
+target_compile_features(IdleAiScheduleTest PRIVATE cxx_std_17)
+target_include_directories(IdleAiScheduleTest PRIVATE ../../src/shared)
+if(MSVC)
+    target_compile_options(IdleAiScheduleTest PRIVATE /EHsc)
+endif()
+add_test(NAME IdleAiScheduleTest COMMAND IdleAiScheduleTest)
+set_tests_properties(IdleAiScheduleTest PROPERTIES TIMEOUT 20)
+# AI_MAP_SLACK_BUDGET_20261106
+add_executable(AiSlackBudgetTest AiSlackBudgetTest.cpp)
+target_compile_features(AiSlackBudgetTest PRIVATE cxx_std_17)
+target_include_directories(AiSlackBudgetTest PRIVATE ../../src/shared)
+if(MSVC)
+    target_compile_options(AiSlackBudgetTest PRIVATE /EHsc)
+endif()
+add_test(NAME AiSlackBudgetTest COMMAND AiSlackBudgetTest)
+set_tests_properties(AiSlackBudgetTest PROPERTIES TIMEOUT 20)
+# AI_PASS_SPLIT_DIAG_20261107
+add_executable(AiPassSplitDiagTest AiPassSplitDiagTest.cpp)
+target_compile_features(AiPassSplitDiagTest PRIVATE cxx_std_17)
+target_include_directories(AiPassSplitDiagTest PRIVATE ../../src/game/Maps ../../src/shared)
+if(MSVC)
+    target_compile_options(AiPassSplitDiagTest PRIVATE /EHsc)
+endif()
+add_test(NAME AiPassSplitDiagTest COMMAND AiPassSplitDiagTest)
+set_tests_properties(AiPassSplitDiagTest PROPERTIES TIMEOUT 20)
 if(MSVC)
     target_compile_options(BackgroundWorldSchedulingTest PRIVATE /EHsc)
 endif()
@@ -362,3 +659,50 @@ foreach(test AhBotChatDispatchTest AhBotMarketTest AuctionSettlementTest)
   add_test(NAME ${test} COMMAND ${test})
   set_tests_properties(${test} PROPERTIES TIMEOUT 30)
 endforeach()
+
+# LLM behavior director: the answer parser is the only place model output
+# enters the server, so its accept/reject rules are pinned here.
+add_executable(LlmBehaviorProtocolTest LlmBehaviorProtocolTest.cpp "${TRAVEL_ROOT}/LlmBehaviorProtocol.cpp")
+target_compile_features(LlmBehaviorProtocolTest PRIVATE cxx_std_17)
+target_include_directories(LlmBehaviorProtocolTest PRIVATE "${CORE_ROOT}/dep/include")
+if(MSVC)
+  target_compile_options(LlmBehaviorProtocolTest PRIVATE /EHsc)
+endif()
+add_test(NAME LlmBehaviorProtocolTest COMMAND LlmBehaviorProtocolTest)
+set_tests_properties(LlmBehaviorProtocolTest PROPERTIES TIMEOUT 20)
+
+add_executable(TravelMovePolicyTest TravelMovePolicyTest.cpp)
+target_compile_features(TravelMovePolicyTest PRIVATE cxx_std_17)
+if(MSVC)
+    target_compile_options(TravelMovePolicyTest PRIVATE /EHsc)
+endif()
+add_test(NAME TravelMovePolicyTest COMMAND TravelMovePolicyTest)
+set_tests_properties(TravelMovePolicyTest PROPERTIES TIMEOUT 20)
+
+# SAFE_POCKET_EGRESS_FIX_20261118: closed safe pocket left one way (RouteSafety.h).
+add_executable(SafePocketEgressTest SafePocketEgressTest.cpp)
+target_compile_features(SafePocketEgressTest PRIVATE cxx_std_17)
+if(MSVC)
+    target_compile_options(SafePocketEgressTest PRIVATE /EHsc)
+endif()
+add_test(NAME SafePocketEgressTest COMMAND SafePocketEgressTest)
+set_tests_properties(SafePocketEgressTest PROPERTIES TIMEOUT 20)
+
+# HEARTHSTONE_ROUTE_CUT_FIX_20261119: teleport leg cut (TeleportPathCut.h).
+add_executable(HearthstoneRouteCutTest HearthstoneRouteCutTest.cpp)
+target_compile_features(HearthstoneRouteCutTest PRIVATE cxx_std_17)
+if(MSVC)
+    target_compile_options(HearthstoneRouteCutTest PRIVATE /EHsc)
+endif()
+add_test(NAME HearthstoneRouteCutTest COMMAND HearthstoneRouteCutTest)
+set_tests_properties(HearthstoneRouteCutTest PROPERTIES TIMEOUT 20)
+
+# GROUP_FOLLOWER_TRAVEL_GUARD_FIX_20261119 / ZONE_LEVEL_FALLBACK_FIX_20261119:
+# group floor for autonomous destinations, copied group targets, zone level fallback.
+add_executable(GroupFollowerTravelGuardTest GroupFollowerTravelGuardTest.cpp)
+target_compile_features(GroupFollowerTravelGuardTest PRIVATE cxx_std_17)
+if(MSVC)
+    target_compile_options(GroupFollowerTravelGuardTest PRIVATE /EHsc)
+endif()
+add_test(NAME GroupFollowerTravelGuardTest COMMAND GroupFollowerTravelGuardTest)
+set_tests_properties(GroupFollowerTravelGuardTest PROPERTIES TIMEOUT 20)

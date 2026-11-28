@@ -9,6 +9,8 @@
 #include "World/WorldState.h"
 #include "playerbot/TravelMgr.h"
 #include "playerbot/TravelWorkRecovery.h" // TRAVEL_WORK_RECOVERY_20261018
+#include "playerbot/strategy/actions/UseItemAction.h" // QUESTITEM_TAKER_20261122
+#include "playerbot/strategy/values/QuestValues.h" // QUESTITEM_TAKER_20261122
 
 
 using namespace ai;
@@ -32,6 +34,72 @@ bool TravelAction::Execute(Event& event)
     SET_AI_VALUE2(time_t, "manual time", "next travel check", time(0) + 5);
 
     return false;
+}
+
+// QUESTTAKER_WORK_FOCUS_20261122
+bool TurnInAtTravelTakerAction::isUseful()
+{
+    TravelTarget* target = AI_VALUE(TravelTarget*, "travel target");
+    return target && target->IsOwnQuestTakerWork() && !bot->IsInCombat();
+}
+
+bool TurnInAtTravelTakerAction::Execute(Event& event)
+{
+    TravelTarget* target = AI_VALUE(TravelTarget*, "travel target");
+    WorldObject* questGiver = target ? target->OwnTakerTurnInObject() : nullptr;
+    if (!questGiver)
+        return target ? ActivateTaker(target) : false; // QUESTITEM_TAKER_20261122
+
+    // The same call "rpg end quest" makes, with the destination npc as object.
+    WorldPacket p(CMSG_QUESTGIVER_COMPLETE_QUEST);
+    p << questGiver->GetObjectGuid();
+    p.rpos(0);
+    bool const handedIn = ai->DoSpecificAction("talk to quest giver", Event("turn in at travel taker", p), true);
+
+    // Success re-checks the travel status; repeated core refusals end the
+    // WORK through the quest travel recovery (TravelTarget::NoteTakerTurnInAttempt).
+    target->NoteTakerTurnInAttempt(handedIn);
+    return true; // an attempt was made; a refusal is counted above
+}
+
+// QUESTITEM_TAKER_20261122 (QuestTakerWorkFocus.h part A): the item use that
+// wakes a corpse taker, through the existing UseAction cast (core spell and
+// script-target checks). The turn-in above follows once the taker lives.
+bool TurnInAtTravelTakerAction::ActivateTaker(TravelTarget* target)
+{
+    Creature* taker = nullptr;
+    uint32 itemId = 0;
+    questtaker_work::ActivationStep const step = target->OwnTakerActivation(&taker, &itemId);
+    if (step == questtaker_work::ActivationStep::Recover)
+    {
+        target->RecoverTakerActivation();
+        return true;
+    }
+    if (step != questtaker_work::ActivationStep::Activate || !taker || !itemId)
+        return false;
+
+    // A cast with a cast time needs a standing bot: stop now, cast next check.
+    if (quest_item_use::MustStopBeforeCast(sServerFacade.isMoving(bot), !bot->movespline->Finalized()))
+    {
+        ai->StopMoving();
+        SetDuration(sPlayerbotAIConfig.reactDelay);
+        return false;
+    }
+
+    UseAction* use = dynamic_cast<UseAction*>(ai->GetAiObjectContext()->GetAction("use"));
+    if (!use)
+        return false;
+
+    bool const used = use->UseCarriedItem(GetMaster(), itemId, taker, nullptr);
+    target->NoteTakerActivationAttempt();
+    if (used)
+    {
+        // MoveTo2 leaves this cast running; the action lasts the cast time.
+        UseAction::ItemUseOutcome const& outcome = use->LastItemUseOutcome();
+        QuestItemCastStarted(bot, outcome.spellId);
+        SetDuration(quest_item_use::KeepCastDuration(outcome.castMs, sPlayerbotAIConfig.globalCoolDown));
+    }
+    return used;
 }
 
 bool TravelAction::isUseful()

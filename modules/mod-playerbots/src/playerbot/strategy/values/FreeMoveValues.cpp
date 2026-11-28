@@ -3,6 +3,8 @@
 #include "FreeMoveValues.h"
 #include "PositionValue.h"
 #include "Formations.h"
+#include "playerbot/FollowLeaderPath.h" // STALL_UNIQUE_REWARD_20261123
+#include "playerbot/ServerFacade.h"
 
 
 using namespace ai;
@@ -18,8 +20,12 @@ GuidPosition FreeMoveCenterValue::Calculate()
             return bot;
 
         //Use bot as center when follow target is on a different map.
-        if (followTarget->GetMapId() != bot->GetMapId()) 
-            return followTarget;
+        // MAP_AWARE_DISTANCE_20261127: this returned the follow target, so the
+        // center lay on the other map: every free-move distance became the
+        // map-transfer distance and the follower could neither rpg, loot nor
+        // keep a trip of its own. Instance too: same map id, other instance.
+        if (followTarget->GetMapId() != bot->GetMapId() || followTarget->GetInstanceId() != bot->GetInstanceId())
+            return bot;
 
         Player* player = dynamic_cast<Player*>(followTarget);
 
@@ -35,7 +41,9 @@ GuidPosition FreeMoveCenterValue::Calculate()
             return followTarget;
 
         //Move the location to a location around follow targets destination.
-        if (player && GetBotAI(player) && ai->IsSafe(player) && PAI_VALUE(WorldPosition, "last long move"))
+        // STALL_UNIQUE_REWARD_20261123: only while the leader is on its way (FollowLeaderPath.h).
+        if (player && GetBotAI(player) && ai->IsSafe(player) &&
+            follow_leader_path::ShiftCenterToPathEnd(bool(PAI_VALUE(WorldPosition, "last long move")), sServerFacade.isMoving(player)))
             loc += (PAI_VALUE(WorldPosition, "last long move") - player);
 
         return loc;

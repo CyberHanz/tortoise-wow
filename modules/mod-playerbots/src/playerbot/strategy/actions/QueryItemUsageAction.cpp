@@ -190,6 +190,8 @@ std::string QueryItemUsageAction::QueryItemUsage(ItemQualifier& qualifier, bool 
         return "Vendor";
     case ItemUsage::ITEM_USAGE_KEEP:
         return "Useful but have enough";
+    case ItemUsage::ITEM_USAGE_FUTURE:
+        return "Future upgrade";
     case ItemUsage::ITEM_USAGE_BROKEN_AH:
         return "Auctionhouse but damaged";
     case ItemUsage::ITEM_USAGE_AH:

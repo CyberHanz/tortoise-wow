@@ -2,6 +2,8 @@
 #include "playerbot/playerbot.h"
 #include "DestroyItemAction.h"
 #include "playerbot/strategy/values/ItemCountValue.h"
+#include "playerbot/strategy/values/ItemUsageValue.h"
+#include "playerbot/QuestChainGuards.h" // QUEST_ITEM_PROTECT_20261024
 
 using namespace ai;
 
@@ -14,22 +16,32 @@ bool DestroyItemAction::Execute(Event& event)
     for (ItemIds::iterator i =ids.begin(); i != ids.end(); i++)
     {
         FindItemByIdVisitor visitor(*i);
-        DestroyItem(&visitor, requester);
+        DestroyItem(&visitor, requester, false); // explicit destroy command
     }
 
     return true;
 }
 
-void DestroyItemAction::DestroyItem(FindItemVisitor* visitor, Player* requester)
+void DestroyItemAction::DestroyItem(FindItemVisitor* visitor, Player* requester, bool automatic)
 {
     ai->InventoryIterateItems(visitor, IterateItemsMask::ITERATE_ITEMS_IN_BAGS);
     std::list<Item*> items = visitor->GetResult();
+    bool destroyed = false;
 	for (std::list<Item*>::iterator i = items.begin(); i != items.end(); ++i)
     {
 		Item* item = *i;
+        if (automatic && ItemUsageValue::IsProtectedGear(bot, item))
+            continue;
         std::ostringstream out; out << chat->formatItem(item) << " destroyed";
         bot->DestroyItem(item->GetBagSlot(),item->GetSlot(), true);
+        destroyed = true;
         ai->TellPlayer(requester, out, PlayerbotSecurityLevel::PLAYERBOT_SECURITY_ALLOW_ALL, false);
+    }
+
+    if (destroyed)
+    {
+        ItemUsageValue::InvalidateFutureGearCache(bot->GetGUIDLow());
+        ItemUsageValue::GearInventoryChanged(ai);
     }
 }
 
@@ -62,6 +74,10 @@ bool SmartDestroyItemAction::Execute(Event& event)
             if (HAS_AI_VALUE2("force item usage", item->GetProto()->ItemId))
                 continue;
 
+            // QUEST_ITEM_PROTECT_20261024: grey quest items stay until the quest is rewarded.
+            if (questchain::BlocksAutoRemoval(ItemUsageValue::IsQuestItemReserved(bot, item->GetProto()->ItemId), false))
+                continue;
+
             FindItemByIdVisitor visitor(item->GetProto()->ItemId);
             DestroyItem(&visitor, requester);
 
@@ -76,11 +92,11 @@ bool SmartDestroyItemAction::Execute(Event& event)
 
     std::vector<ItemUsage> bestToDestroy = { ItemUsage::ITEM_USAGE_NONE }; //First destroy anything useless.
 
-    if (!AI_VALUE(bool, "can sell") && AI_VALUE(bool, "should get money")) //We need money so quest items are less important since they can't directly be sold.
-    {
-        bestToDestroy.push_back(ItemUsage::ITEM_USAGE_QUEST);
-    }
-    else //We don't need money so destroy the cheapest stuff.
+    // QUEST_ITEM_PROTECT_20261024: ITEM_USAGE_QUEST items are never destroyed automatically.
+    // This branch used to add ITEM_USAGE_QUEST here when the bot needed money, which threw away
+    // quest progress. With money needed, keep everything sellable and quest-bound instead.
+    bool const needMoney = !AI_VALUE(bool, "can sell") && AI_VALUE(bool, "should get money");
+    if (!needMoney) //We don't need money so destroy the cheapest stuff.
     {
         bestToDestroy.push_back(ItemUsage::ITEM_USAGE_VENDOR);
         bestToDestroy.push_back(ItemUsage::ITEM_USAGE_BROKEN_AH);
@@ -100,6 +116,11 @@ bool SmartDestroyItemAction::Execute(Event& event)
         for (auto& item : items)
         {
             if (HAS_AI_VALUE2("force item usage", item))
+                continue;
+
+            // QUEST_ITEM_PROTECT_20261024: a cached usage can lag one refresh behind a quest
+            // turning COMPLETE; check the quest log itself before destroying.
+            if (questchain::BlocksAutoRemoval(ItemUsageValue::IsQuestItemReserved(bot, item), false))
                 continue;
 
             FindItemByIdVisitor visitor(item);
@@ -131,7 +152,9 @@ bool DestroyAllGrayItemsAction::Execute(Event& event)
                 {
                     if (const ItemPrototype* proto = pItem->GetProto())
                     {
-                        if (proto->Quality == ITEM_QUALITY_POOR)
+                        // QUEST_ITEM_PROTECT_20261024: keep grey quest items until turn-in.
+                        if (proto->Quality == ITEM_QUALITY_POOR && !ItemUsageValue::IsProtectedGear(bot, pItem) &&
+                            !questchain::BlocksAutoRemoval(ItemUsageValue::IsQuestItemReserved(bot, proto->ItemId), false))
                         {
                             std::ostringstream out; out << ai->GetChatHelper()->formatItem(pItem->GetProto()) << " destroyed";
                             sLog.outDetail("%s via DestroyAllGrayItemsAction", out.str().c_str());
@@ -152,7 +175,9 @@ bool DestroyAllGrayItemsAction::Execute(Event& event)
         {
             if (const ItemPrototype* proto = pItem->GetProto())
             {
-                if (proto->Quality == ITEM_QUALITY_POOR)
+                // QUEST_ITEM_PROTECT_20261024: keep grey quest items until turn-in.
+                if (proto->Quality == ITEM_QUALITY_POOR && !ItemUsageValue::IsProtectedGear(bot, pItem) &&
+                    !questchain::BlocksAutoRemoval(ItemUsageValue::IsQuestItemReserved(bot, proto->ItemId), false))
                 {
                     std::ostringstream out; out << ai->GetChatHelper()->formatItem(pItem->GetProto()) << " destroyed";
                     sLog.outDetail("%s via DestroyAllGrayItemsAction", out.str().c_str());
@@ -163,6 +188,12 @@ bool DestroyAllGrayItemsAction::Execute(Event& event)
                 }
             }
         }
+    }
+
+    if (hasDestroyedAnyItems)
+    {
+        ItemUsageValue::InvalidateFutureGearCache(bot->GetGUIDLow());
+        ItemUsageValue::GearInventoryChanged(ai);
     }
 
     return hasDestroyedAnyItems;

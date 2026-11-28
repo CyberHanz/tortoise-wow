@@ -10,6 +10,7 @@
 #include "DungeonClearTuning.h"
 #include "DungeonClearUtil.h"   // DC_PULL_* log macros
 #include "Ai/Dungeon/DungeonClear/Settings/DcSettings.h"
+#include "Ai/Dungeon/DungeonClear/Util/DcSameInstance.h"
 #include <algorithm>
 #include <cstdio>
 #include <cmath>
@@ -182,7 +183,7 @@ bool DcPartyState::IsPartyReady(Player* bot, float minHpPct, float minMpPct, flo
         Player* member = ref->GetSource();
         if (!member)
             continue;
-        if (member->GetMapId() != bot->GetMapId())
+        if (!DcSameInstance(bot, member))
             continue;
         if (member->isDead())
             continue;  // Dead members hold the run via DcRezRecovery::IsPending
@@ -480,7 +481,7 @@ bool DcPartyState::HasDeadSameMapMember(Player* bot)
     for (GroupReference* ref = group->GetFirstMember(); ref; ref = ref->next())
     {
         Player* member = ref->GetSource();
-        if (member && member->GetMapId() == bot->GetMapId() && member->isDead())
+        if (member && DcSameInstance(bot, member) && member->isDead())
             return true;
     }
     return false;
@@ -501,7 +502,7 @@ bool DcPartyState::IsAnyPartyMemberLooting(Player* bot, std::string* whoOut)
             continue;
         if (!member->IsAlive())
             continue;
-        if (member->GetMapId() != bot->GetMapId())
+        if (!DcSameInstance(bot, member))
             continue;
 
         // Only bot members loot under our coordination; a real player has no
@@ -543,7 +544,7 @@ bool DcPartyState::IsAnyMemberInCombat(Player* bot, std::string* whoOut)
         // Same map and alive, mirroring IsPartyReady/DescribePartyNotReady: a
         // member on another map cannot be fought alongside, and a corpse is the
         // rez recovery's business.
-        if (member->GetMapId() != bot->GetMapId() || member->isDead())
+        if (!DcSameInstance(bot, member) || member->isDead())
             continue;
         if (member->IsInCombat())
         {
@@ -577,7 +578,7 @@ std::string DcPartyState::DescribePartyNotReady(Player* bot,
         Player* member = ref->GetSource();
         if (!member)
             continue;
-        if (member->GetMapId() != bot->GetMapId())
+        if (!DcSameInstance(bot, member))
             continue;
         if (member->isDead())
             continue;  // Dead members are the rez recovery's to report, not a
@@ -668,7 +669,7 @@ std::string DcPartyState::DescribePartyLooting(Player* bot)
             continue;
         if (!member->IsAlive())
             continue;
-        if (member->GetMapId() != bot->GetMapId())
+        if (!DcSameInstance(bot, member))
             continue;
 
         PlayerbotAI* memberAI = GET_PLAYERBOT_AI(member);

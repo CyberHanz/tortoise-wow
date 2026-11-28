@@ -10,6 +10,7 @@
 #include "DungeonClearTuning.h"
 #include "DcZoneLine.h"
 #include "Ai/Dungeon/DungeonClear/Settings/DcSettings.h"
+#include "Ai/Dungeon/DungeonClear/Util/DcSameInstance.h"
 #include "Ai/Dungeon/DungeonClear/Util/DungeonEventExecutor.h"
 #include <algorithm>
 #include <cmath>
@@ -239,7 +240,7 @@ namespace
             Player* member = ref->GetSource();
             if (!member || !member->IsAlive())
                 continue;
-            if (member->GetMapId() != bot->GetMapId())
+            if (!DcSameInstance(bot, member))
                 continue;
             if (!member->IsInCombat())
                 continue;
@@ -504,7 +505,7 @@ Player* DcLeaderSignal::FindRunOwner(Player* bot)
     for (GroupReference* ref = group->GetFirstMember(); ref; ref = ref->next())
     {
         Player* member = ref->GetSource();
-        if (!member || member->GetMapId() != bot->GetMapId())
+        if (!member || !DcSameInstance(bot, member))
             continue;
         if (owns(member))
             return member;
@@ -543,7 +544,7 @@ Player* DcLeaderSignal::FindTerminalDriver(Player* bot)
     for (GroupReference* ref = group->GetFirstMember(); ref; ref = ref->next())
     {
         Player* member = ref->GetSource();
-        if (!member || member->GetMapId() != owner->GetMapId())
+        if (!member || !DcSameInstance(owner, member))
             continue;
         if (!GET_PLAYERBOT_AI(member))
             continue;  // a real player has no AI to run the rung

@@ -35,6 +35,14 @@
 
 #define FLIGHT_TRAVEL_UPDATE  100
 #define STOP_TIME_FOR_PLAYER  (30 * IN_MILLISECONDS)
+// WAYPOINT_ZERO_DIST_20261025: a waypoint closer than this (3D, squared yd)
+// to the creature counts as reached without a spline. Same threshold as the
+// displacement guard in MoveSplineInit::Launch (0.01 yd), so every move that
+// guard would reject is handled here and every other move is unchanged.
+#define WAYPOINT_ZERO_DIST_SQ           0.0001f
+// WAYPOINT_ZERO_DIST_20261025: pause applied when a whole path lap was
+// completed by zero-distance arrivals only (no real move, no wait time).
+#define WAYPOINT_ZERO_DIST_LAP_PAUSE    (1 * IN_MILLISECONDS)
 
 struct CreatureGroupMember;
 
@@ -70,7 +78,8 @@ class WaypointMovementGenerator<Creature>
   public PathMovementBase<Creature, WaypointPath const*>
 {
     public:
-        explicit WaypointMovementGenerator(Creature &, bool repeating = true) : i_nextMoveTime(0), m_isArrivalDone(false), m_repeating(repeating), m_isWandering(false), m_lastReachedWaypoint(0), m_PathOrigin(PATH_NO_PATH) {}
+        // WAYPOINT_ZERO_DIST_20261025: zero-distance arrival state initialised.
+        explicit WaypointMovementGenerator(Creature &, bool repeating = true) : i_nextMoveTime(0), m_isArrivalDone(false), m_repeating(repeating), m_isWandering(false), m_lastReachedWaypoint(0), m_PathOrigin(PATH_NO_PATH), m_zeroDistArrivalPending(false), m_zeroDistChain(0) {}
         ~WaypointMovementGenerator() { i_path = nullptr; }
         void Initialize(Creature &u);
         void Interrupt(Creature &);
@@ -86,6 +95,8 @@ class WaypointMovementGenerator<Creature>
         uint32 getLastReachedWaypoint() const { return m_lastReachedWaypoint; }
         void GetPathInformation(WaypointPathOrigin& wpOrigin) const { wpOrigin = m_PathOrigin; }
         void GetPathInformation(std::ostringstream& oss) const;
+        // Read-only view of the path this generator actually runs (may be null).
+        WaypointPath const* GetLoadedPath() const { return i_path; }
         bool SetNextWaypoint(uint32 pointId);
 
         void AddPauseTime(const int32& waitTimeDiff)
@@ -120,6 +131,13 @@ class WaypointMovementGenerator<Creature>
         bool m_isWandering;
         uint32 m_lastReachedWaypoint;
         WaypointPathOrigin m_PathOrigin;
+        // WAYPOINT_ZERO_DIST_20261025: the current node is at the creature's
+        // position; Update() runs the normal OnArrived() on the next tick
+        // instead of waiting for a spline that MoveSplineInit refuses.
+        bool m_zeroDistArrivalPending;
+        // WAYPOINT_ZERO_DIST_20261025: zero-distance arrivals since the last
+        // real spline or wait time; bounds degenerate repeating paths.
+        uint32 m_zeroDistChain;
 };
 
 /** FlightPathMovementGenerator generates movement of the player for the paths

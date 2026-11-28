@@ -153,7 +153,9 @@ namespace ai
     {
     protected:
         using ActionCreator = std::function<T* (PlayerbotAI* ai)>;
-        std::map<std::string, ActionCreator> creators;
+        // AI_ENGINE_BOOKKEEPING_20261108: transparent comparator, so a lookup by
+        // string_view needs no temporary std::string. Same ordering and keys.
+        std::map<std::string, ActionCreator, std::less<>> creators;
 
     public:
         T* Create(std::string_view name, PlayerbotAI* ai)
@@ -167,7 +169,7 @@ namespace ai
                 nameView = nameView.substr(0, pos);
             }
 
-            auto it = creators.find(std::string(nameView));
+            auto it = creators.find(nameView); // AI_ENGINE_BOOKKEEPING_20261108: no allocation
             if (it == creators.end())
                 return nullptr;
 
@@ -199,7 +201,15 @@ namespace ai
         NamedObjectContext(bool shared = false, bool supportsSiblings = false) :
             NamedObjectFactory<T>(), shared(shared), supportsSiblings(supportsSiblings) {}
 
-        T* Create(std::string name, PlayerbotAI* ai)
+        // AI_VALUE_LOOKUP_20261113: the name is taken by reference. Before,
+        // it was a by-value parameter, i.e. a heap copy of every key longer
+        // than the SSO buffer on every lookup, for every context probed by
+        // NamedObjectContextList::GetObject, even when the object already
+        // existed. The key is now copied only when a new object is stored.
+        // The stored key is a copy-constructed std::string exactly as the old
+        // by-value parameter was (it was moved into the map), so the map
+        // contents and estimatedCreatedBytes are unchanged.
+        T* Create(const std::string& name, PlayerbotAI* ai)
         {
             std::lock_guard<std::recursive_mutex> lock(createdMutex);
             auto const existing = created.find(name);
@@ -212,9 +222,9 @@ namespace ai
                 T* object = NamedObjectFactory<T>::Create(name, ai);
                 if (object)
                 {
+                    auto const inserted = created.emplace(name, object).first;
                     estimatedCreatedBytes += sizeof(typename decltype(created)::value_type) +
-                        3 * sizeof(void*) + name.capacity() + 1 + sizeof(T);
-                    created.emplace(std::move(name), object);
+                        3 * sizeof(void*) + inserted->first.capacity() + 1 + sizeof(T);
                 }
                 return object;
             }

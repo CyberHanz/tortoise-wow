@@ -3,6 +3,16 @@
 
 namespace ai
 {
+    bool UsesConsistentDeathRecovery(PlayerbotAI* ai);
+    bool CorpseRunIsTracked(Player* bot);
+    bool HasResurrectionSickness(Player* bot);
+    bool ResurrectionSicknessBlocksActivity(Player* bot);
+    bool SicknessAllowsAttack(Player* bot, Unit* target);
+    WorldSafeLocsEntry const* GetSpiritHealerCorpseGrave(Player* bot);
+    WorldPosition GetSpiritHealerLanding(Player* bot, WorldSafeLocsEntry const* corpseGrave,
+        WorldPosition const& interaction);
+    bool IsUnsafeHealerLanding(Player* bot, WorldPosition const& landing);
+
     enum DeadValueConstants
     {
         DEATH_COUNT_BEFORE_EVAC = 15,

@@ -234,6 +234,15 @@ namespace ai
 
         const std::vector<WorldPosition*>& GetPoints() const { return points; }
 
+        template<class Visit>
+        bool VisitPointsWhile(WorldPosition const&, float, Visit& visit) const
+        {
+            for (auto* point : points)
+                if (!visit(point))
+                    return false;
+            return true;
+        }
+
         void printWKT(std::ostringstream& out, bool squares) const;
 
         virtual uint32 GetSize() const override { return points.size(); }
@@ -385,6 +394,15 @@ namespace ai
             return allPoints;
         }
 
+        template<class Visit>
+        bool VisitPointsWhile(WorldPosition const& center, float maxDistSq, Visit& visit) const
+        {
+            for (auto const& [id, square] : subSquares)
+                if (square.sqOutDistance(center) <= maxDistSq && !square.VisitPointsWhile(center, maxDistSq, visit))
+                    return false;
+            return true;
+        }
+
         void printWKT(std::ostringstream& out, bool squares) const
         {
             for (auto& [id, sq] : subSquares)
@@ -464,6 +482,18 @@ namespace ai
         virtual void AddPoint(WorldPosition* point) override {
             WorldPointSquareContainer::AddPoint(point);
         }
+
+        template<class Visit>
+        void VisitMapPointsWhile(WorldPosition const& center, float maxDistSq, Visit visit) const
+        {
+            if (HasSubSquare(center.getMapId()))
+                GetSubSquare(center.getMapId()).VisitPointsWhile(center, maxDistSq, visit);
+        }
+
+        // TRANSIT_MAP_PARTITION_20261126: a point on a map without points of
+        // this destination (Deeprun Tram, any transfer map) is banded over
+        // the map transfer instead of by its raw x/y on another map.
+        virtual std::pair<uint32, std::vector<WorldPosition*>> GetClosestPartition(const WorldPosition& point, const std::vector<uint32>& distancePartitions) const override;
     protected:
         virtual bool IsIn(const WorldPosition& point) const override { return true; }
         virtual bool OnMap(const WorldPosition& point) const { return HasSubSquare(point.getMapId()); }

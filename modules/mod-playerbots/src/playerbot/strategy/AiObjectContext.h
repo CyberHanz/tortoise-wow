@@ -4,9 +4,11 @@
 #include "Action.h"
 #include "Value.h"
 #include "NamedObjectContext.h"
+#include "playerbot/AiValueKey.h" // AI_VALUE_LOOKUP_20261113
 #include "Strategy.h"
 #include <set>
 #include <atomic>
+#include <string_view>
 
 #include "playerbot/BotSlots.h"
 namespace ai
@@ -36,17 +38,24 @@ namespace ai
             return dynamic_cast<Value<T>*>(GetUntypedValue(name));
         }
 
+        // AI_VALUE_LOOKUP_20261113: the qualified key "name::param" is built
+        // in one allocation (AiValueKey.h) instead of a temporary copy of the
+        // name plus two appends, and a string literal name or param no longer
+        // becomes a temporary std::string first. An int32 param is formatted
+        // with std::to_chars instead of a std::ostringstream; the digits are
+        // the same (classic formatting, '-' for negatives, no grouping).
+        // The key is still looked up through the virtual GetUntypedValue, so
+        // overrides, lazy creation and the dynamic_cast are unchanged.
         template<class T>
-        Value<T>* GetValue(const std::string& name, const std::string& param)
+        Value<T>* GetValue(std::string_view name, std::string_view param)
         {
-            return GetValue<T>((std::string(name) + "::" + param));
+            return GetValue<T>(value_key::Qualified(name, param));
         }
 
         template<class T>
-        Value<T>* GetValue(const std::string& name, int32 param)
+        Value<T>* GetValue(std::string_view name, int32 param)
         {
-        	std::ostringstream out; out << param;
-            return GetValue<T>(name, out.str());
+            return GetValue<T>(value_key::Qualified(name, param));
         }
 
         bool HasValue(const std::string& name)
@@ -54,15 +63,14 @@ namespace ai
             return valueContexts.IsCreated(name);
         }
 
-        bool HasValue(const std::string& name, const std::string& param)
+        bool HasValue(std::string_view name, std::string_view param)
         {
-            return HasValue((std::string(name) + "::" + param));
+            return HasValue(value_key::Qualified(name, param));
         }
 
-        bool HasValue(const std::string& name, int32 param)
+        bool HasValue(std::string_view name, int32 param)
         {
-            std::ostringstream out; out << param;
-            return HasValue(name, out.str());
+            return HasValue(value_key::Qualified(name, param));
         }
 
 

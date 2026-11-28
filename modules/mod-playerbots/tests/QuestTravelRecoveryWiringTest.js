@@ -84,7 +84,9 @@ expect(checkStatus.includes("quest_travel_recovery::IsDeadzoneTrip(deadzoneKey.k
     expect(dz >= 0 && dz > expiry.indexOf("if (!interrupted)") && dz < expiry.indexOf("SetStatus(TravelStatus::TRAVEL_STATUS_EXPIRED)"),
         "deadzone is noted on budget expiry, behind the interruption check");
 }
-expect((checkStatus.match(/NoteQuestTravelFailure\(quest_travel_recovery::Failure::/g) || []).length === 2 &&
+// QUEST_TAKER_CONDITION_20261122: the third note is the taker condition failure (F5b), outside the expiry branch.
+expect((checkStatus.match(/NoteQuestTravelFailure\(quest_travel_recovery::Failure::/g) || []).length === 3 &&
+    (checkStatus.match(/NoteQuestTravelFailure\(quest_travel_recovery::Failure::ConditionFalse, "condition_false"\)/g) || []).length === 1 &&
     /if \(stalled\)\s*NoteQuestTravelFailure\(quest_travel_recovery::Failure::Stalled, "stalled"\);\s*else\s*NoteQuestTravelFailure\(quest_travel_recovery::Failure::Deadzone, "deadzone"\);/.test(checkStatus),
     "CheckStatus records exactly one of the two mutually exclusive expiry failures");
 const release = body(mgr, "bool TravelTarget::ReleaseLeashedOwnTarget(");

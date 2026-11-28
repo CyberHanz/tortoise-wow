@@ -33,6 +33,7 @@
 #include "ServerFacade.h"
 #include "SharedDefines.h"
 #include "Ai/Dungeon/DungeonClear/DcApproachState.h"
+#include "Ai/Dungeon/DungeonClear/Util/DcSameInstance.h"
 #include "Ai/Dungeon/DungeonClear/Data/BossPullbackRegistry.h"
 #include "Ai/Dungeon/DungeonClear/Data/DcEventDoorRegistry.h"
 #include "Ai/Dungeon/DungeonClear/Data/ScriptedPullRegistry.h"
@@ -1899,7 +1900,7 @@ namespace
                 Player* member = ref->GetSource();
                 if (!member || member == bot || member->isDead())
                     continue;
-                if (member->GetMapId() != bot->GetMapId())
+                if (!DcSameInstance(bot, member))
                     continue;
                 engaged(member);
             }
@@ -1956,7 +1957,7 @@ namespace
                 Player* member = ref->GetSource();
                 if (!member || member == bot || member->isDead())
                     continue;
-                if (member->GetMapId() != bot->GetMapId())
+                if (!DcSameInstance(bot, member))
                     continue;
                 scan(member);
             }

@@ -4,6 +4,10 @@
 #include "Common.h"
 #include "PlayerbotAIBase.h"
 #include <mutex>
+#include <set>
+#include <string>
+#include <unordered_set>
+#include <vector>
 
 class WorldPacket;
 class Player;
@@ -63,8 +67,17 @@ class RandomPlayerbotFactory
 		virtual ~RandomPlayerbotFactory() {}
 
 	public:
-        bool CreateRandomBot(uint8 cls, uint8 inputRace = 0);
+        // createdOut receives the in-memory Player on success. The caller
+        // then owns saving and releasing it (SaveAndReleaseCreatedBots).
+        bool CreateRandomBot(uint8 cls, uint8 inputRace = 0, Player** createdOut = nullptr);
         static void CreateRandomBots();
+        // Keeps the name in ai_playerbot_testbot_names as abandoned. The row
+        // is inserted when missing and never deleted, so the name cannot be
+        // offered again after the character is removed.
+        static bool AbandonTestbotName(std::string const& name, uint32 accountId, uint32 guid);
+        // PLAYERBOT_POPULATION_CHARACTERS / _PROTECTED lines. No-op without
+        // AiPlayerbot.PopulationMode.
+        static void LogPopulationCharacters(char const* phase);
         static void CreateRandomGuilds();
         static void CreateRandomArenaTeams();
         static std::string CreateRandomGuildName();
@@ -77,6 +90,22 @@ class RandomPlayerbotFactory
         static void EnsureNamesInitialized();
     private:
         static std::string CreateRandomArenaTeamName();
+        // Saves freshly created characters, fills the player cache and
+        // releases the temporary sessions. Shared by the legacy pool and the
+        // TESTBOT population.
+        static void SaveAndReleaseCreatedBots(std::vector<Player*> const& players);
+        // TESTBOT population (AiPlayerbot.PopulationMode TESTBOT or MIX):
+        // resumable, capped at TestbotCharacterCount, one account at a time.
+        static void CreateTestbotCharacters(std::string const& accountPrefix);
+        // Strict name pool: ai_playerbot_names minus every character name and
+        // every reserved TESTBOT name, case-insensitive, no suffixes.
+        static void LoadTestbotNamesLocked();
+        static bool ReserveTestbotNameLocked(NameRaceAndGender raceAndGender, uint32 accountId, std::string& name);
+        static void SetTestbotNameState(std::string const& name, uint32 accountId, uint32 guid, uint8 state);
+        static void ReconcileTestbotNamesLocked();
+        static std::unordered_set<std::string> takenNameKeys;
+        static std::set<uint8> exhaustedNameTypes;
+        static bool testbotNamesReady;
         static std::unordered_map<NameRaceAndGender, std::vector<std::string>> freeNames;
         static std::unordered_map<NameRaceAndGender, std::vector<std::string>> allNames;
         static std::mutex nameMutex;

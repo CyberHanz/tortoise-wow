@@ -290,10 +290,13 @@ namespace ai
             creators["party member without food"] = [](PlayerbotAI* ai) { return new PartyMemberWithoutFoodValue(ai); };
             creators["party member without water"] = [](PlayerbotAI* ai) { return new PartyMemberWithoutWaterValue(ai); };
             creators["death count"] = [](PlayerbotAI* ai) { return new DeathCountValue(ai); };
+            creators["death loop"] = [](PlayerbotAI* ai) { return new DeathLoopValue(ai); };
+            creators["testbot leveling"] = [](PlayerbotAI* ai) { return new TestbotLevelingValue(ai); }; // TESTBOT_LEVELING_V1_20261031
             creators["corpse run"] = [](PlayerbotAI* ai) { return new CorpseRunValue(ai); };
 
             creators["rpg target"] = [](PlayerbotAI* ai) { return new RpgTargetValue(ai); };
             creators["ignore rpg target"] = [](PlayerbotAI* ai) { return new IgnoreRpgTargetValue(ai); };
+            creators["rpg recent targets"] = [](PlayerbotAI* ai) { return new RpgRecentTargetsValue(ai); }; // RPG_REPEAT_GUARD_20261122
             creators["next rpg action"] = [](PlayerbotAI* ai) { return new NextRpgActionValue(ai); };
             creators["talk target"] = [](PlayerbotAI* ai) { return new TalkTargetValue(ai); };
             creators["attack target"] = [](PlayerbotAI* ai) { return new AttackTargetValue(ai); };
@@ -323,10 +326,14 @@ namespace ai
             creators["talent spec"] = [](PlayerbotAI* ai) { return new TalentSpecValue(ai); };
 
             creators["free quest log slots"] = [](PlayerbotAI* ai) { return new FreeQuestLogSlotValue(ai); };
+            creators["has quest to turn in"] = [](PlayerbotAI* ai) { return new HasQuestToTurnInValue(ai); };
+            creators["quest log full"] = [](PlayerbotAI* ai) { return new QuestLogFullValue(ai); };
             creators["dialog status"] = [](PlayerbotAI* ai) { return new DialogStatusValue(ai); };
             creators["dialog status quest"] = [](PlayerbotAI* ai) { return new DialogStatusQuestValue(ai); };
             creators["can accept quest npc"] = [](PlayerbotAI* ai) { return new CanAcceptQuestValue(ai); };
             creators["can accept quest low level npc"] = [](PlayerbotAI* ai) { return new CanAcceptQuestLowLevelValue(ai); };
+            creators["can accept quest id"] = [](PlayerbotAI* ai) { return new CanAcceptQuestIdValue(ai); };                     // QUEST_SELECTION_FIX_20261018
+            creators["can accept quest low level id"] = [](PlayerbotAI* ai) { return new CanAcceptQuestLowLevelIdValue(ai); };   // QUEST_SELECTION_FIX_20261018
             creators["can turn in quest npc"] = [](PlayerbotAI* ai) { return new CanTurnInQuestValue(ai); };
             creators["can repeat quest npc"] = [](PlayerbotAI* ai) { return new CanRepeatQuestValue(ai); };
             creators["need quest reward"] = [](PlayerbotAI* ai) { return new NeedQuestRewardValue(ai); };
@@ -335,6 +342,8 @@ namespace ai
             creators["can use item on"] = [](PlayerbotAI* ai) { return new CanUseItemOn(ai); };
             creators["quest reward"] = [](PlayerbotAI* ai) { return new QuestRewardValue(ai); };
             creators["has nearby quest taker"] = [](PlayerbotAI* ai) { return new HasNearbyQuestTakerValue(ai); };
+            creators["nearby class quest giver"] = [](PlayerbotAI* ai) { return new NearbyClassQuestGiverValue(ai); }; // CLASS_QUEST_TRAINER_PLAN_20261121
+            creators["nearby class trainer"] = [](PlayerbotAI* ai) { return new NearbyClassTrainerValue(ai); }; // CLASS_QUEST_TRAINER_PLAN_20261121
 
             creators["money needed for"] = [](PlayerbotAI* ai) { return new MoneyNeededForValue(ai); };
             creators["total money needed for"] = [](PlayerbotAI* ai) { return new TotalMoneyNeededForValue(ai); };
@@ -465,6 +474,8 @@ namespace ai
             creators["travel target active"] = [](PlayerbotAI* ai) { return new TravelTargetActiveValue(ai); };            
             creators["travel target traveling"] = [](PlayerbotAI* ai) { return new TravelTargetTravelingValue(ai); };
             creators["travel target working"] = [](PlayerbotAI* ai) { return new TravelTargetWorkingValue(ai); };
+            creators["travel target timed out"] = [](PlayerbotAI* ai) { return new TravelTargetTimedOutValue(ai); };
+            creators["class trainer travel"] = [](PlayerbotAI* ai) { return new ClassTrainerTravelValue(ai); };
             
             creators["future travel destinations"] = [](PlayerbotAI* ai) { return new FutureTravelDestinationsValue(ai); };
             creators["no active travel destinations"] = [](PlayerbotAI* ai) { return new NoActiveTravelDestinationsValue(ai); };

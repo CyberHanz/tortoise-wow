@@ -60,6 +60,12 @@ void FleeStrategy::InitCombatTriggers(std::list<TriggerNode*> &triggers)
     triggers.push_back(new TriggerNode(
         "outnumbered",
         NextAction::array(0, new NextAction("flee", ACTION_EMERGENCY + 9), NULL)));
+
+    // Same flee action and the same relevance as panic, so FleeMultiplier
+    // still dampens a flee loop. It only fires while this bot is targeted.
+    triggers.push_back(new TriggerNode(
+        "sickness defense",
+        NextAction::array(0, new NextAction("flee", ACTION_EMERGENCY + 9), NULL)));
 }
 
 void FleeFromAddsStrategy::InitCombatTriggers(std::list<TriggerNode*> &triggers)

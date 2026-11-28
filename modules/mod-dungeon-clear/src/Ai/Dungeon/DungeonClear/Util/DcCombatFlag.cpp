@@ -7,6 +7,7 @@
 
 #include "Ai/Dungeon/DungeonClear/DcApproachState.h"
 #include "Ai/Dungeon/DungeonClear/DcValueKeys.h"
+#include "Ai/Dungeon/DungeonClear/Util/DcSameInstance.h"
 #include "Ai/Dungeon/DungeonClear/Util/DcEngageGeometry.h"
 #include "Ai/Dungeon/DungeonClear/Util/DungeonClearMath.h"
 #include "Ai/Dungeon/DungeonClear/Util/DungeonClearTuning.h"
@@ -75,7 +76,7 @@ namespace DcCombatFlag
         for (GroupReference* ref = group->GetFirstMember(); ref; ref = ref->next())
         {
             Player* member = ref->getSource();
-            if (member && member != bot && member->GetMapId() == bot->GetMapId() &&
+            if (member && member != bot && DcSameInstance(bot, member) &&
                 IsEngaged(member))
                 return true;
         }
@@ -95,7 +96,7 @@ namespace DcCombatFlag
         {
             Player* member = ref->getSource();
             if (member && member != bot && member->IsAlive() &&
-                member->GetMapId() == bot->GetMapId() && member->IsInCombat())
+                DcSameInstance(bot, member) && member->IsInCombat())
                 return true;
         }
         return false;
@@ -187,7 +188,7 @@ namespace DcCombatFlag
         for (GroupReference* ref = group->GetFirstMember(); ref; ref = ref->next())
         {
             Player* member = ref->getSource();
-            if (member && member != bot && member->GetMapId() == bot->GetMapId() &&
+            if (member && member != bot && DcSameInstance(bot, member) &&
                 IsHeldByLiveEnemy(member, radius))
                 return true;
         }

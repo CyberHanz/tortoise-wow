@@ -4,6 +4,8 @@
 #include "vmapexport.h"
 
 #include <algorithm>
+#include <string>
+#include <vector>
 #include <stdio.h>
 
 bool ExtractSingleModel(std::string& origPath, std::string& fixedName, StringSet& failedPaths)
@@ -72,9 +74,17 @@ void ExtractGameobjectModels()
         //strToLower(ch_ext);
 
         bool result = false;
+        // WMO_NAME_COLLISION_FIX_20261105: a WMO is listed under its raw name.
+        std::string listedName = name;
         if (!strcmp(ch_ext, ".wmo"))
         {
             result = ExtractSingleWmo(path);
+            std::string local = GetWmoLocalName(path);
+            std::vector<char> s(local.begin(), local.end());
+            s.push_back(0);
+            fixnamen(&s[0], strlen(&s[0]));
+            fixname2(&s[0], strlen(&s[0]));
+            listedName = &s[0];
         }
         else if (!strcmp(ch_ext, ".mdl"))
         {
@@ -85,15 +95,23 @@ void ExtractGameobjectModels()
         {
             std::string fixedName;
             result = ExtractSingleModel(path, fixedName, failedPaths);
+            // VMAP_GO_M2_NAME_FIX_20261113: ExtractSingleModel() renames *.mdx -> *.m2
+            // (in path) and writes the raw file as fixedName. The legacy code wrote
+            // `name` (a pointer into path's buffer) and so picked up that rename;
+            // listedName is a copy taken before the call and would still say ".mdx",
+            // a raw file that never exists, so vmap_assembler silently dropped every
+            // .mdx GameObject model (e.g. display 3831 Subwaycar). List the raw name.
+            if (result)
+                listedName = fixedName;
         }
 
         if (result)
         {
             uint32 displayId = it->getUInt(0);
-            uint32 path_length = strlen(name);
+            uint32 path_length = listedName.size();
             fwrite(&displayId, sizeof(uint32), 1, model_list);
             fwrite(&path_length, sizeof(uint32), 1, model_list);
-            fwrite(name, sizeof(char), path_length, model_list);
+            fwrite(listedName.c_str(), sizeof(char), path_length, model_list);
         }
     }
 

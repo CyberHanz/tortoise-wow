@@ -5,6 +5,7 @@
 
 #include "DungeonClearChatActions.h"
 #include "Ai/Dungeon/DungeonClear/Util/DcRun.h"
+#include "Ai/Dungeon/DungeonClear/Util/DcSameInstance.h"
 
 #include <map>
 #include <optional>
@@ -96,7 +97,7 @@ namespace
             Player* member = ref->GetSource();
             if (!member || member == bot)
                 continue;
-            if (member->GetMapId() != bot->GetMapId())
+            if (!DcSameInstance(bot, member))
                 continue;
             if (member->isDead())
                 return true;
@@ -117,7 +118,7 @@ namespace
                 Player* member = ref->GetSource();
                 if (!member || member == bot)
                     continue;
-                if (member->GetMapId() != bot->GetMapId())
+                if (!DcSameInstance(bot, member))
                     continue;
                 if (member->isDead())
                     return member->GetName();

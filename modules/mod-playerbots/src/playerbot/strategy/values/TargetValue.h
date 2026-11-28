@@ -2,6 +2,7 @@
 #include "playerbot/strategy//AiObject.h"
 #include "playerbot/strategy/Value.h"
 #include "playerbot/TravelMgr.h"
+#include "playerbot/RpgRepeatGuard.h" // RPG_REPEAT_GUARD_20261122
 
 namespace ai
 {
@@ -93,6 +94,17 @@ namespace ai
 
     private:
         std::set<ObjectGuid> data;
+    };
+
+    // RPG_REPEAT_GUARD_20261122 (RpgRepeatGuard.h): targets left after an idle
+    // visit, each with its own expiry. Not cleared on a new pick.
+    class RpgRecentTargetsValue : public ManualSetValue<rpg_repeat::RecentTargets&>
+    {
+    public:
+        RpgRecentTargetsValue(PlayerbotAI* ai) : ManualSetValue<rpg_repeat::RecentTargets&>(ai, data, "rpg recent targets") {}
+
+    private:
+        rpg_repeat::RecentTargets data;
     };
 
     class TalkTargetValue : public ManualSetValue<ObjectGuid>

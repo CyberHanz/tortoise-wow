@@ -1,5 +1,6 @@
 
 #include "playerbot/playerbot.h"
+#include "playerbot/DisableProfessions.h" // DISABLE_PROFESSIONS_20261104
 #include "GuildValues.h"
 #include "playerbot/strategy/values/BudgetValues.h"
 #include "playerbot/strategy/values/ItemUsageValue.h"
@@ -47,7 +48,7 @@ uint32 GuildOrderValue::FindItemByName(const std::string& name)
 
     uint32 substringMatch = 0;
 
-    for (uint32 itemId = 0; itemId < sItemStorage.GetMaxEntry(); ++itemId)
+    for (uint32 itemId = 0; itemId < sItemStorage.GetLegacyMaxEntry(); ++itemId) // TEMPLATE_RANGE_C1_20261025: legacy RNDBOT/shared range (not an organic limit)
     {
         ItemPrototype const* proto = sItemStorage.LookupEntry<ItemPrototype>(itemId);
         if (!proto)
@@ -120,8 +121,9 @@ uint32 ai::CountGuildFinishedItemDeficit(Player* bot, uint32 itemId, const std::
     if (!bot->GetGuildId())
         return 0;
 
-    Guild* guild = sGuildMgr.GetGuildById(bot->GetGuildId());
-    if (!guild)
+    std::vector<ObjectGuid> guildMemberGuids;
+    if (!sGuildMgr.GetGuildMemberGuidsSnapshot(
+            bot->GetGuildId(), guildMemberGuids))
         return 0;
 
     struct CountOnlineMembers
@@ -162,7 +164,21 @@ uint32 ai::CountGuildFinishedItemDeficit(Player* bot, uint32 itemId, const std::
     };
 
     CountOnlineMembers worker(itemId, shareList);
-    guild->BroadcastWorker(worker);
+
+    for (ObjectGuid const& memberGuid : guildMemberGuids)
+    {
+        HashMapHolder<Player>::ReadGuard guard(
+            HashMapHolder<Player>::GetLock());
+
+        auto& players = HashMapHolder<Player>::GetContainer();
+        auto itr = players.find(memberGuid);
+
+        if (itr == players.end() || !itr->second)
+            continue;
+
+        // Keep Player alive for MatchesPlayer/GetBotAI/inventory reads.
+        worker(itr->second);
+    }
 
     return worker.deficit;
 }
@@ -177,8 +193,9 @@ static std::unordered_map<uint32, uint32> CountGuildFinishedItemDeficits(
     if (!bot->GetGuildId())
         return deficits;
 
-    Guild* guild = sGuildMgr.GetGuildById(bot->GetGuildId());
-    if (!guild)
+    std::vector<ObjectGuid> guildMemberGuids;
+    if (!sGuildMgr.GetGuildMemberGuidsSnapshot(
+            bot->GetGuildId(), guildMemberGuids))
         return deficits;
 
     struct CountAllDeficits
@@ -219,7 +236,21 @@ static std::unordered_map<uint32, uint32> CountGuildFinishedItemDeficits(
     };
 
     CountAllDeficits worker(itemIds, shareList, deficits);
-    guild->BroadcastWorker(worker);
+
+    for (ObjectGuid const& memberGuid : guildMemberGuids)
+    {
+        HashMapHolder<Player>::ReadGuard guard(
+            HashMapHolder<Player>::GetLock());
+
+        auto& players = HashMapHolder<Player>::GetContainer();
+        auto itr = players.find(memberGuid);
+
+        if (itr == players.end() || !itr->second)
+            continue;
+
+        // Keep Player alive for MatchesPlayer/GetBotAI/inventory reads.
+        worker(itr->second);
+    }
 
     return deficits;
 }
@@ -1247,6 +1278,9 @@ std::vector<uint32> NeedsProfessionReagentsValue::GetMissingReagents(PlayerbotAI
 
 bool NeedsProfessionReagentsValue::Calculate()
 {
+    if (disable_professions::Active(ai)) // DISABLE_PROFESSIONS_20261104
+        return false;
+
     bool hasAnyCraftingSkill =
         ai->HasSkill(SKILL_ALCHEMY) || ai->HasSkill(SKILL_BLACKSMITHING) ||
         ai->HasSkill(SKILL_ENGINEERING) || ai->HasSkill(SKILL_LEATHERWORKING) ||
@@ -1273,10 +1307,22 @@ uint8 PetitionSignsValue::Calculate()
     if (petitions.empty())
         return 0;
 
-    auto result = CharacterDatabase.PQuery("SELECT playerguid FROM petition_sign WHERE petitionguid = '%u'", petitions.front()->GetObjectGuid().GetCounter());
+    Item const* charter = petitions.front();
+    auto result = CharacterDatabase.PQuery(
+        "SELECT COUNT(s.playerguid) FROM petition p JOIN petition_sign s ON s.petitionguid = p.petitionguid "
+        "WHERE p.petitionguid = %u AND p.charterguid = %u AND p.ownerguid = %u",
+        charter->GetEnchantmentId(EnchantmentSlot(0)), charter->GetGUIDLow(), bot->GetGUIDLow());
 
-    return result ? (uint8)result->GetRowCount() : 0;
+    return result ? static_cast<uint8>(std::min<uint32>(result->Fetch()[0].GetUInt32(), 255)) : 0;
 };
+
+bool CanHandInPetitionValue::Calculate()
+{
+    // BOT_GUILD_AUTOCREATE_GUARD_20261109: share the native exact-count rule.
+    return sPlayerbotAIConfig.randomBotFormGuild && !bot->GetGuildId() &&
+        AI_VALUE2(uint32, "item count", chat->formatQItem(5863)) &&
+        Petition::HasRequiredSignatureCount(AI_VALUE(uint8, "petition signs"));
+}
 
 bool CanBuyTabard::Calculate()
 {

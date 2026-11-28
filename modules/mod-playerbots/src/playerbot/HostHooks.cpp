@@ -19,6 +19,7 @@
 #include "playerbot/PlayerbotAIConfig.h"
 #include "ahbot/AhBot.h"
 #include "BotDiagnostics.h"
+#include "BotGroupTestCleanup.h" // BOT_GROUP_TEST_CLEANUP_20261111
 #include "playerbot/AiFactory.h"
 #include "playerbot/strategy/actions/ChangeTalentsAction.h"
 
@@ -84,6 +85,11 @@ bool IsRealPlayer(Player const* player)
 // PlayerBotLoginMgr, etc.) lazy-instantiate on first reference; we just
 // need the config file loaded here. No-op when AiPlayerbot.Enabled=0.
 void AddSC_playerbot_hooks();
+
+bool World::RunBotGroupTestCleanup(std::string const& mode)
+{
+    return bot_group_test_cleanup::Run(mode);
+}
 
 void World::InitPlayerbotsAtStartup()
 {

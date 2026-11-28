@@ -1,6 +1,7 @@
 
 #include "playerbot/playerbot.h"
 #include "playerbot/RandomPlayerbotMgr.h"
+#include "playerbot/PlayerbotAIConfig.h"
 #include "SecurityCheckAction.h"
 
 using namespace ai;
@@ -23,6 +24,12 @@ bool SecurityCheckAction::Execute(Event& event)
             if ((ai->GetGroupMaster()->GetSession()->GetSecurity() == SEC_PLAYER) && (!bot->GetGuildId() || bot->GetGuildId() != ai->GetGroupMaster()->GetGuildId()))
             {
                 ai->TellError(requester, "I will play with this loot type only if I'm in your guild :/");
+                // PARTY_LOOT_SECURITY_FIX_20261108: keep a player-led TESTBOT's
+                // existing follow and combat strategies despite the loot warning.
+                if (sPlayerbotAIConfig.PopulationOfAccountId(bot->GetSession()->GetAccountId()) == BotPopulation::Testbot &&
+                    ai->HasRealPlayerMaster() && bot->IsInGroup(ai->GetMaster()))
+                    return true;
+
                 ai->ChangeStrategy("+passive,+stay", BotState::BOT_STATE_NON_COMBAT);
                 ai->ChangeStrategy("+passive,+stay", BotState::BOT_STATE_COMBAT);
             }

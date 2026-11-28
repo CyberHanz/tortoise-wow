@@ -33,6 +33,7 @@
 #include "RemoveAuraAction.h"
 #include "RpgAction.h"
 #include "TravelAction.h"
+#include "TaxiDiscoveryAction.h"
 #include "RtiAction.h"
 #include "BattleGroundTactics.h"
 #include "CheckMountStateAction.h"
@@ -98,6 +99,7 @@ namespace ai
             creators["choose rpg target"] = [](PlayerbotAI* ai) { return new ChooseRpgTargetAction(ai); };
             creators["move to rpg target"] = [](PlayerbotAI* ai) { return new MoveToRpgTargetAction(ai); };
 			creators["travel"] = [](PlayerbotAI* ai) { return new TravelAction(ai); };
+			creators["turn in at travel taker"] = [](PlayerbotAI* ai) { return new TurnInAtTravelTakerAction(ai); }; // QUESTTAKER_WORK_FOCUS_20261122
 			creators["choose travel target"] = [](PlayerbotAI* ai) { return new ChooseTravelTargetAction(ai); };
             creators["choose group travel target"] = [](PlayerbotAI* ai) { return new ChooseGroupTravelTargetAction(ai); };
             creators["refresh travel target"] = [](PlayerbotAI* ai) { return new RefreshTravelTargetAction(ai); };
@@ -106,6 +108,7 @@ namespace ai
             creators["request quest travel target"] = [](PlayerbotAI* ai) { return new RequestQuestTravelTargetAction(ai); };
             creators["reset travel target"] = [](PlayerbotAI* ai) { return new ResetTargetAction(ai); };
             creators["move to travel target"] = [](PlayerbotAI* ai) { return new MoveToTravelTargetAction(ai); };
+            creators["discover flight master"] = [](PlayerbotAI* ai) { return new DiscoverFlightMasterAction(ai); };
             creators["move out of collision"] = [](PlayerbotAI* ai) { return new MoveOutOfCollisionAction(ai); };
             creators["move random"] = [](PlayerbotAI* ai) { return new MoveRandomAction(ai); };
             creators["attack"] = [](PlayerbotAI* ai) { return new MeleeAction(ai); };
@@ -135,6 +138,7 @@ namespace ai
             creators["add loot"] = [](PlayerbotAI* ai) { return new AddLootAction(ai); };
             creators["add gathering loot"] = [](PlayerbotAI* ai) { return new AddGatheringLootAction(ai); };
             creators["add all loot"] = [](PlayerbotAI* ai) { return new AddAllLootAction(ai); };
+            creators["add quest object loot"] = [](PlayerbotAI* ai) { return new AddQuestObjectLootAction(ai); };
             creators["release loot"] = [](PlayerbotAI* ai) { return new ReleaseLootAction(ai); };
             creators["auto loot roll"] = [](PlayerbotAI* ai) { return new AutoLootRollAction(ai); };
             creators["follow"] = [](PlayerbotAI* ai) { return new FollowAction(ai); };
@@ -320,6 +324,7 @@ namespace ai
             creators["rpg enchant"] = [](PlayerbotAI* ai) { return new RpgEnchantAction(ai); };
             creators["rpg duel"] = [](PlayerbotAI* ai) { return new RpgDuelAction(ai); };
             creators["rpg item"] = [](PlayerbotAI* ai) { return new RpgItemAction(ai); };
+            creators["use quest item"] = [](PlayerbotAI* ai) { return new UseQuestItemAction(ai); };
             creators["rpg gossip talk"] = [](PlayerbotAI* ai) { return new RpgGossipTalkAction(ai); };
 
             creators["auto set glyph"] = [](PlayerbotAI* ai) { return new AutoSetGlyphAction(ai); };

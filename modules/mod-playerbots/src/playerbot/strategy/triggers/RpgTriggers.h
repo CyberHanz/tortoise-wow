@@ -31,7 +31,8 @@ namespace ai
         virtual std::vector<std::string> GetUsedValues() { return {"distance", "rpg target"}; }
 #endif
 
-        virtual bool IsActive() override { return !NoRpgTargetTrigger::IsActive() && AI_VALUE2(float, "distance", "rpg target") > maxDistance; };
+        // NPC_LOS_FIX_20261101: a static NPC in range but out of line of sight is still far.
+        virtual bool IsActive() override;
     protected:
         float maxDistance = INTERACTION_DISTANCE;
     };

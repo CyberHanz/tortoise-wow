@@ -88,7 +88,7 @@ struct boss_nerubian_overseerAI : public ScriptedAI
         {
             Unit* nerubling = m_creature->SummonCreature(CREATURE_NERUBLING, x, y, z, 0,TEMPSUMMON_TIMED_OR_CORPSE_DESPAWN, 30000);
 
-            if (nerublingTarget)
+            if (nerubling && nerublingTarget)
             {
                 nerubling->SetInCombatWith(nerublingTarget);
                 nerubling->Attack(nerublingTarget, true);

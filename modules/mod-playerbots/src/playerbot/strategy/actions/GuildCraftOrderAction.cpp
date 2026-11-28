@@ -1,4 +1,5 @@
 #include "playerbot/playerbot.h"
+#include "playerbot/DisableProfessions.h" // DISABLE_PROFESSIONS_20261104
 #include "GuildCraftOrderAction.h"
 #include "playerbot/ServerFacade.h"
 #include "playerbot/strategy/values/CraftValues.h"
@@ -90,6 +91,9 @@ bool GuildCraftOrderAction::Execute(Event& event)
 
 bool GuildCraftOrderAction::isUseful()
 {
+    if (disable_professions::Active(ai)) // DISABLE_PROFESSIONS_20261104: no guild crafting
+        return false;
+
     if (!bot->GetGuildId())
         return false;
 

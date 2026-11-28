@@ -30,4 +30,13 @@ namespace ai
         ResurrectTrigger(PlayerbotAI* ai) : Trigger(ai, "resurrect") {}
         virtual bool IsActive() override;
     };
+
+    // RESURRECTION_SICKNESS_WAIT_20261121: asks the existing flee action to run
+    // first while this bot is actually being attacked.
+    class SicknessDefenseTrigger : public Trigger
+    {
+    public:
+        SicknessDefenseTrigger(PlayerbotAI* ai) : Trigger(ai, "sickness defense") {}
+        virtual bool IsActive() override;
+    };
 }

@@ -8,6 +8,7 @@
 #include "playerbot/TravelMgr.h"
 #include "playerbot/TravelNode.h"
 #include "playerbot/strategy/values/LastMovementValue.h"
+#include "playerbot/strategy/values/ItemUsageValue.h"
 using namespace ai;
 
 CheckValuesAction::CheckValuesAction(PlayerbotAI* ai) : Action(ai, "check values")
@@ -16,6 +17,15 @@ CheckValuesAction::CheckValuesAction(PlayerbotAI* ai) : Action(ai, "check values
 
 bool CheckValuesAction::Execute(Event& event)
 {
+    // GEAR_PIPELINE_W1_20261124: consume an event-armed retry once. This
+    // existing action polls only a flag/state, never inventory on idle bots.
+    if (AI_VALUE2_EXISTS(bool, "manual bool", "gear equip retry", false) &&
+        bot->IsAlive() && !bot->IsInCombat() && !bot->GetSession()->isLogingOut() &&
+        !bot->HasUnitState(UNIT_STAT_STUNNED | UNIT_STAT_PENDING_STUNNED))
+    {
+        SET_AI_VALUE2(bool, "manual bool", "gear equip retry", false);
+        ai->DoSpecificAction("equip upgrades", event, true);
+    }
     if (ai->HasStrategy("debug move", BotState::BOT_STATE_NON_COMBAT))
     {
         ai->Ping(bot->GetPositionX() - 7.5, bot->GetPositionY() + 7.5);

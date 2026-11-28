@@ -53,6 +53,39 @@ bool CreatureEventAIHolder::UpdateRepeatTimer(Creature* creature, uint32 repeatM
     return true;
 }
 
+// TD20b: event types that only ever run with a victim (the timed switch in
+// UpdateAI processes them only when Combat) or from a combat hook (aggro,
+// kill, death, evade, combat stop). Everything else, including types not
+// listed here, is treated as able to act out of combat.
+bool CreatureEventAI::IsCombatOnlyEventType(uint32 eventType)
+{
+    switch (eventType)
+    {
+        case EVENT_T_TIMER_IN_COMBAT:
+        case EVENT_T_HP:
+        case EVENT_T_MANA:
+        case EVENT_T_AGGRO:
+        case EVENT_T_KILL:
+        case EVENT_T_DEATH:
+        case EVENT_T_EVADE:
+        case EVENT_T_RANGE:
+        case EVENT_T_TARGET_HP:
+        case EVENT_T_TARGET_CASTING:
+        case EVENT_T_FRIENDLY_HP:
+        case EVENT_T_FRIENDLY_IS_CC:
+        case EVENT_T_TARGET_MANA:
+        case EVENT_T_AURA:
+        case EVENT_T_TARGET_AURA:
+        case EVENT_T_MISSING_AURA:
+        case EVENT_T_TARGET_MISSING_AURA:
+        case EVENT_T_LEAVE_COMBAT:
+        case EVENT_T_VICTIM_ROOTED:
+            return true;
+        default:
+            return false;
+    }
+}
+
 int CreatureEventAI::Permissible(const Creature *creature)
 {
     if (creature->GetAIName() == "EventAI")
@@ -86,6 +119,12 @@ CreatureEventAI::CreatureEventAI(Creature *c) : CreatureAI(c)
                 c->EnableMoveInLosEvent();
 
             m_CreatureEventAIList.push_back(CreatureEventAIHolder(i));
+
+            // TD20b classification only (MapUpdate.ActiveCreatureSmallRadius).
+            if (i.event_type == EVENT_T_SPAWNED)
+                m_bHasSpawnEvents = true;
+            else if (!IsCombatOnlyEventType(i.event_type))
+                m_bHasOutOfCombatEvents = true;
         }
     }
 

@@ -46,6 +46,7 @@
 #include "Policies/SingletonImp.h"
 #include "SharedDefines.h"
 #include "LootMgr.h"
+#include "GoLootLockDiag.h"
 #include "VMapFactory.h"
 #include "BattleGround.h"
 #include "Util.h"
@@ -3774,6 +3775,11 @@ void Spell::cancel()
 
 void Spell::cast(bool skipCheck)
 {
+    // Cast completion may release movement (including DELAYED projectiles)
+    // before the caster's next Unit update. Do not credit that blocked gap.
+    if (m_casterUnit && m_casterUnit->IsCreature() && m_casterUnit->IsNoMovementSpellCasted())
+        m_casterUnit->InvalidateMotionTime();
+
     // BotActionLog hook: cast start. Logged BEFORE the MAX_SPELL_ID guard
     // so even rejected casts show up.
     {
@@ -4492,6 +4498,9 @@ void Spell::finish(bool ok)
     if (m_spellState == SPELL_STATE_FINISHED)
         return;
 
+    if (m_casterUnit && m_casterUnit->IsCreature() && m_casterUnit->IsNoMovementSpellCasted())
+        m_casterUnit->InvalidateMotionTime();
+
     m_spellState = SPELL_STATE_FINISHED;
 
     // BotActionLog hook: cast result. `ok` is true on success,
@@ -4613,6 +4622,13 @@ void Spell::SendCastResult(SpellCastResult result)
 
     if (result == SPELL_CAST_OK && m_IsTriggeredSpell)
         return;
+
+    if (result != SPELL_CAST_OK && GoLootLockDiag::Matches(m_targets.getGOTargetGuid()))
+    {
+        Player const* player = m_caster->ToPlayer();
+        GoLootLockDiag::Write("cast_failed", m_targets.getGOTargetGuid(), player->GetObjectGuid(),
+            player->GetLootContextVersion(), "spell=%u result=%u", m_spellInfo->Id, unsigned(result));
+    }
 
     SendCastResult((Player*)m_caster, m_originalSpellInfo ? m_originalSpellInfo : m_spellInfo, result);
 }
@@ -6324,6 +6340,9 @@ SpellCastResult Spell::CheckCast(bool strict)
                 uint32 lockId = 0;
                 if (GameObject* go = m_targets.getGOTarget())
                 {
+                    if (!go->isSpawned())
+                        return SPELL_FAILED_BAD_TARGETS;
+
                     // In BattleGround players can use only flags and banners
                     if (((Player*)m_caster)->InBattleGround())
                     {
@@ -6347,20 +6366,37 @@ SpellCastResult Spell::CheckCast(bool strict)
                         return SPELL_FAILED_LEVEL_REQUIREMENT;
 
                     // check if its in use only when cast is finished (called from spell::cast() with strict = false)
+                    bool groupException = false;
                     if (auto player = m_caster->ToPlayer())
                     {
                         auto group = player->GetGroup();
                         bool canLoot = !go->loot.HasPlayersLooting();
 
                         if (!canLoot && group && group->GetLeaderGuid() == go->loot.groupLeaderGuid)
+                        {
                             canLoot = true;
+                            groupException = true;
+                        }
 
                         if (!strict && go->GetGoType() == GAMEOBJECT_TYPE_CHEST && !canLoot)
+                        {
+                            go->TraceLootLock("deny_registered_looter", player, m_spellInfo->Id);
                             return SPELL_FAILED_CHEST_IN_USE;
+                        }
+                    }
+
+                    if (!strict && go->GetGoType() == GAMEOBJECT_TYPE_CHEST &&
+                        go->getLootState() != GO_READY && go->getLootState() != GO_ACTIVATED)
+                    {
+                        go->TraceLootLock("deny_inactive_chest", m_caster->ToPlayer(), m_spellInfo->Id, groupException);
+                        return SPELL_FAILED_CHEST_IN_USE;
                     }
 
                     if (!strict && go->HasFlag(GAMEOBJECT_FLAGS, GO_FLAG_IN_USE))
+                    {
+                        go->TraceLootLock("deny_in_use_flag", m_caster->ToPlayer(), m_spellInfo->Id, groupException);
                         return SPELL_FAILED_CHEST_IN_USE;
+                    }
 
                     // Prevent looting chests while immune
                     if (go->GetGOInfo()->CannotBeUsedUnderImmunity() && m_caster->HasFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IMMUNE))

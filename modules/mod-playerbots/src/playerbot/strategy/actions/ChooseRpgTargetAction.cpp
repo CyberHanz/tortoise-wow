@@ -1,5 +1,6 @@
 
 #include "playerbot/playerbot.h"
+#include "playerbot/FacilityVisit.h" // FACILITY_VISIT_20261030
 #include "playerbot/BotDiagnostics.h"
 #include "ChooseRpgTargetAction.h"
 #include "playerbot/PlayerbotAIConfig.h"
@@ -12,7 +13,11 @@
 #include "playerbot/strategy/values/PositionValue.h"
 #include "playerbot/strategy/values/TravelValues.h"
 #include "playerbot/strategy/values/FreeMoveValues.h"
+#include "playerbot/strategy/generic/RpgStrategy.h"
+#include "playerbot/RpgRepeatGuard.h" // RPG_REPEAT_GUARD_20261122
 #include <iomanip>
+#include <memory>
+#include <typeinfo>
 
 using namespace ai;
 
@@ -48,7 +53,54 @@ std::unordered_map<ObjectGuid, uint32> ChooseRpgTargetAction::GetTargetCounts(st
     return counts;
 }
 
-#define SkipRpgTarget(reason){ if(debug) debugTargets[guidP] = reason; continue;}
+// RPG_TARGET_REUSE_20261114: one selection owns the audited fixed node lists.
+// Resolve enabled strategies, triggers and actions live for each candidate.
+struct ChooseRpgTargetAction::CandidateDefinitions
+{
+    struct TriggerNodes
+    {
+        TriggerNodes() = default;
+        TriggerNodes(const TriggerNodes&) = delete;
+        TriggerNodes& operator=(const TriggerNodes&) = delete;
+
+        ~TriggerNodes()
+        {
+            for (TriggerNode* node : nodes)
+                delete node;
+        }
+
+        std::list<TriggerNode*> nodes;
+    };
+
+    const std::list<TriggerNode*>& GetTriggers(Strategy& strategy, TriggerNodes& dynamicNodes)
+    {
+        // Exact types: module overrides and state-dependent strategies such
+        // as RpgCraftStrategy keep their per-candidate InitTriggers call.
+        auto const& type = typeid(strategy);
+        bool const fixed = type == typeid(RpgStrategy) || type == typeid(RpgQuestStrategy) ||
+            type == typeid(RpgVendorStrategy) || type == typeid(RpgExploreStrategy) ||
+            type == typeid(RpgMaintenanceStrategy) || type == typeid(RpgGuildStrategy) ||
+            type == typeid(RpgBgStrategy) || type == typeid(RpgPlayerStrategy);
+        if (!fixed)
+        {
+            strategy.InitTriggers(dynamicNodes.nodes, BotState::BOT_STATE_NON_COMBAT);
+            return dynamicNodes.nodes;
+        }
+
+        auto [entry, inserted] = fixedNodes.try_emplace(&strategy);
+        if (inserted)
+            strategy.InitTriggers(entry->second.nodes, BotState::BOT_STATE_NON_COMBAT);
+        return entry->second.nodes;
+    }
+
+    std::set<std::string> strategies;
+    bool namesLoaded = false;
+    std::map<Strategy*, TriggerNodes> fixedNodes;
+};
+
+
+// FACILITY_VISIT_20261030: also remember why the travel target npc of a facility WORK was skipped.
+#define SkipRpgTarget(reason){ if(debug) debugTargets[guidP] = reason; if (facilityWork && travelEntryAbs && guidP.GetEntry() == travelEntryAbs) facilitySkip = reason; continue;}
 
 std::unordered_map<ObjectGuid, float> ChooseRpgTargetAction::GetTargets(Player* requester, bool debug)
 {
@@ -64,6 +116,19 @@ std::unordered_map<ObjectGuid, float> ChooseRpgTargetAction::GetTargets(Player* 
 
     std::unordered_map<ObjectGuid, float> targets;
     std::vector<ObjectGuid> targetList;
+    CandidateDefinitions definitions;
+
+    // FACILITY_VISIT_20261030 (FacilityVisit.h): this bot reached its own
+    // trainer / auctioneer / mailbox / vendor / repair npc (WORK). Not for the
+    // debug listing.
+    facilityFocusGuid = ObjectGuid();
+    bool const facilityWork = !debug && travelTarget->GetStatus() == TravelStatus::TRAVEL_STATUS_WORK &&
+        travelTarget->FacilityKind() != facility_visit::Kind::None;
+    bool const facilityFocus = facilityWork && travelTarget->FacilityFocusApplies();
+    uint32 const travelEntryAbs = travelTarget->GetEntry() ? (uint32)std::abs(travelTarget->GetEntry()) : 0;
+    std::string facilitySkip;
+    ObjectGuid facilitySeenGuid;
+    float facilitySeenRelevance = 0.0f;
 
     //Gather all nearby npc's (+some creatures), game objects and players.
     std::list<ObjectGuid> possibleTargets = AI_VALUE(std::list<ObjectGuid>, "possible rpg targets");
@@ -137,10 +202,49 @@ std::unordered_map<ObjectGuid, float> ChooseRpgTargetAction::GetTargets(Player* 
 
     //Only check up to 50 targets. Selfbots and bots with a real master can check more.
     uint16 checked = 0, sametarget = 0, maxCheck = 50;
+    bool crowdedTravelTargetNoted = false; // TRAVEL_WORK_RECOVERY_20261018 (F6): once per evaluation
     if (ai->HasRealPlayerMaster())
         maxCheck = 500;
 
     std::unordered_map<ObjectGuid, std::string> debugTargets;
+
+    // Organic TESTBOTs without a real player master: no rpg target in a place
+    // the travel level guard calls clearly too high. Rpg has no anchor of its
+    // own (free move range is 0 without a follow target), so every next
+    // target is picked around wherever the previous one left the bot; a
+    // level 1 bot walked from Northshire into Stormwind that way, one npc at
+    // a time. The current travel target stays exempt, so a trip the travel
+    // gates already approved (a class trainer, a quest giver) is finished.
+    bool const organicLevelGuard = !ai->HasRealPlayerMaster() && bot->GetSession() &&
+        sPlayerbotAIConfig.IsOrganicCreateBotAccount(bot->GetSession()->GetAccountId());
+
+    // QUEST_RPG_FOCUS_R6_20261024 (OrganicQuestCycle.h): an organic bot in WORK
+    // at its own kill/collect objective (TravelTarget::IsOrganicOwnObjective:
+    // no group copy, not forced, no real master) skips side rpg targets.
+    bool const organicObjectiveWork = organicLevelGuard &&
+        travelTarget->GetStatus() == TravelStatus::TRAVEL_STATUS_WORK && travelTarget->IsOrganicOwnObjective();
+
+    // TRAVEL_PROGRESS_20261122: at its own quest taker (WORK, not forced, no
+    // group copy, no real master) a bot keeps to the taker: side rpg targets
+    // (vendors, guards, idle npcs) walked it out of range until the range
+    // guard's retries were spent and the WORK timed out as failed. Quest
+    // steps and real needs stay candidates, the travel target always.
+    bool const ownTakerWork = travelTarget->IsOwnQuestTakerWork();
+
+    // START_ZONE_LOCK_20261018 (StartZoneLock.h): below the lock level an
+    // organic bot picks no rpg target outside its start area, the travel
+    // target included (one outside is dropped by TravelTarget::CheckStatus).
+    uint8 const startZoneRace = TravelMgr::GetStartZoneLock(bot);
+
+    // RPG_REPEAT_GUARD_20261122 (RpgRepeatGuard.h): targets left after an idle
+    // visit; no lookup at all while the memory is empty or the guard is off.
+    rpg_repeat::RecentTargets const& recentTargets = AI_VALUE(rpg_repeat::RecentTargets&, "rpg recent targets");
+    bool const revisitGuard = sPlayerbotAIConfig.rpgRevisitDelay && !recentTargets.entries.empty();
+    uint32 const revisitNow = uint32(time(nullptr));
+
+    // UNREACHABLE_DEST_MEMORY_20261127: one emptiness check per evaluation.
+    uint32 const unreachableNow = WorldTimer::getMSTime();
+    bool const unreachableEmpty = ai->GetUnreachableMemory().Empty(unreachableNow);
 
     for (auto& guid : targetList)
     {
@@ -148,6 +252,12 @@ std::unordered_map<ObjectGuid, float> ChooseRpgTargetAction::GetTargets(Player* 
 
         if (!guidP)
             SkipRpgTarget("not found on map/instance.");
+
+        // UNREACHABLE_DEST_MEMORY_20261127: the bot's own movement recently
+        // ended in a dead end towards this target. Also the travel target and
+        // also past the ignore list's 1-in-10 bypass.
+        if (!unreachableEmpty && ai->GetUnreachableMemory().IsUnreachable(guidP.getMapId(), guidP.getX(), guidP.getY(), guidP.getZ(), unreachableNow))
+            SkipRpgTarget("Recently proven unreachable.");
 
         // Never approach Mysterious Stranger NPCs — they offer challenge quests bots must not take.
         if (guidP.IsCreature())
@@ -172,6 +282,20 @@ std::unordered_map<ObjectGuid, float> ChooseRpgTargetAction::GetTargets(Player* 
         //For bots with real players they are also slightly limited in range unless the player stands still for a while. See free move values.
         if (guidP.GetWorldObject(bot->GetInstanceId()) && !CanFreeMoveValue::CanFreeMoveTo(ai, guidP))
             SkipRpgTarget("Can not free move to.");
+
+        if (organicLevelGuard && !isTravelTarget && TravelMgr::IsLocationClearlyTooHigh(guidP, bot->GetLevel()))
+            SkipRpgTarget("Area is clearly too high for an organic bot.");
+
+        if (startZoneRace)
+        {
+            uint32 startZoneArea = 0;
+            if (!TravelMgr::IsInStartArea(startZoneRace, bot->getClass(), guidP, &startZoneArea))
+            {
+                TravelMgr::LogStartZoneRefusal(bot->GetGUIDLow(), bot->GetName(), bot->GetLevel(), startZoneRace, "rpg",
+                    nullptr, 0, int32(guidP.GetEntry()), guidP, startZoneArea);
+                SkipRpgTarget("Outside my start area (start zone lock).");
+            }
+        }
 
         if (guidP.IsGameObject())
         {
@@ -225,15 +349,88 @@ std::unordered_map<ObjectGuid, float> ChooseRpgTargetAction::GetTargets(Player* 
         }
 
         // Keep the native crowd limit without rescanning neighbors per candidate.
+        // TRAVEL_WORK_RECOVERY_20261018 (F6): the bot's own travel target is
+        // only skipped above a fixed limit (TravelWorkRecovery.h). When it is,
+        // and the bot is working there, WORK ends as failed (cooldown and a
+        // temporary skip of that destination) instead of waiting it out.
         auto occupancy = targetCounts.find(guidP);
-        if (occupancy != targetCounts.end() && occupancy->second >= urand(5, 15))
+        bool crowded = occupancy != targetCounts.end() &&
+            travel_work_recovery::SkipCrowdedRpgTarget(occupancy->second, isTravelTarget, urand(5, 15));
+
+        // EARLY_TESTBOT_UNBLOCK_20261022: handing in a finished quest goes
+        // before the crowd limit, for organic TESTBOTs (organicLevelGuard:
+        // organic account, no real player master). A hand-in is one short
+        // interaction; at a start-zone quest hub with hundreds of TESTBOTs
+        // the 5-15 limit kept skipping the only npc that takes the quest
+        // (41188 at Commander Anarileth). Everything else, the hand-in
+        // itself included (RpgEndQuestTrigger, core CanRewardQuest), is
+        // unchanged. Only evaluated for a candidate that is crowded.
+        if (crowded && organicLevelGuard && (guidP.IsCreature() || guidP.IsGameObject()))
+        {
+            int32 const questEntry = guidP.IsCreature() ? int32(guidP.GetEntry()) : -int32(guidP.GetEntry());
+            if (AI_VALUE2(bool, "can turn in quest npc", questEntry))
+            {
+                crowded = false;
+                TravelMgr::LogEarlyQuestDiag(bot, "rpg_turnin_crowd_bypass", 0, questEntry, occupancy->second);
+            }
+        }
+
+        if (crowded)
         {
             sametarget++;
+            if (isTravelTarget && !debug && !crowdedTravelTargetNoted)
+            {
+                crowdedTravelTargetNoted = true;
+                travelTarget->NoteWorkCrowded();
+            }
             SkipRpgTarget("Too many bots are rpging with this npc.");
         }
 
         //For all rpg actions that are triggered/possible for this target get the highest relevance.
-        float relevance = getMaxRelevance(guidP);
+        float relevance = getMaxRelevance(guidP, definitions);
+
+        // QUEST_RPG_FOCUS_R6_20261024: during own objective WORK only the travel
+        // target, a quest step or a real need (RpgSubActions.h names) stays a
+        // candidate. Uses the reason getMaxRelevance just set: no extra lookup.
+        if (organicObjectiveWork && !isTravelTarget)
+        {
+            std::string const& why = rgpActionReason[guidP];
+            bool const questOrNeed = why == "starting a quest at" || why == "handing in a quest at" ||
+                why == "using an item on" || why == "repairing at" || why == "selling items to";
+            if (!organic_quest::RpgTargetAllowedInObjectiveWork(true, false, questOrNeed))
+            {
+                checked++; // still counts toward maxCheck: no longer scan
+                SkipRpgTarget("Working on my own quest objective (organic).");
+            }
+        }
+
+        if (ownTakerWork && !isTravelTarget)
+        {
+            std::string const& why = rgpActionReason[guidP];
+            bool const questOrNeed = why == "starting a quest at" || why == "handing in a quest at" ||
+                why == "using an item on" || why == "repairing at" || why == "selling items to";
+            if (!questOrNeed)
+            {
+                checked++;
+                SkipRpgTarget("At my own quest taker.");
+            }
+        }
+
+        // RPG_REPEAT_GUARD_20261122: no idle revisit of a target just left.
+        // Useful reasons (quest, hand-in, training, buying, selling, repair)
+        // and the travel target stay candidates.
+        if (revisitGuard && rpg_repeat::BlocksRevisit(recentTargets.IsRecent(guidP.GetRawValue(), revisitNow), isTravelTarget, rgpActionReason[guidP]))
+        {
+            checked++;
+            SkipRpgTarget("Recently visited without a useful interaction.");
+        }
+
+        // FACILITY_VISIT_20261030: the facility npc's own (normalised) relevance.
+        if (facilityWork && isTravelTarget && relevance > facilitySeenRelevance)
+        {
+            facilitySeenGuid = guid;
+            facilitySeenRelevance = relevance;
+        }
 
         //If this rpg target is our travel target increase the relevance by 50% to make it more likely to be picked.
         if (isTravelTarget)
@@ -266,6 +463,50 @@ std::unordered_map<ObjectGuid, float> ChooseRpgTargetAction::GetTargets(Player* 
         checked++;
     }
 
+    // FACILITY_VISIT_20261030: a usable facility npc goes before every other
+    // candidate except a quest hand-in or an urgent need. Not usable: no focus,
+    // the old pick, and the reason is noted for the FacilityVisit line.
+    if (facilityWork)
+    {
+        if (facilitySeenGuid && facility_visit::HasUsableAction(facilitySeenRelevance) && targets[facilitySeenGuid] > 0.0f)
+        {
+            uint32 dropped = 0;
+            if (facilityFocus)
+            {
+                for (auto& [guid, rel] : targets)
+                {
+                    if (!facility_visit::DropForFocus(guid == facilitySeenGuid, rel, rgpActionReason[guid]))
+                        continue;
+                    rel = 0.0f;
+                    ++dropped;
+                }
+                facilityFocusGuid = facilitySeenGuid;
+            }
+            travelTarget->NoteFacilityCheck(facility_visit::Check::Focused, rgpActionReason[facilitySeenGuid], dropped);
+        }
+        else if (facilitySeenGuid)
+        {
+            std::string const why = rgpActionReason[facilitySeenGuid];
+            travelTarget->NoteFacilityCheck(facility_visit::Check::NoActiveAction, why.empty() ? "no rpg action" : why, 0);
+        }
+        else
+        {
+            std::string why = facilitySkip;
+            if (why.empty())
+            {
+                for (auto const& ignored : ignoreList)
+                {
+                    if (ignored.GetEntry() == travelEntryAbs)
+                    {
+                        why = "on ignore list";
+                        break;
+                    }
+                }
+            }
+            travelTarget->NoteFacilityCheck(facility_visit::Check::NotCandidate, why.empty() ? "not in rpg range" : why, 0);
+        }
+    }
+
     if (debug)
     {
         std::sort(targetList.begin(), targetList.end(), [targets](ObjectGuid i, ObjectGuid j) {return targets.at(i) < targets.at(j); });
@@ -290,21 +531,21 @@ std::unordered_map<ObjectGuid, float> ChooseRpgTargetAction::GetTargets(Player* 
 }
 
 //This method will temporary set the rpg target and finds the highest rpg action relevance that 'could' be triggered when near the target.
-float ChooseRpgTargetAction::getMaxRelevance(GuidPosition guidP)
+float ChooseRpgTargetAction::getMaxRelevance(GuidPosition guidP, CandidateDefinitions& definitions)
 {
     GuidPosition currentRpgTarget = AI_VALUE(GuidPosition, "rpg target");
     SET_AI_VALUE(GuidPosition, "rpg target", guidP);
-
-    Strategy* rpgStrategy;
-
-    std::list<TriggerNode*> triggerNodes;
+    rpgActionName.erase(guidP); // FACILITY_VISIT_20261030
 
     float maxRelevance = 0.0f;
 
-    //Loop over all strategies containing rpg that are enabled.
-    std::set<std::string> strategies;
-    ai->GetAiObjectContext()->GetSupportedStrategies(strategies);
-    for (auto& strategy : strategies)
+    if (!definitions.namesLoaded)
+    {
+        ai->GetAiObjectContext()->GetSupportedStrategies(definitions.strategies);
+        definitions.namesLoaded = true;
+    }
+
+    for (const auto& strategy : definitions.strategies)
     {
         if (strategy.find("rpg") == std::string::npos)
             continue;
@@ -312,65 +553,59 @@ float ChooseRpgTargetAction::getMaxRelevance(GuidPosition guidP)
         if (!ai->HasStrategy(strategy, BotState::BOT_STATE_NON_COMBAT))
             continue;
 
-        rpgStrategy = ai->GetAiObjectContext()->GetStrategy(strategy);
+        Strategy* rpgStrategy = ai->GetAiObjectContext()->GetStrategy(strategy);
+        CandidateDefinitions::TriggerNodes dynamicNodes;
+        const auto& triggerNodes = definitions.GetTriggers(*rpgStrategy, dynamicNodes);
 
-        rpgStrategy->InitTriggers(triggerNodes, BotState::BOT_STATE_NON_COMBAT);
-
-        //Loop over all triggers of this strategy.
-        for (auto& triggerNode : triggerNodes)
+        for (TriggerNode* triggerNode : triggerNodes)
         {
             Trigger* trigger = context->GetTrigger(triggerNode->getName());
+            if (!trigger)
+                continue;
 
-            if (trigger)
+            float const relevance = triggerNode->getFirstRelevance();
+            if (relevance < maxRelevance || relevance > 2.0f)
+                continue;
+
+            if (!trigger->IsActive())
+                continue;
+
+            // The virtual handler factory runs before visiting either list,
+            // as in TriggerNode::getHandlers(). Only the copies are avoided.
+            std::unique_ptr<NextAction*, decltype(&NextAction::destroy)> dynamicHandlers(
+                trigger->getHandlers(), &NextAction::destroy);
+            bool isRpg = false;
+            std::string nodeAction; // FACILITY_VISIT_20261030
+
+            auto visitHandlers = [&](const NextAction* const* handlers)
             {
-                triggerNode->setTrigger(trigger);
-
-                if (triggerNode->getFirstRelevance() < maxRelevance || triggerNode->getFirstRelevance() > 2.0f)
-                    continue;
-
-                Trigger* trigger = triggerNode->getTrigger();
-
-                if (!trigger->IsActive())
-                    continue;
-
-                NextAction** nextActions = triggerNode->getHandlers();
-
-                bool isRpg = false;
-
-                //Loop over all actions triggered by this trigger and check if any is an 'rpg action'.
-                for (int32 i = 0; i < NextAction::size(nextActions); i++)
+                for (; handlers && *handlers; ++handlers)
                 {
-                    NextAction* nextAction = nextActions[i];
-
-                    Action* action = ai->GetAiObjectContext()->GetAction(nextAction->getName());
+                    NextAction const& nextAction = **handlers;
+                    Action* action = ai->GetAiObjectContext()->GetAction(nextAction.getName());
 
                     if (dynamic_cast<RpgEnabled*>(action))
+                    {
                         isRpg = true;
+                        if (nodeAction.empty())
+                            nodeAction = nextAction.getName();
+                    }
 
-                    RpgSubAction* subAction = dynamic_cast<RpgSubAction*>(action);
-
-                    if (subAction)
+                    if (auto* subAction = dynamic_cast<RpgSubAction*>(action))
                         rgpActionReason[guidP] = subAction->GetRpgActionName();
                 }
-                NextAction::destroy(nextActions);
+            };
+            visitHandlers(triggerNode->getOwnHandlers());
+            visitHandlers(dynamicHandlers.get());
 
-                //Note the highest relevance of this node and the reason it triggers.
-                if (isRpg)
-                {
-                    maxRelevance = triggerNode->getFirstRelevance();
-                    if (rgpActionReason[guidP].empty())
-                        rgpActionReason[guidP] = triggerNode->getName();
-                }
+            if (isRpg)
+            {
+                maxRelevance = relevance;
+                rpgActionName[guidP] = nodeAction; // FACILITY_VISIT_20261030
+                if (rgpActionReason[guidP].empty())
+                    rgpActionReason[guidP] = triggerNode->getName();
             }
         }
-
-        for (std::list<TriggerNode*>::iterator i = triggerNodes.begin(); i != triggerNodes.end(); i++)
-        {
-            TriggerNode* trigger = *i;
-            delete trigger;
-        }
-
-        triggerNodes.clear();
     }
 
     SET_AI_VALUE(GuidPosition,"rpg target", currentRpgTarget);
@@ -385,6 +620,23 @@ float ChooseRpgTargetAction::getMaxRelevance(GuidPosition guidP)
 
 bool ChooseRpgTargetAction::Execute(Event& event)
 {
+    // FOLLOWER_TURNIN_V4_20261029 (FollowerTurnIn.h): an organic TESTBOT
+    // follower takes its valid in-range quest taker directly, no weighted
+    // random pick. Everyone else: FollowerTurnInPick is empty.
+    if (GuidPosition taker = FollowerTurnInPick(ai))
+    {
+        FollowerTurnInNotePick(ai);
+        SET_AI_VALUE(std::string, "next rpg action", "");
+        SET_AI_VALUE(GuidPosition, "rpg target", taker);
+        ai::botdiag::TraceBehavior(ai, "rpg_selected", "follower turn in");
+        return true;
+    }
+
+    // Only a follower got past the "travel target traveling" gate in
+    // isUseful, and only for the direct pick above: no other pick then.
+    if (AI_VALUE(bool, "travel target traveling") && FollowerTurnInApplies(ai))
+        return false;
+
     Player* requester = event.getOwner() ? event.getOwner() : GetMaster();
     std::unordered_map<ObjectGuid, float> targets = GetTargets(requester);
 
@@ -537,6 +789,16 @@ bool ChooseRpgTargetAction::Execute(Event& event)
     //Save the current rpg target and the ignorelist.
     SET_AI_VALUE(GuidPosition, "rpg target", guidP);
     ignoreList.clear();
+
+    // FACILITY_VISIT_20261030: at the focused facility npc its own action is
+    // the next rpg action (RpgActionMultiplier puts the others at 0.1), the
+    // same mechanism RpgAction::SetNextRpgAction uses.
+    if (facilityFocusGuid && ObjectGuid(guidP) == facilityFocusGuid)
+    {
+        auto const named = rpgActionName.find(facilityFocusGuid);
+        if (named != rpgActionName.end() && !named->second.empty())
+            SET_AI_VALUE(std::string, "next rpg action", named->second);
+    }
     ai::botdiag::TraceBehavior(ai, "rpg_selected", rgpActionReason[guidP].c_str());
 
     return true;
@@ -552,7 +814,10 @@ bool ChooseRpgTargetAction::isUseful()
     if (guidP && guidP.distance(bot) < sPlayerbotAIConfig.reactDistance * 2)
         return false;
 
-    if (AI_VALUE(bool, "travel target traveling"))
+    // FOLLOWER_TURNIN_V4_20261029: while the leader travels, only an organic
+    // follower with a valid in-range quest taker (direct pick allowed now)
+    // gets past; every other bot is blocked exactly as before.
+    if (AI_VALUE(bool, "travel target traveling") && !FollowerTurnInPick(ai))
         return false;
 
     if (AI_VALUE(std::list<ObjectGuid>, "possible rpg targets").empty())

@@ -3,6 +3,11 @@
 #include "QuestAction.h"
 #include "playerbot/PlayerbotAIConfig.h"
 #include "playerbot/ServerFacade.h"
+#include "playerbot/QuestGoTravel.h"
+#include "playerbot/TravelMgr.h"
+#include "playerbot/QuestProbeDiag.h"
+#include "playerbot/NpcLosFix.h" // NPC_LOS_FIX_20261101
+#include "playerbot/strategy/values/QuestValues.h" // QUEST_ITEM_KILL_HANDOFF_20261122
 
 using namespace ai;
 
@@ -174,6 +179,11 @@ bool QuestAction::ProcessQuests(WorldObject* questGiver)
         return false;
     }
 
+    // NPC_LOS_FIX_20261101: no quest talk with a creature NPC through a wall
+    // (line of sight or contact range). Game objects are unchanged.
+    if (npc_los_fix::Applies(ai, bot) && !npc_los_fix::BotSeesNpc(bot, questGiver))
+        return false;
+
     if (!sServerFacade.IsInFront(bot, questGiver, sPlayerbotAIConfig.sightDistance, CAST_ANGLE_IN_FRONT))
     {
         sServerFacade.SetFacingTo(bot, questGiver);
@@ -253,6 +263,41 @@ bool QuestAction::AcceptQuest(Player* requester, Quest const* quest, uint64 ques
             sPlayerbotAIConfig.logEvent(ai, "AcceptQuestAction", quest->GetTitle(), std::to_string(quest->GetQuestId()));
             outputMessage = BOT_TEXT2("quest_accepted", args);
             success = true;
+
+            if (quest_go_travel::TimedTurnInFirst(quest->GetLimitTime(), bot->CanRewardQuest(quest, false)))
+            {
+                DestinationList const* takers = sTravelMgr.GetQuestDestinations(TravelDestinationPurpose::QuestTaker, questId);
+                WorldPosition const botPos(bot);
+                TravelDestination* bestDest = nullptr;
+                WorldPosition* bestPos = nullptr;
+                float bestDist = 0.f;
+                if (takers)
+                {
+                    for (TravelDestination* dest : *takers)
+                    {
+                        if (!dest)
+                            continue;
+                        WorldPosition* pos = dest->GetClosestPoint(botPos);
+                        if (!pos || pos->getMapId() != bot->GetMapId())
+                            continue;
+                        float const dist = pos->distance(botPos);
+                        if (!bestPos || dist < bestDist)
+                        {
+                            bestDest = dest;
+                            bestPos = pos;
+                            bestDist = dist;
+                        }
+                    }
+                }
+                float speed = bot->GetSpeed(MOVE_RUN);
+                if (!(speed > 1.f))
+                    speed = 7.f;
+                if (bestPos && quest_go_travel::TimedDeliveryReachable(quest->GetLimitTime(), bestDist, speed, 1.5f))
+                {
+                    if (TravelTarget* target = AI_VALUE(TravelTarget*, "travel target"))
+                        target->SetTarget(bestDest, bestPos);
+                }
+            }
         }
     }
 
@@ -273,6 +318,20 @@ bool QuestUpdateAddKillAction::Execute(Event& event)
     uint32 entry, questId, available, required;
     ObjectGuid guid;
     p >> questId >> entry >> available >> required >> guid;
+
+    // Observe the native credit packet; never award or modify credit here.
+    if (!(entry & 0x80000000))
+        if (Quest const* quest = sObjectMgr.GetQuestTemplate(questId))
+            for (uint8 slot = 0; slot < QUEST_OBJECTIVES_COUNT; ++slot)
+                if (quest->ReqCreatureOrGOId[slot] == int32(entry) && !quest->ReqSpell[slot] &&
+                    QuestItemUseIsIndirect(questId, slot))
+                {
+                    char detail[192];
+                    snprintf(detail, sizeof(detail), "target=%s entry=%u have=%u need=%u objective_open=%u source=native_packet",
+                        guid.GetString().c_str(), entry, available, required,
+                        QuestItemUseObjectiveOpen(bot, questId, slot) ? 1u : 0u);
+                    QuestItemUseNote(bot, "credit", questId, slot, 0, detail);
+                }
 
     Player* requester = event.getOwner() ? event.getOwner() : GetMaster();
 
@@ -315,7 +374,14 @@ bool QuestUpdateAddKillAction::Execute(Event& event)
         );
     }
 
+    // GO_DRY_VISIT_G1_20261024: a credit can arrive after the use (goober
+    // spell, cast time). Wake the gather release so the WORK ends as Gathered
+    // (a success), never as a dry visit. No-op unless organic own GO work.
+    if (TravelTarget* travelTarget = AI_VALUE(TravelTarget*, "travel target"))
+        travelTarget->NoteQuestGoCredit();
+
     sPlayerbotAIConfig.logEvent(ai, "QuestUpdateAddKillAction", std::to_string(questId), std::to_string((float)available / (float)required));
+    quest_probe::Note(bot, questId, quest_probe::Credit, -1.f, int32(entry), "QuestUpdateAddKill", available, required);
     return false;
 }
 
@@ -351,6 +417,8 @@ bool QuestUpdateAddItemAction::Execute(Event& event)
             );
 
             BroadcastHelper::BroadcastQuestUpdateAddItem(ai, bot, pair.first, availableItemsCount, requiredItemsCount, itemPrototype);
+            quest_probe::Note(bot, pair.first->GetQuestId(), quest_probe::Credit, -1.f, int32(itemId),
+                "QuestUpdateAddItem", availableItemsCount, requiredItemsCount);
         }
     }
     else {
@@ -365,6 +433,12 @@ bool QuestUpdateAddItemAction::Execute(Event& event)
             false
         );
     }
+
+    // GO_DRY_VISIT_G1_20261024: a credit can arrive after the use (goober
+    // spell, cast time). Wake the gather release so the WORK ends as Gathered
+    // (a success), never as a dry visit. No-op unless organic own GO work.
+    if (TravelTarget* travelTarget = AI_VALUE(TravelTarget*, "travel target"))
+        travelTarget->NoteQuestGoCredit();
 
     sPlayerbotAIConfig.logEvent(ai, "QuestUpdateAddItemAction", std::to_string(itemId), "count: " + std::to_string(count));
     return false;
@@ -409,6 +483,7 @@ bool QuestUpdateFailedTimerAction::Execute(Event& event)
     GetBotAI(bot)->DropQuest(questId);
 
     sPlayerbotAIConfig.logEvent(ai, "QuestUpdateFailedTimerAction", std::to_string(questId), "FailedTimer");
+    quest_probe::Note(bot, questId, quest_probe::TimerFail, -1.f, 0, "QuestUpdateFailedTimer");
     return false;
 }
 

@@ -46,6 +46,24 @@ class GuildMgr
         void RemoveGuild(uint32 guildId);
 
         Guild* GetGuildById(uint32 guildId) const;
+
+        // Thread-safe snapshot for worker-thread users.
+        // Keeps m_guildMutex held until the required Guild state has been
+        // copied, so no raw Guild* escapes the protected lifetime window.
+        bool GetGuildTriggerSnapshot(uint32 guildId, uint32& memberCount,
+                                     ObjectGuid& leaderGuid) const;
+
+        bool GetGuildMemberGuidsSnapshot(
+            uint32 guildId,
+            std::vector<ObjectGuid>& memberGuids) const;
+
+        // Safe AI-worker snapshot: copies rank information while both the
+        // Guild object's lifetime and its member map are protected.
+        bool GetGuildMemberRankSnapshot(uint32 guildId,
+                                        ObjectGuid const& memberGuid,
+                                        uint32& rankId,
+                                        uint32& ranksSize) const;
+
         Guild* GetGuildByName(std::string const& name) const;
         Guild* GetGuildByLeader(ObjectGuid const& guid) const;
         std::string GetGuildNameById(uint32 guildId) const;
@@ -131,7 +149,11 @@ public:
     void DeleteSignature(PetitionSignature* signature);
     bool AddNewSignature(Player* player);
 
-    bool IsComplete() const { return m_signatures.size() == sWorld.getConfig(CONFIG_UINT32_MIN_PETITION_SIGNS); }
+    static bool HasRequiredSignatureCount(std::size_t count)
+    {
+        return count == sWorld.getConfig(CONFIG_UINT32_MIN_PETITION_SIGNS);
+    }
+    bool IsComplete() const { return HasRequiredSignatureCount(m_signatures.size()); }
 
 private:
     uint32 m_id;

@@ -10,6 +10,7 @@
 #include "Playerbots.h"
 #include "Ai/Dungeon/DungeonClear/Settings/DcSettings.h"
 #include "Ai/Dungeon/DungeonClear/Util/DcLeaderSignal.h"
+#include "Ai/Dungeon/DungeonClear/Util/DcSameInstance.h"
 #include "Ai/Dungeon/DungeonClear/Util/DungeonClearMath.h"
 #include "Ai/Dungeon/DungeonClear/DcValueKeys.h"
 
@@ -40,7 +41,7 @@ ObjectGuid DungeonClearHealTargetValue::Calculate()
         Player* member = ref->GetSource();
         if (!member || member == bot || !member->IsAlive() || member->IsGameMaster())
             continue;
-        if (member->GetMapId() != bot->GetMapId() || member->IsCharmed())
+        if (!DcSameInstance(bot, member) || member->IsCharmed())
             continue;
         if (bot->GetDistance2d(member) > maxDist)
             continue;

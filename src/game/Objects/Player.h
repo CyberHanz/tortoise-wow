@@ -943,6 +943,7 @@ class PlayerTaxi
             m_taximask[field] |= submask;
         }
 
+        TaxiMask const& GetKnownTaxiMask() const { return m_taximask; }
         void AppendTaximaskTo(ByteBuffer& data, bool all);
 
         // Destinations
@@ -1264,6 +1265,7 @@ class Player final: public Unit
         std::vector<LogItemInfo> m_unsavedItemLogs;
 
         ObjectGuid m_lootGuid;
+        uint32 m_lootContextVersion = 1; // zero denotes a packet without a loot context
         Item* m_items[PLAYER_SLOTS_COUNT];
         uint32 m_currentBuybackSlot;
 
@@ -1347,8 +1349,11 @@ class Player final: public Unit
         }
         InventoryResult CanStoreItems(Item** pItem,int count) const;
         InventoryResult CanEquipNewItem(uint8 slot, uint16 &dest, uint32 item, bool swap) const;
-        InventoryResult CanEquipItem(uint8 slot, uint16 &dest, Item* pItem, bool swap, bool not_loading = true) const;
-        InventoryResult CanEquipItem(uint8 slot, uint16& dest, ItemPrototype const* pProto, Item* pItem = nullptr, bool swap = false, bool not_loading = true) const;
+        // GEAR_PIPELINE_W1_20261124: planning checks permanent eligibility without
+        // changing inventory. Temporary state/storage and the current other hand
+        // are checked again by the ordinary runtime swap, never bypassed there.
+        InventoryResult CanEquipItem(uint8 slot, uint16 &dest, Item* pItem, bool swap, bool not_loading = true, bool planning = false) const;
+        InventoryResult CanEquipItem(uint8 slot, uint16& dest, ItemPrototype const* pProto, Item* pItem = nullptr, bool swap = false, bool not_loading = true, bool planning = false) const;
         InventoryResult CanUnequipItems(uint32 item, uint32 count) const;
         InventoryResult CanUnequipItem(uint16 src, bool swap) const;
         InventoryResult CanBankItem(uint8 bag, uint8 slot, ItemPosCountVec& dest, Item* pItem, bool swap, bool not_loading = true) const;
@@ -1461,7 +1466,14 @@ class Player final: public Unit
         }
 
         ObjectGuid const& GetLootGuid() const { return m_lootGuid; }
-        void SetLootGuid(ObjectGuid const& guid) { m_lootGuid = guid; }
+        uint32 GetLootContextVersion() const { return m_lootContextVersion; }
+        void SetLootGuid(ObjectGuid const& guid)
+        {
+            // Each successful open has its own version, including reopens of the same GUID.
+            if (guid && ++m_lootContextVersion == 0)
+                ++m_lootContextVersion;
+            m_lootGuid = guid;
+        }
         void RemovedInsignia(Player* looterPlr, Corpse* corpse);
         void SendLoot(ObjectGuid guid, LootType loot_type, Player* pVictim = nullptr);
         void SendLootRelease(ObjectGuid guid) const;
@@ -2022,6 +2034,11 @@ class Player final: public Unit
         uint64 m_mapWorkGeneration = 0;
         uint32 m_lastAIUpdateMs = 0;
         uint32 m_backgroundAIDueSinceMs = 0;
+        uint8 m_mapSchedClass = 0; // LIVE_EXPORT_SCHED_20261018, see GetMapSchedClass()
+        // Elevator/tram (GAMEOBJECT_TYPE_TRANSPORT) a bot wants kept moving
+        // server-side, and when that wish expires (WorldTimer ms).
+        ObjectGuid m_elevatorUpdateGuid;
+        uint32 m_elevatorUpdateUntilMs = 0;
         uint32 m_teleport_options;
         bool mSemaphoreTeleport_Near;
         bool mSemaphoreTeleport_Far;
@@ -2174,6 +2191,37 @@ class Player final: public Unit
             return now - m_backgroundAIDueSinceMs;
         }
         void ClearBackgroundAIDueAge() { m_backgroundAIDueSinceMs = 0; }
+        // LIVE_EXPORT_SCHED_20261018: scheduler class assigned by the owning map's
+        // RefreshRealPlayerActivity() at the start of its last update (0 none yet,
+        // 1 responsive, 2 autonomous active, 3 active-zone background,
+        // 4 hibernated background). Diagnostics only, never read by scheduling.
+        uint8 GetMapSchedClass() const { return m_mapSchedClass; }
+        void SetMapSchedClass(uint8 schedClass) { m_mapSchedClass = schedClass; }
+
+        // Bot-driven elevator updates. An ElevatorTransport is a grid object and
+        // is not updated around background bots; a bot that waits for one asks
+        // for it here and Map::UpdateDiscoveredCells() then updates exactly that
+        // object until the request expires. Nothing has to be cancelled: a bot
+        // that stops asking stops the updates. Map thread only.
+        void RequestElevatorUpdate(ObjectGuid guid, uint32 now, uint32 durationMs)
+        {
+            m_elevatorUpdateGuid = guid;
+            m_elevatorUpdateUntilMs = now + durationMs;
+        }
+        // Cheap pre-check; the request may already be expired.
+        bool HasElevatorUpdateRequest() const { return !m_elevatorUpdateGuid.IsEmpty(); }
+        bool IsElevatorUpdateRequestLive(uint32 now) const
+        {
+            // wrap-safe
+            return !m_elevatorUpdateGuid.IsEmpty() && int32(m_elevatorUpdateUntilMs - now) > 0;
+        }
+        // The requested object, or an empty guid. Drops an expired request.
+        ObjectGuid GetElevatorUpdateRequest(uint32 now)
+        {
+            if (!m_elevatorUpdateGuid.IsEmpty() && !IsElevatorUpdateRequestLive(now))
+                m_elevatorUpdateGuid.Clear();
+            return m_elevatorUpdateGuid;
+        }
         void SetSemaphoreTeleportFar(bool semphsetting);
         void SetPendingFarTeleport(bool pending) { mPendingFarTeleport = pending; }
         void ExecuteTeleportNear();
@@ -3358,6 +3406,7 @@ public:
 
     private:
         GroupReference m_group;
+        std::shared_ptr<Group::RouteRosterSource const> m_routeRosterSource;
         GroupReference m_originalGroup;
         Group* m_groupInvite;
         uint32 m_groupUpdateMask;
@@ -3369,6 +3418,11 @@ public:
         const Group* GetGroup() const { return (const Group*)m_group.getTarget(); }
         GroupReference& GetGroupRef() { return m_group; }
         void SetGroup(Group* group, int8 subgroup = -1);
+        std::shared_ptr<Group::RouteRoster const> GetRouteRoster() const
+        {
+            auto source = std::atomic_load(&m_routeRosterSource);
+            return source ? std::atomic_load(&source->current) : nullptr;
+        }
         uint8 GetSubGroup() const { return m_group.getSubGroup(); }
         uint32 GetGroupUpdateFlag() const { return m_groupUpdateMask; }
         void SetGroupUpdateFlag(uint32 flag) { m_groupUpdateMask |= flag; }

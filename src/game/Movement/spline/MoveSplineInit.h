@@ -24,9 +24,11 @@
 #include "MotionMaster.h"
 
 class Unit;
+class Transport;
 
 namespace Movement
 {
+    Transport* FindSplineTransport(Unit& unit, uint32 transportLowGuid);
     /*  Initializes and launches spline movement
      */
     class MoveSplineInit

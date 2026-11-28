@@ -6,6 +6,8 @@
 
 namespace ai
 {
+    enum class ItemUsage : uint8; // GEAR_PROGRESS_W1_20261026 P: opaque, defined in ItemUsageValue.h
+
     enum class NeedMoneyFor : uint32
     {
         none = 0,
@@ -79,6 +81,27 @@ namespace ai
         virtual bool Calculate() override;
     };
     
+    // QUEST_VENDOR_BUY_C2_20261025: organic TESTBOTs buy a still-needed quest
+    // objective item with the same money rule as the trip to the vendor (total
+    // money covers the price), capped to the count still needed. Returns
+    // 0/false for every other bot, so their reserves are unchanged.
+    uint32 OrganicQuestItemStillNeeded(Player* bot, uint32 itemId);
+    bool OrganicQuestVendorBuyAllowed(Player* bot, ItemPrototype const* proto, uint32 lotPrice);
+    // True when an organic TESTBOT can afford a still-needed objective item that
+    // some vendor sells (feeds "can buy"). At most 20 quests x 4 objectives.
+    bool OrganicHasAffordableQuestVendorItem(Player* bot);
+
+    // GEAR_PROGRESS_W1_20261026 P: organic TESTBOTs below level 20 buy a vendor
+    // armor piece or weapon only when it clearly beats the target slot and the
+    // price fits the gear budget (gear_progress::Spendable / PieceCap). Shared by
+    // BuyAction and VendorHasUsefulItemValue so the rpg buy trigger and the
+    // purchase agree. false/0 for every other bot.
+    bool IsOrganicGearBot(Player* bot);
+    uint32 OrganicQuestItemReserve(Player* bot);
+    uint32 OrganicGearSpendableMoney(Player* bot);
+    bool OrganicGearBuyApplies(Player* bot, ItemPrototype const* proto, ItemUsage usage);
+    bool OrganicGearBuyAllowed(Player* bot, ItemPrototype const* proto, uint32 price, ItemUsage usage);
+
     class ShouldGetMoneyValue : public BoolCalculatedValue
     {
     public:

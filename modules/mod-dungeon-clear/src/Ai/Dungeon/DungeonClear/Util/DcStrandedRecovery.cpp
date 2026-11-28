@@ -5,6 +5,7 @@
 
 #include "DcStrandedRecovery.h"
 #include "Ai/Dungeon/DungeonClear/Util/NavmeshSnap.h"
+#include "Ai/Dungeon/DungeonClear/Util/DcSameInstance.h"
 #include <cmath>
 
 #include "Ai/Dungeon/DungeonClear/Data/DungeonBossInfo.h"
@@ -112,9 +113,9 @@ namespace
             DcStrandedDecision::Member m;
             m.isBot = GET_PLAYERBOT_AI(member) != nullptr;
             m.isAlive = member->IsAlive();
-            m.onMap = member->GetMapId() == leader->GetMapId();
+            m.onMap = DcSameInstance(leader, member);
             m.isTank = member == leader;
-            m.distToTank = leader->GetDistance(member);
+            m.distToTank = m.onMap ? leader->GetDistance(member) : 0.0f;
             out.push_back(m);
         }
     }
@@ -275,7 +276,7 @@ namespace DcStrandedRecovery
                 continue;
             if (!member->IsInWorld() || !member->IsAlive())
                 continue;                       // dead members are the rez recovery's job
-            if (member->GetMapId() != leader->GetMapId())
+            if (!DcSameInstance(leader, member) || member->IsBeingTeleported())
                 continue;
             if (!GET_PLAYERBOT_AI(member))       // bots only, never a human
                 continue;

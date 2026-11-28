@@ -78,9 +78,20 @@ bool XpGainAction::Execute(Event& event)
     if (levelAfter > levelBefore && levelAfter >= 5 &&
         sRandomPlayerbotMgr.IsRandomBot(bot) && !GetBotAI(bot)->HasRealPlayerMaster())
     {
-        sLog.outBasic("Bot #%d <%s> levelled %d->%d (Execute hook), triggering gear update",
-            bot->GetGUIDLow(), bot->GetName(), levelBefore, levelAfter);
-        sRandomPlayerbotMgr.UpdateGearSpells(bot);
+        // RandomBotFactoryOnce: a level-up is normal gameplay, not first-time
+        // setup - do not run the destructive factory refresh (see
+        // RandomPlayerbotMgr::Randomize).
+        if (sPlayerbotAIConfig.randomBotFactoryOnce && sRandomPlayerbotMgr.IsFactoryInitialized(bot))
+        {
+            Log::Instance().out(LOG_BOT_DIAG, "[FactoryOnce] bot=%s guid=%u level=%u->%u xp=%u skipped=UpdateGearSpells path=xp_gain_levelup",
+                bot->GetName(), bot->GetGUIDLow(), levelBefore, levelAfter, bot->GetUInt32Value(PLAYER_XP));
+        }
+        else
+        {
+            sLog.outBasic("Bot #%d <%s> levelled %d->%d (Execute hook), triggering gear update",
+                bot->GetGUIDLow(), bot->GetName(), levelBefore, levelAfter);
+            sRandomPlayerbotMgr.UpdateGearSpells(bot);
+        }
     }
 
     return false;

@@ -1,5 +1,6 @@
 #pragma once
 #include "playerbot/strategy/Trigger.h"
+#include "playerbot/strategy/values/LastMovementValue.h"
 #include <Maps/MoveMap.h>
 
 #include "playerbot/BotSlots.h"
@@ -18,6 +19,44 @@ namespace ai
         return str;
     }
 
+    // Waiting is not being stuck: riding or waiting for a transport, flying a
+    // taxi, fishing or another channel, and sitting to eat, drink or rest.
+    // Only state the bot already carries is read (the transport leg recorded
+    // at boarding and the transport node at the head of its current path), so
+    // this costs nothing extra per check.
+    inline bool IsWaitingNotStuck(PlayerbotAI* ai, Player* bot)
+    {
+        if (bot->GetTransport() || bot->IsTaxiFlying())
+            return true;
+
+        if (bot->GetCurrentSpell(CURRENT_CHANNELED_SPELL))
+            return true;
+
+        if (bot->IsAlive() && !bot->IsStandState())
+            return true;
+
+        AiObjectContext* context = ai->GetAiObjectContext();
+        LastMovement& lastMove = context->GetValue<LastMovement&>("last movement")->Get();
+        if (lastMove.lastTransportEntry)
+            return true;
+
+        if (!lastMove.lastPath.empty())
+        {
+            WorldPosition const botPos(bot);
+            uint8 checked = 0;
+            for (PathNodePoint const& node : lastMove.lastPath.getPath())
+            {
+                if (++checked > 3)
+                    break;
+                if (node.type == PathNodeType::NODE_TRANSPORT && node.point.getMapId() == botPos.getMapId() &&
+                    node.point.fDist(botPos) < 50.0f)
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
     class MoveStuckTrigger : public Trigger
     {
     public:
@@ -32,6 +71,14 @@ namespace ai
                 return false;
 
             if (!ai->AllowActivity(ALL_ACTIVITY))
+            {
+                RESET_AI_VALUE(WorldPosition, "current position");
+                return false;
+            }
+
+            // Restart the clock like an inactive bot: the wait is over when
+            // the bot moves again, and only time after that can count.
+            if (IsWaitingNotStuck(ai, bot))
             {
                 RESET_AI_VALUE(WorldPosition, "current position");
                 return false;
@@ -75,6 +122,16 @@ namespace ai
                 return false;
 
             if (!ai->AllowActivity(ALL_ACTIVITY))
+            {
+                RESET_AI_VALUE(WorldPosition, "current position");
+                RESET_AI_VALUE(uint32, "experience");
+                return false;
+            }
+
+            // Same as MoveStuckTrigger. The invalid/unloaded grid checks below
+            // are skipped while waiting too: a bot riding a transport is
+            // carried by it, not stuck in an unloaded grid.
+            if (IsWaitingNotStuck(ai, bot))
             {
                 RESET_AI_VALUE(WorldPosition, "current position");
                 RESET_AI_VALUE(uint32, "experience");
@@ -176,9 +233,11 @@ namespace ai
                 return true;
             }
 
-            if (bot->m_duel && bot->m_duel->startTime - time(0) > 15 * MINUTE)
+            // startTime is when the duel started (0 while it is only requested).
+            // This used to read startTime - time(0), which is never positive.
+            if (bot->m_duel && bot->m_duel->startTime != 0 && time(0) - bot->m_duel->startTime > 15 * MINUTE)
             {
-                ai->TellDebug(ai->GetMaster(), "Stuck: In Duel for " + std::to_string(bot->m_duel->startTime - time(0)) + " seconds.", "debug stuck");
+                ai->TellDebug(ai->GetMaster(), "Stuck: In Duel for " + std::to_string(time(0) - bot->m_duel->startTime) + " seconds.", "debug stuck");
 
                 return true;
             }
@@ -217,9 +276,11 @@ namespace ai
                 return true;
             }
 
-            if (bot->m_duel && bot->m_duel->startTime - time(0) > 15 * MINUTE)
+            // startTime is when the duel started (0 while it is only requested).
+            // This used to read startTime - time(0), which is never positive.
+            if (bot->m_duel && bot->m_duel->startTime != 0 && time(0) - bot->m_duel->startTime > 15 * MINUTE)
             {
-                ai->TellDebug(ai->GetMaster(), "Stuck: In Duel for " + std::to_string(bot->m_duel->startTime - time(0)) + " seconds.", "debug stuck");
+                ai->TellDebug(ai->GetMaster(), "Stuck: In Duel for " + std::to_string(time(0) - bot->m_duel->startTime) + " seconds.", "debug stuck");
 
                 return true;
             }

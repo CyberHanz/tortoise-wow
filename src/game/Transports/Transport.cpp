@@ -18,6 +18,14 @@
 
 #include "Common.h"
 #include "Transport.h"
+#include "Objects/Player.h"
+#include "WorldSession.h"
+
+#include <cstdio>
+#include <ctime>
+#include <fstream>
+#include <mutex>
+#include <string>
 #include "MapManager.h"
 #include "ObjectMgr.h"
 #include "Path.h"
@@ -34,6 +42,122 @@
 #include "GameObjectModel.h"
 #include "ObjectAccessor.h"
 #include "ScriptObjects.h"
+#include "WorldSession.h"
+#include <G3D/Vector3.h>
+#include <G3D/Quat.h>
+#include <G3D/Matrix3.h>
+#include <cmath>
+#include <unordered_map>
+
+
+// DEEPRUN_LIVE_TELEMETRY: actual core state, never a browser-side simulation.
+namespace
+{
+    constexpr uint32 DRT_MAP_ID = 369;
+    constexpr uint32 DRT_ENTRY_FIRST = 176080;
+    constexpr uint32 DRT_ENTRY_LAST = 176085;
+    constexpr char DRT_STATE_PREFIX[] = "/home/hans/tortoise-wow/tmp/deeprun-tram-live-";
+    constexpr char DRT_EVENTS_PATH[] = "/home/hans/tortoise-wow/tmp/deeprun-tram-events.jsonl";
+
+    bool IsDeeprunTelemetryTransport(Transport const* t)
+    {
+        return t && t->GetMapId() == DRT_MAP_ID &&
+            t->GetEntry() >= DRT_ENTRY_FIRST && t->GetEntry() <= DRT_ENTRY_LAST;
+    }
+
+    uint32 DeeprunStationFromY(float y)
+    {
+        if (y <= 100.0f) return 1;   // Ironforge end
+        if (y >= 2400.0f) return 2;  // Stormwind end
+        return 0;                    // tunnel / between stations
+    }
+
+    char const* DeeprunStationName(uint32 station)
+    {
+        return station == 1 ? "Ironforge" : station == 2 ? "Stormwind" : "Tunnel";
+    }
+
+    std::string DeeprunJsonEscape(std::string const& value)
+    {
+        std::string out;
+        out.reserve(value.size() + 8);
+        for (unsigned char c : value)
+        {
+            switch (c)
+            {
+                case '"': out += "\\\""; break;
+                case '\\': out += "\\\\"; break;
+                case '\b': out += "\\b"; break;
+                case '\f': out += "\\f"; break;
+                case '\n': out += "\\n"; break;
+                case '\r': out += "\\r"; break;
+                case '\t': out += "\\t"; break;
+                default:
+                    if (c < 0x20)
+                    {
+                        char buf[7];
+                        std::snprintf(buf, sizeof(buf), "\\u%04x", unsigned(c));
+                        out += buf;
+                    }
+                    else out += char(c);
+            }
+        }
+        return out;
+    }
+
+    bool IsDeeprunBotPassenger(Player const* player)
+    {
+        // Same core-side criterion already used by DeeprunTriggerDiag.h.
+        return player && player->GetSession() && !player->GetSession()->GetSocket();
+    }
+
+    std::mutex& DeeprunEventMutex()
+    {
+        static std::mutex mutex;
+        return mutex;
+    }
+
+    void AppendDeeprunPassengerEvent(char const* eventType, Transport const* transport, Player const* player)
+    {
+        if (!IsDeeprunTelemetryTransport(transport) || !player) return;
+        std::lock_guard<std::mutex> lock(DeeprunEventMutex());
+        std::ofstream out(DRT_EVENTS_PATH, std::ios::app);
+        if (!out) return;
+        out << "{\"ts\":" << static_cast<long long>(std::time(nullptr))
+            << ",\"type\":\"" << eventType << "\""
+            << ",\"entry\":" << transport->GetEntry()
+            << ",\"transport_guid\":" << transport->GetGUIDLow()
+            << ",\"player_guid\":" << player->GetGUIDLow()
+            << ",\"name\":\"" << DeeprunJsonEscape(player->GetName()) << "\""
+            << ",\"bot\":" << (IsDeeprunBotPassenger(player) ? "true" : "false")
+            << "}\n";
+    }
+
+    void AppendDeeprunArrival(Transport const* transport, uint32 station)
+    {
+        if (!IsDeeprunTelemetryTransport(transport)) return;
+        std::lock_guard<std::mutex> lock(DeeprunEventMutex());
+        std::ofstream out(DRT_EVENTS_PATH, std::ios::app);
+        if (!out) return;
+        out << "{\"ts\":" << static_cast<long long>(std::time(nullptr))
+            << ",\"type\":\"arrival\""
+            << ",\"station\":\"" << DeeprunStationName(station) << "\""
+            << ",\"entry\":" << transport->GetEntry()
+            << ",\"transport_guid\":" << transport->GetGUIDLow()
+            << ",\"bots\":[";
+        bool first = true;
+        for (WorldObject* passenger : transport->GetPassengers())
+        {
+            Player* player = passenger ? passenger->ToPlayer() : nullptr;
+            if (!player || !IsDeeprunBotPassenger(player)) continue;
+            if (!first) out << ",";
+            first = false;
+            out << "{\"guid\":" << player->GetGUIDLow()
+                << ",\"name\":\"" << DeeprunJsonEscape(player->GetName()) << "\"}";
+        }
+        out << "]}\n";
+    }
+}
 
 Transport::Transport() : GameObject(),
     _transportInfo(nullptr), _isMoving(true), _pendingStop(false),
@@ -233,6 +357,35 @@ void Transport::Update(uint32 update_diff, uint32 /*time_diff*/)
             UpdatePosition(pos.x, pos.y, pos.z, atan2(dir.y, dir.x) + M_PI);
         }
     }
+
+    // TRANSPORT_LIVE_MONITOR_20261101
+    {
+        static std::unordered_map<uint32, std::time_t> lastWritten;
+        std::time_t now = std::time(nullptr);
+        uint32 entry = GetEntry();
+
+        if (lastWritten[entry] != now)
+        {
+            lastWritten[entry] = now;
+            std::string dest = "/home/hans/tortoise-wow/tmp/transport-live-"
+                             + std::to_string(entry) + ".json";
+            std::string temp = dest + ".tmp";
+
+            std::ofstream out(temp, std::ios::trunc);
+            if (out)
+            {
+                out << "{\"ts\":" << now
+                    << ",\"entry\":" << entry
+                    << ",\"map\":" << GetMapId()
+                    << ",\"x\":" << GetPositionX()
+                    << ",\"y\":" << GetPositionY()
+                    << ",\"z\":" << GetPositionZ()
+                    << "}\n";
+                out.close();
+                std::rename(temp.c_str(), dest.c_str());
+            }
+        }
+    }
 }
 
 void Transport::AddPassenger(WorldObject* passenger)
@@ -261,6 +414,7 @@ void Transport::AddPassenger(WorldObject* passenger)
             {
                 script->OnAddPassenger(this, player);
             });
+            AppendDeeprunPassengerEvent("boarding", this, player);
         }
     }
 }
@@ -291,6 +445,7 @@ void Transport::RemovePassenger(WorldObject* passenger)
             {
                 script->OnRemovePassenger(this, player);
             });
+            AppendDeeprunPassengerEvent("alighting", this, player);
         }
 
         passenger->SetTransport(nullptr);
@@ -521,6 +676,175 @@ void Transport::BuildUpdate(UpdateDataMapType& data_map)
     ClearUpdateMask(true);
 }
 
+
+ElevatorTransport::ElevatorTransport() : Transport(),
+    m_animationInfo(nullptr), m_currentSeg(0), m_telemetryLastWrite(0), m_telemetryStation(0), m_movingNow(false)
+{
+}
+
+ElevatorTransport::~ElevatorTransport()
+{
+    // ~Transport() asserts both containers are empty. RemoveFromWorld() already
+    // emptied them for every object that was in the world; this covers the rest.
+    while (!_passengers.empty())
+        RemovePassenger(*_passengers.begin());
+    m_maps.clear();
+}
+
+void ElevatorTransport::AddToWorld()
+{
+    // A grid object like any other game object: map guid lookup, collision
+    // model, AI and script hooks. Transport::AddToWorld() is the ship variant.
+    GameObject::AddToWorld();
+
+    // Transport::UpdatePassengerPosition() ignores passengers on unknown maps.
+    m_maps.insert(GetMap());
+
+    // Establish initial station without recording a false arrival on startup.
+    if (IsDeeprunTelemetryTransport(this))
+        m_telemetryStation = DeeprunStationFromY(GetPositionY());
+
+    if (!m_animationInfo)
+        m_animationInfo = sTransportMgr.GetTransportAnimInfo(GetEntry());
+}
+
+void ElevatorTransport::RemoveFromWorld()
+{
+    // The grid owning this object is unloading (or it is being deleted):
+    // nobody may keep pointing at it.
+    while (!_passengers.empty())
+        RemovePassenger(*_passengers.begin());
+    m_maps.clear();
+
+    GameObject::RemoveFromWorld();
+}
+
+void ElevatorTransport::Update(uint32 update_diff, uint32 time_diff)
+{
+    GameObject::Update(update_diff, time_diff);
+
+    if (!IsInWorld() || !m_animationInfo || !m_animationInfo->TotalTime)
+        return;
+
+    // The position is a pure function of the clock, the very clock clients are
+    // given for this object type in the create block (Object::BuildMovementUpdate).
+    // So no state is lost while the object is not updated: whenever an update
+    // does run, it lands on the frame the client is showing.
+    _pathProgress = WorldTimer::getMSTime() % m_animationInfo->TotalTime;
+
+    TransportAnimationEntry const* nodeNext = m_animationInfo->GetNextAnimNode(_pathProgress);
+    TransportAnimationEntry const* nodePrev = m_animationInfo->GetPrevAnimNode(_pathProgress);
+    if (!nodeNext || !nodePrev)
+        return;
+
+    m_currentSeg = nodePrev->TimeSeg;
+
+    G3D::Vector3 const posPrev(nodePrev->X, nodePrev->Y, nodePrev->Z);
+    G3D::Vector3 const posNext(nodeNext->X, nodeNext->Y, nodeNext->Z);
+    G3D::Vector3 currentPos;
+    if (posPrev == posNext || nodeNext->TimeSeg <= nodePrev->TimeSeg)
+        currentPos = posPrev;
+    else
+    {
+        float const nodeProgress = float(_pathProgress - nodePrev->TimeSeg) / float(nodeNext->TimeSeg - nodePrev->TimeSeg);
+        currentPos = posPrev.lerp(posNext, nodeProgress);
+    }
+
+    // Animation offsets are in the object's own frame (cmangos ElevatorTransport::Update).
+    QuaternionData const data = GetLocalRotation();
+    G3D::Quat const rotation(data.x, data.y, data.z, data.w);
+    currentPos = currentPos * G3D::Matrix3(rotation);
+    currentPos.y = -currentPos.y;                           // vanilla/tbc sign convention
+
+    // Spawn position. The GAMEOBJECT_POS_* fields are written once in
+    // GameObject::Create() and are what clients place the object by; Relocate()
+    // below only moves the server-side position and never touches them.
+    float const x = GetFloatValue(GAMEOBJECT_POS_X) + currentPos.x;
+    float const y = GetFloatValue(GAMEOBJECT_POS_Y) + currentPos.y;
+    float const z = GetFloatValue(GAMEOBJECT_POS_Z) + currentPos.z;
+
+    bool const targetValid = MaNGOS::IsValidMapCoord(x, y, z);
+    if (!targetValid)
+    {
+        // Preserve actual position and expose the invalid target which blocked movement.
+        WriteTelemetry(x, y, z, false);
+        return;
+    }
+
+    // Parked at a stop most of the time: skip the collision tree work then.
+    CellPair const oldCell = MaNGOS::ComputeCellPair(GetPositionX(), GetPositionY());
+    m_movingNow = std::fabs(x - GetPositionX()) > 0.001f || std::fabs(y - GetPositionY()) > 0.001f || std::fabs(z - GetPositionZ()) > 0.001f; // DRT_FALL_FIX
+    if (m_movingNow)
+    {
+        GetMap()->GameObjectCellRelocation(this, x, y);
+        Relocate(x, y, z, GetOrientation());
+        UpdateModelPosition();
+
+        // Refresh visibility when the animated transport crosses a cell boundary.
+        CellPair const newCell = MaNGOS::ComputeCellPair(GetPositionX(), GetPositionY());
+        if (newCell.x_coord != oldCell.x_coord || newCell.y_coord != oldCell.y_coord)
+            UpdateObjectVisibility();
+    }
+
+    UpdatePassengerPositions(_passengers);
+    WriteTelemetry(x, y, z, true);
+}
+
+
+// DEEPRUN_LIVE_TELEMETRY: snapshot from the actual core update loop.
+void ElevatorTransport::WriteTelemetry(float targetX, float targetY, float targetZ, bool targetValid)
+{
+    if (!IsDeeprunTelemetryTransport(this)) return;
+
+    uint32 const nowMs = WorldTimer::getMSTime();
+    if (m_telemetryLastWrite && WorldTimer::getMSTimeDiff(m_telemetryLastWrite, nowMs) < 250) return;
+    m_telemetryLastWrite = nowMs;
+
+    uint32 const station = DeeprunStationFromY(GetPositionY());
+    if (station != m_telemetryStation)
+    {
+        if (station != 0 && m_telemetryStation == 0)
+            AppendDeeprunArrival(this, station);
+        m_telemetryStation = station;
+    }
+
+    std::string const path = std::string(DRT_STATE_PREFIX) + std::to_string(GetGUIDLow()) + ".json";
+    std::string const tempPath = path + ".tmp";
+    std::ofstream out(tempPath, std::ios::trunc);
+    if (!out) return;
+
+    TransportAnimation const* anim = GetAnimationInfo();
+    out << "{\"ts\":" << static_cast<long long>(std::time(nullptr))
+        << ",\"entry\":" << GetEntry()
+        << ",\"guid\":" << GetGUIDLow()
+        << ",\"map\":" << GetMapId()
+        << ",\"world_time_ms\":" << nowMs
+        << ",\"path_progress_ms\":" << GetPathProgress()
+        << ",\"cycle_ms\":" << (anim ? anim->TotalTime : 0)
+        << ",\"segment_ms\":" << GetCurrentSeg()
+        << ",\"station\":\"" << DeeprunStationName(station) << "\""
+        << ",\"actual\":{\"x\":" << GetPositionX() << ",\"y\":" << GetPositionY() << ",\"z\":" << GetPositionZ() << "}"
+        << ",\"target\":{\"x\":" << targetX << ",\"y\":" << targetY << ",\"z\":" << targetZ
+        << ",\"valid\":" << (targetValid ? "true" : "false") << "}"
+        << ",\"passengers\":[";
+    bool first = true;
+    uint32 botCount = 0;
+    for (WorldObject* passenger : GetPassengers())
+    {
+        Player* player = passenger ? passenger->ToPlayer() : nullptr;
+        if (!player) continue;
+        bool const bot = IsDeeprunBotPassenger(player);
+        if (bot) ++botCount;
+        if (!first) out << ",";
+        first = false;
+        out << "{\"guid\":" << player->GetGUIDLow()
+            << ",\"name\":\"" << DeeprunJsonEscape(player->GetName()) << "\""
+            << ",\"bot\":" << (bot ? "true" : "false") << "}";
+    }
+    out << "],\"bot_count\":" << botCount << "}\n";
+    out.close();
+    if (out) std::rename(tempPath.c_str(), path.c_str());
+}
 
 void Transport::SendOutOfRangeUpdateToMap()
 {

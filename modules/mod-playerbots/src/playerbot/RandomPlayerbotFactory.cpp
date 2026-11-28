@@ -1,3 +1,4 @@
+#include <set>
 #include "Config/Config.h"
 
 #include "playerbot/playerbot.h"
@@ -23,6 +24,9 @@
 #endif
 
 #include <random>
+#include <memory>
+#include <sstream>
+#include <unordered_map>
 
 std::map<uint8, std::vector<uint8> > RandomPlayerbotFactory::availableRaces;
 
@@ -30,6 +34,9 @@ std::unordered_map<RandomPlayerbotFactory::NameRaceAndGender, std::vector<std::s
 std::unordered_map<RandomPlayerbotFactory::NameRaceAndGender, std::vector<std::string>> RandomPlayerbotFactory::allNames;
 std::mutex RandomPlayerbotFactory::nameMutex;
 bool RandomPlayerbotFactory::namesInitialized = false;
+std::unordered_set<std::string> RandomPlayerbotFactory::takenNameKeys;
+std::set<uint8> RandomPlayerbotFactory::exhaustedNameTypes;
+bool RandomPlayerbotFactory::testbotNamesReady = false;
 
 RandomPlayerbotFactory::RandomPlayerbotFactory(uint32 accountId) : accountId(accountId)
 {
@@ -264,10 +271,205 @@ uint8 RandomPlayerbotFactory::GetRandomRace(uint8 cls, Team team)
     return availableRaces[cls].front();
 }
 
-bool RandomPlayerbotFactory::CreateRandomBot(uint8 cls, uint8 inputRace)
+// Player::SetHomebindToLocation only UPDATEs character_homebind. A character
+// that is still being created has no row there yet, so the update changes
+// nothing; at its first login Player::_LoadHomeBind finds no row and inserts
+// the race's playercreateinfo bind instead. TESTBOT writes the row from the
+// same playercreateinfo row Player::Create spawned it at, so the bind exists
+// before the first login and always matches the start position.
+static void PersistNewCharacterHomebind(Player* player, WorldLocation const& loc, uint32 areaId)
+{
+    CharacterDatabase.PExecute("REPLACE INTO character_homebind (guid,map,zone,position_x,position_y,position_z) VALUES ('%u', '%u', '%u', '%f', '%f', '%f')",
+        player->GetGUIDLow(), loc.mapId, areaId, loc.x, loc.y, loc.z);
+}
+
+// Large Lovely Hand-Made Bag. 36 slots, the core container limit (MAX_BAG_SIZE).
+// A normal container: arrows and bullets move into it, but it does not carry
+// the quiver/ammo-pouch on-equip haste spell.
+static uint32 const TESTBOT_BAG_ITEM_ID = 51258;
+
+static bool TestbotBagPrototypeOk()
+{
+    ItemPrototype const* proto = sObjectMgr.GetItemPrototype(TESTBOT_BAG_ITEM_ID);
+    return proto
+        && proto->Class == ITEM_CLASS_CONTAINER
+        && proto->SubClass == ITEM_SUBCLASS_CONTAINER
+        && proto->InventoryType == INVTYPE_BAG
+        && proto->ContainerSlots == 36
+        && proto->RequiredLevel <= 1;
+}
+
+// CanStoreItem falls through into every bag once a single slot cannot hold the
+// whole stack. Accept only a destination that is exactly the empty slot we chose
+// and that is not the bag being emptied.
+static bool MoveItemToExactSlot(Player* player, uint8 sourceBag, Item* item, uint8 destBag, uint8 destSlot)
+{
+    if (destBag == sourceBag || player->GetItemByPos(destBag, destSlot))
+        return false;
+
+    ItemPosCountVec dest;
+    if (player->CanStoreItem(destBag, destSlot, dest, item, false) != EQUIP_ERR_OK)
+        return false;
+    if (dest.size() != 1)
+        return false;
+
+    uint8 const gotBag = uint8(dest[0].pos >> 8);
+    uint8 const gotSlot = uint8(dest[0].pos & 0xFF);
+    if (gotBag != destBag || gotSlot != destSlot)
+        return false;
+
+    uint8 const fromSlot = item->GetSlot();
+    player->RemoveItem(sourceBag, fromSlot, true);
+    if (player->StoreItem(dest, item, true))
+        return true;
+
+    ItemPosCountVec back;
+    if (player->CanStoreItem(sourceBag, fromSlot, back, item, false) != EQUIP_ERR_OK
+        || !player->StoreItem(back, item, true))
+        sLog.outError("TESTBOT_BAG: %s failed to restore item %u into bag slot %u.",
+            player->GetName(), item->GetEntry(), uint32(sourceBag));
+    return false;
+}
+
+static bool MoveItemOutOfBag(Player* player, uint8 sourceBag, Item* item)
+{
+    for (uint8 slot = INVENTORY_SLOT_ITEM_START; slot < INVENTORY_SLOT_ITEM_END; ++slot)
+        if (MoveItemToExactSlot(player, sourceBag, item, INVENTORY_SLOT_BAG_0, slot))
+            return true;
+
+    for (uint8 bag = INVENTORY_SLOT_BAG_START; bag < INVENTORY_SLOT_BAG_END; ++bag)
+    {
+        if (bag == sourceBag)
+            continue;
+        Item* holder = player->GetItemByPos(INVENTORY_SLOT_BAG_0, bag);
+        if (!holder || holder->GetEntry() != TESTBOT_BAG_ITEM_ID || !holder->IsBag())
+            continue;
+        Bag* destBag = static_cast<Bag*>(holder);
+        for (uint32 slot = 0; slot < destBag->GetBagSize(); ++slot)
+            if (MoveItemToExactSlot(player, sourceBag, item, bag, uint8(slot)))
+                return true;
+    }
+    return false;
+}
+
+static bool EmptyEquippedBag(Player* player, uint8 bagSlot)
+{
+    while (true)
+    {
+        Item* holder = player->GetItemByPos(INVENTORY_SLOT_BAG_0, bagSlot);
+        if (!holder || !holder->IsBag())
+            return false;
+
+        Bag* bag = static_cast<Bag*>(holder);
+        Item* next = nullptr;
+        for (uint32 slot = 0; slot < bag->GetBagSize(); ++slot)
+        {
+            next = bag->GetItemByPos(uint8(slot));
+            if (next)
+                break;
+        }
+        if (!next)
+            return bag->IsEmpty();
+        if (!MoveItemOutOfBag(player, bagSlot, next))
+            return false;
+    }
+}
+
+// Called only for a TESTBOT, after Player::Create has equipped the race/class
+// starter items. Starter quivers and pouches sit in these same slots and may
+// already hold the starter ammo. That ammo is moved out before the old bag is
+// destroyed. Bag::~Bag deletes whatever is still in the bag, so DestroyItem
+// runs only after IsEmpty() is true. A bag that cannot be emptied stays.
+static void EquipTestbotStarterBags(Player* player)
+{
+    if (!TestbotBagPrototypeOk())
+    {
+        sLog.outError("TESTBOT_BAG: item %u is missing or is not a level-1 36-slot bag. %s keeps the starter bags.",
+            TESTBOT_BAG_ITEM_ID, player->GetName());
+        return;
+    }
+
+    for (uint8 slot = INVENTORY_SLOT_BAG_START; slot < INVENTORY_SLOT_BAG_END; ++slot)
+    {
+        if (player->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
+            continue;
+
+        uint16 dest = 0;
+        if (player->CanEquipNewItem(NULL_SLOT, dest, TESTBOT_BAG_ITEM_ID, false) != EQUIP_ERR_OK
+            || !player->EquipNewItem(dest, TESTBOT_BAG_ITEM_ID, true))
+        {
+            sLog.outError("TESTBOT_BAG: %s could not equip item %u into an empty bag slot.",
+                player->GetName(), TESTBOT_BAG_ITEM_ID);
+            return;
+        }
+    }
+
+    for (uint8 slot = INVENTORY_SLOT_BAG_START; slot < INVENTORY_SLOT_BAG_END; ++slot)
+    {
+        Item* existing = player->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
+        if (!existing || existing->GetEntry() == TESTBOT_BAG_ITEM_ID)
+            continue;
+
+        if (!existing->IsBag())
+        {
+            sLog.outError("TESTBOT_BAG: %s slot %u holds non-bag item %u. It was left in place.",
+                player->GetName(), uint32(slot), existing->GetEntry());
+            continue;
+        }
+
+        uint32 const oldEntry = existing->GetEntry();
+        if (!EmptyEquippedBag(player, slot))
+        {
+            sLog.outError("TESTBOT_BAG: %s slot %u item %u could not be emptied. It was left in place.",
+                player->GetName(), uint32(slot), oldEntry);
+            continue;
+        }
+
+        existing = player->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
+        if (!existing || !existing->IsBag() || !static_cast<Bag*>(existing)->IsEmpty())
+        {
+            sLog.outError("TESTBOT_BAG: %s slot %u was not empty after the move. Item %u was left in place.",
+                player->GetName(), uint32(slot), oldEntry);
+            continue;
+        }
+
+        player->DestroyItem(INVENTORY_SLOT_BAG_0, slot, true);
+    }
+
+    for (uint8 slot = INVENTORY_SLOT_BAG_START; slot < INVENTORY_SLOT_BAG_END; ++slot)
+    {
+        if (player->GetItemByPos(INVENTORY_SLOT_BAG_0, slot))
+            continue;
+
+        uint16 dest = 0;
+        if (player->CanEquipNewItem(NULL_SLOT, dest, TESTBOT_BAG_ITEM_ID, false) != EQUIP_ERR_OK
+            || !player->EquipNewItem(dest, TESTBOT_BAG_ITEM_ID, true))
+        {
+            sLog.outError("TESTBOT_BAG: %s could not equip item %u into bag slot %u.",
+                player->GetName(), TESTBOT_BAG_ITEM_ID, uint32(slot));
+            break;
+        }
+    }
+
+    uint32 equipped = 0;
+    for (uint8 slot = INVENTORY_SLOT_BAG_START; slot < INVENTORY_SLOT_BAG_END; ++slot)
+    {
+        Item* bag = player->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
+        if (bag && bag->GetEntry() == TESTBOT_BAG_ITEM_ID)
+            ++equipped;
+    }
+    if (equipped != 4)
+        sLog.outError("TESTBOT_BAG: %s has %u of 4 item %u bags.",
+            player->GetName(), equipped, TESTBOT_BAG_ITEM_ID);
+}
+
+bool RandomPlayerbotFactory::CreateRandomBot(uint8 cls, uint8 inputRace, Player** createdOut)
 {
     std::lock_guard<std::mutex> lock(nameMutex);
     EnsureNamesInitialized();
+
+    if (createdOut)
+        *createdOut = nullptr;
 
     sLog.outDebug( "Creating new random bot for class %d", cls);
 
@@ -277,9 +479,26 @@ bool RandomPlayerbotFactory::CreateRandomBot(uint8 cls, uint8 inputRace)
 
     NameRaceAndGender raceAndGender = CombineRaceAndGender(gender, race);
 
+    // TESTBOT: a permanently reserved name from ai_playerbot_names, never a
+    // suffix name. Same race; the other gender only if this pool is empty.
+    bool const reservedName = sPlayerbotAIConfig.population.ModeConfigured() &&
+        sPlayerbotAIConfig.PopulationOfAccountId(accountId) == ai::BotPopulation::Testbot;
+
     std::string name;
     auto it = freeNames.find(raceAndGender);
-    if (it == freeNames.end() || it->second.empty())
+    if (reservedName)
+    {
+        if (!ReserveTestbotNameLocked(raceAndGender, accountId, name))
+        {
+            uint8 const otherGender = gender == GENDER_MALE ? GENDER_FEMALE : GENDER_MALE;
+            NameRaceAndGender const other = CombineRaceAndGender(otherGender, race);
+            if (other == raceAndGender || !ReserveTestbotNameLocked(other, accountId, name))
+                return false;
+            gender = otherGender;
+            raceAndGender = other;
+        }
+    }
+    else if (it == freeNames.end() || it->second.empty())
     {
         // Try fallback: generate new name with suffix if all names exhausted
         // First try other gender
@@ -345,6 +564,8 @@ bool RandomPlayerbotFactory::CreateRandomBot(uint8 cls, uint8 inputRace)
     if (skinColors.empty() || faces.empty() || hairs.empty())
     {
         sLog.outError("No CharSections appearance data for race %u gender %u — bot creation skipped.", race, gender);
+        if (reservedName)
+            SetTestbotNameState(name, accountId, 0, uint8(ai::NameReservationState::Abandoned));
         return false;
     }
 
@@ -380,6 +601,8 @@ bool RandomPlayerbotFactory::CreateRandomBot(uint8 cls, uint8 inputRace)
     if (!player || !session)
     {
         sLog.outError("BOTS: Unable to create session or player for random acc %d - name: \"%s\"; race: %u; class: %u", accountId, name.c_str(), race, cls);
+        if (reservedName)
+            SetTestbotNameState(name, accountId, 0, uint8(ai::NameReservationState::Abandoned));
         return false;
     }
 	if (!player->Create(sObjectMgr.GeneratePlayerLowGuid(), name, race, cls, gender,
@@ -394,8 +617,18 @@ bool RandomPlayerbotFactory::CreateRandomBot(uint8 cls, uint8 inputRace)
         delete player;
         sLog.outError("Unable to create random bot for account %d - name: \"%s\"; race: %u; class: %u",
                 accountId, name.c_str(), race, cls);
+        // The name stays reserved; it is never offered again.
+        if (reservedName)
+            SetTestbotNameState(name, accountId, 0, uint8(ai::NameReservationState::Abandoned));
         return false;
     }
+
+    // TESTBOT only. RNDBOT creation keeps the starter bags from Player::Create.
+    // Hunter quivers and ammo pouches are starter bags in these slots; their
+    // ammo is moved before the quiver is replaced. The haste spell on the
+    // quiver/pouch is not kept: item 51258 is a plain 36-slot bag.
+    if (reservedName)
+        EquipTestbotStarterBags(player);
 
     player->setCinematic(2);
     player->SetAtLoginFlag(AT_LOGIN_NONE);
@@ -409,29 +642,50 @@ bool RandomPlayerbotFactory::CreateRandomBot(uint8 cls, uint8 inputRace)
     // same config flag) - so a brand new bot would otherwise stay at whatever
     // level core character creation gave it (1) forever. GiveLevel (not
     // SetLevel) so stats/HP/mana/talent points are set up correctly.
-    if (sPlayerbotAIConfig.disableRandomLevels && sPlayerbotAIConfig.randombotStartingLevel > 1)
+    if (sPlayerbotAIConfig.disableRandomLevels && sPlayerbotAIConfig.randombotStartingLevel > 1
+        && !sPlayerbotAIConfig.population.OrganicApplies())
         player->GiveLevel(sPlayerbotAIConfig.randombotStartingLevel);
 
     sObjectAccessor.AddObject(player);
 
-    if (race == RACE_GOBLIN)
+    if (reservedName)
     {
-        player->SetLocationMapId(1);
-        player->Relocate(-618.518f, -4251.67f, 38.718f, 0.0f);
-        player->SetHomebindToLocation(WorldLocation(1, -618.518f, -4251.67f, 38.718f, 0.0f), 14);
-        player->SaveToDB();
+        // TESTBOT: start exactly where a real player of this race/class
+        // starts. Player::Create has already placed the character at its
+        // playercreateinfo row (Turtle data: High Elves in their own start
+        // zone, Goblins in theirs), so nothing is relocated here. The bind is
+        // written from that same row, so position and hearthstone agree for
+        // every race. No per-race coordinates.
+        if (PlayerInfo const* info = sObjectMgr.GetPlayerInfo(race, cls))
+            PersistNewCharacterHomebind(player,
+                WorldLocation(info->mapId, info->positionX, info->positionY, info->positionZ, info->orientation),
+                info->areaId);
     }
-
-    if (race == RACE_HIGH_ELF)
+    else
     {
-        player->SetLocationMapId(0);
-        player->Relocate(-8949.95f, -132.493f, 83.5312f, 0.0f);
-        player->SetHomebindToLocation(WorldLocation(0, -8949.95f, -132.493f, 83.5312f, 0.0f), 12);
-        player->SaveToDB();
+        // Legacy/RNDBOT path, unchanged.
+        if (race == RACE_GOBLIN)
+        {
+            player->SetLocationMapId(1);
+            player->Relocate(-618.518f, -4251.67f, 38.718f, 0.0f);
+            player->SetHomebindToLocation(WorldLocation(1, -618.518f, -4251.67f, 38.718f, 0.0f), 14);
+            player->SaveToDB();
+        }
+
+        if (race == RACE_HIGH_ELF)
+        {
+            player->SetLocationMapId(0);
+            player->Relocate(-8949.95f, -132.493f, 83.5312f, 0.0f);
+            player->SetHomebindToLocation(WorldLocation(0, -8949.95f, -132.493f, 83.5312f, 0.0f), 12);
+            player->SaveToDB();
+        }
     }
 
     sLog.outDebug( "Random bot created for account %d - name: \"%s\"; race: %u; class: %u",
             accountId, name.c_str(), race, cls);
+
+    if (createdOut)
+        *createdOut = player;
 
     return true;
 }
@@ -480,6 +734,15 @@ void RandomPlayerbotFactory::EnsureNamesInitialized()
 {
     if (namesInitialized)
         return;
+
+    // A population mode uses the strict pool for every bot name, so a
+    // manual or legacy creation can never take a reserved TESTBOT name.
+    if (sPlayerbotAIConfig.population.ModeConfigured())
+    {
+        LoadTestbotNamesLocked();
+        namesInitialized = true;
+        return;
+    }
 
     sLog.outString("Initializing random bot names...");
 
@@ -545,8 +808,242 @@ void RandomPlayerbotFactory::EnsureNamesInitialized()
     namesInitialized = true;
 }
 
+namespace
+{
+typedef std::map<std::pair<uint8, uint8>, uint32> ClassRaceCounts;
+
+// Weighted class/race deficit fill, moved out of CreateRandomBots without
+// changing it so the TESTBOT population is filled with the same
+// distribution and the same DEFICIT FILL log lines.
+void ComputeClassRaceDeficits(uint32 const targetPool, ClassRaceCounts& currentCounts,
+    uint32 const currentTotal, size_t const accountCount, ClassRaceCounts& deficitRemaining)
+{
+    ClassRaceCounts targetCounts;
+
+    struct TargetRemainder
+    {
+        std::pair<uint8, uint8> key;
+        uint64 remainder;
+    };
+
+    std::vector<TargetRemainder> remainders;
+    uint64 totalWeight = 0;
+
+    for (uint32 cls = 1; cls < MAX_CLASSES; ++cls)
+    {
+        for (uint32 race = 1; race < MAX_RACES; ++race)
+        {
+            int32 weight =
+                sPlayerbotAIConfig.classRaceProbability[cls][race];
+
+            if (weight > 0)
+                totalWeight += static_cast<uint32>(weight);
+        }
+    }
+
+    if (!totalWeight)
+    {
+        sLog.outError(
+            "DEFICIT FILL: class/race weight total is zero; "
+            "no random bots will be created.");
+    }
+    else
+    {
+        uint32 assigned = 0;
+
+        for (uint32 cls = 1; cls < MAX_CLASSES; ++cls)
+        {
+            for (uint32 race = 1; race < MAX_RACES; ++race)
+            {
+                int32 weight =
+                    sPlayerbotAIConfig.classRaceProbability[cls][race];
+
+                if (weight <= 0)
+                    continue;
+
+                uint64 numerator =
+                    static_cast<uint64>(targetPool) *
+                    static_cast<uint32>(weight);
+
+                uint32 base =
+                    static_cast<uint32>(numerator / totalWeight);
+
+                uint64 remainder =
+                    numerator % totalWeight;
+
+                std::pair<uint8, uint8> key(
+                    static_cast<uint8>(cls),
+                    static_cast<uint8>(race));
+
+                targetCounts[key] = base;
+                assigned += base;
+
+                remainders.push_back({key, remainder});
+            }
+        }
+
+        // Largest-remainder allocation so every target cell together
+        // sums to exactly the available character capacity.
+        std::sort(
+            remainders.begin(),
+            remainders.end(),
+            [](TargetRemainder const& a,
+               TargetRemainder const& b)
+            {
+                if (a.remainder != b.remainder)
+                    return a.remainder > b.remainder;
+
+                // Deterministic tie-break: race, then class.
+                if (a.key.second != b.key.second)
+                    return a.key.second < b.key.second;
+
+                return a.key.first < b.key.first;
+            });
+
+        uint32 leftover =
+            targetPool > assigned ?
+            targetPool - assigned : 0;
+
+        for (uint32 i = 0;
+             i < leftover && i < remainders.size();
+             ++i)
+        {
+            ++targetCounts[remainders[i].key];
+        }
+
+        uint32 deficitTotal = 0;
+        uint32 excessTotal = 0;
+
+        for (auto const& target : targetCounts)
+        {
+            uint32 current =
+                currentCounts[target.first];
+
+            if (current < target.second)
+            {
+                uint32 deficit =
+                    target.second - current;
+
+                deficitRemaining[target.first] = deficit;
+                deficitTotal += deficit;
+            }
+        }
+
+        for (auto const& current : currentCounts)
+        {
+            uint32 target =
+                targetCounts[current.first];
+
+            if (current.second > target)
+                excessTotal += current.second - target;
+        }
+
+        uint32 freeSlots =
+            targetPool > currentTotal ?
+            targetPool - currentTotal : 0;
+
+        sLog.outString(
+            "DEFICIT FILL: accounts=%zu pool=%u current=%u "
+            "free_slots=%u deficits=%u unavoidable_excess=%u "
+            "weight_total=%llu",
+            accountCount,
+            targetPool,
+            currentTotal,
+            freeSlots,
+            deficitTotal,
+            excessTotal,
+            static_cast<unsigned long long>(totalWeight));
+
+        for (auto const& deficit : deficitRemaining)
+        {
+            uint32 cls = deficit.first.first;
+            uint32 race = deficit.first.second;
+            uint32 current =
+                currentCounts[deficit.first];
+            uint32 target =
+                targetCounts[deficit.first];
+
+            sLog.outString(
+                "DEFICIT FILL NEED: class=%u race=%u "
+                "current=%u target=%u create=%u",
+                cls,
+                race,
+                current,
+                target,
+                deficit.second);
+        }
+    }
+}
+
+// Creates up to maxAllowed characters on one account from the deficit
+// cells. Moved out of CreateRandomBots unchanged; `made` collects the new
+// Player objects when the caller saves them itself (TESTBOT).
+uint32 CreateFromDeficits(RandomPlayerbotFactory& factory, uint32 const maxAllowed,
+    ClassRaceCounts& deficitRemaining, BarGoLink* bar, std::vector<Player*>* made)
+{
+    uint32 created = 0;
+
+    while (!deficitRemaining.empty() &&
+           created < maxAllowed)
+    {
+        std::vector<std::pair<uint8, uint8>> keys;
+        keys.reserve(deficitRemaining.size());
+
+        for (auto const& entry : deficitRemaining)
+            keys.push_back(entry.first);
+
+        std::random_device rnd;
+        std::mt19937 rng(rnd());
+        std::shuffle(keys.begin(), keys.end(), rng);
+
+        bool madeProgress = false;
+
+        for (auto const& key : keys)
+        {
+            if (created >= maxAllowed)
+                break;
+
+            if (deficitRemaining.find(key) ==
+                deficitRemaining.end())
+                continue;
+
+            uint8 cls = key.first;
+            uint8 race = key.second;
+
+            Player* player = nullptr;
+            if (factory.CreateRandomBot(cls, race, made ? &player : nullptr))
+            {
+                ++created;
+                if (bar)
+                    bar->step();
+                madeProgress = true;
+                if (made && player)
+                    made->push_back(player);
+
+                auto itr =
+                    deficitRemaining.find(key);
+
+                if (itr != deficitRemaining.end())
+                {
+                    if (--itr->second == 0)
+                        deficitRemaining.erase(itr);
+                }
+            }
+        }
+
+        // Do not spin forever if every remaining combination fails.
+        if (!madeProgress)
+            break;
+    }
+
+    return created;
+}
+}
+
 void RandomPlayerbotFactory::CreateRandomBots()
 {
+    const std::string accountPrefix = sPlayerbotAIConfig.BotCreateAccountPrefix();
+    sPlayerbotAIConfig.LoadPopulationAccounts();
     EnsureNamesInitialized();
     LoadCharSectionsDbc(sWorld.GetDataPath());
 
@@ -568,18 +1065,23 @@ void RandomPlayerbotFactory::CreateRandomBots()
 
     }
 
-    if (sPlayerbotAIConfig.deleteRandomBotAccounts || delAccs)
+    if (sPlayerbotAIConfig.PopulationIsolationEnabled() &&
+        (sPlayerbotAIConfig.deleteRandomBotAccounts || delAccs))
+    {
+        sLog.outError("PLAYERBOT_POPULATION: refusing account and character deletion while population isolation is enabled. Nothing was deleted.");
+    }
+    else if (sPlayerbotAIConfig.deleteRandomBotAccounts || delAccs)
     {
         std::list<uint32> botAccounts;
         std::list<uint32> botFriends;
 
         uint32 maxAccountNum = 0;
 
-        auto accountNrQr = LoginDatabase.PQuery("SELECT max(replace(lower(username), lower('%s'), '') + 1 - 1) maxAccountNr FROM account WHERE replace(lower(username), lower('%s'), '') != 0", sPlayerbotAIConfig.randomBotAccountPrefix.c_str(), sPlayerbotAIConfig.randomBotAccountPrefix.c_str());
+        auto accountNrQr = LoginDatabase.PQuery("SELECT max(replace(lower(username), lower('%s'), '') + 1 - 1) maxAccountNr FROM account WHERE replace(lower(username), lower('%s'), '') != 0", accountPrefix.c_str(), accountPrefix.c_str());
         
         if (!accountNrQr)
         {
-            sLog.outError("Failed to find last %s account nr.", sPlayerbotAIConfig.randomBotAccountPrefix.c_str());
+            sLog.outError("Failed to find last %s account nr.", accountPrefix.c_str());
         }
         else
         {
@@ -592,7 +1094,7 @@ void RandomPlayerbotFactory::CreateRandomBots()
 
         for (uint32 accountNumber = 0; accountNumber < maxAccountNum; ++accountNumber)
         {
-            std::ostringstream out; out << sPlayerbotAIConfig.randomBotAccountPrefix << accountNumber;
+            std::ostringstream out; out << accountPrefix << accountNumber;
             std::string accountName = out.str();
 
             auto result = LoginDatabase.PQuery("SELECT id FROM account where username = '%s'", accountName.c_str());
@@ -627,7 +1129,7 @@ void RandomPlayerbotFactory::CreateRandomBots()
             }
         }
 
-        auto results = LoginDatabase.PQuery("SELECT id FROM account where username like '%s%%'", sPlayerbotAIConfig.randomBotAccountPrefix.c_str());
+        auto results = LoginDatabase.PQuery("SELECT id FROM account where username like '%s%%'", accountPrefix.c_str());
         if (results)
         {
             BarGoLink bar(results->GetRowCount());
@@ -648,6 +1150,13 @@ void RandomPlayerbotFactory::CreateRandomBots()
                             Field* fields = result->Fetch();
                             uint32 guidlo = fields[0].GetUInt32();
                             ObjectGuid guid = ObjectGuid(HIGHGUID_PLAYER, guidlo);
+
+                            // ProtectedBotGuids: never part of a bulk delete.
+                            if (sPlayerbotAIConfig.IsProtectedBot(guidlo))
+                            {
+                                sLog.outString("Random bot delete: guid %u is in ProtectedBotGuids, kept", guidlo);
+                                continue;
+                            }
 
                             // if bot is someone's friend - don't delete it
                             if ((find(botFriends.begin(), botFriends.end(), guidlo) != botFriends.end()) && !delFriends)
@@ -675,7 +1184,38 @@ void RandomPlayerbotFactory::CreateRandomBots()
                 else
                 {
                     bar.step();
-                    sAccountMgr.DeleteAccount(accId);
+
+                    // ProtectedBotGuids: an account holding a protected
+                    // character is kept. Its other characters are deleted
+                    // one by one instead of dropping the whole account.
+                    std::list<uint32> accountChars;
+                    bool holdsProtected = false;
+                    auto chars = CharacterDatabase.PQuery("SELECT guid FROM characters WHERE account='%u'", accId);
+                    if (chars)
+                    {
+                        do
+                        {
+                            uint32 guidlo = chars->Fetch()[0].GetUInt32();
+                            if (sPlayerbotAIConfig.IsProtectedBot(guidlo))
+                                holdsProtected = true;
+                            else
+                                accountChars.push_back(guidlo);
+                        } while (chars->NextRow());
+                    }
+
+                    if (!holdsProtected)
+                    {
+                        sAccountMgr.DeleteAccount(accId);
+                    }
+                    else
+                    {
+                        sLog.outString("Random bot delete: account %u holds a ProtectedBotGuids character, account kept", accId);
+                        for (uint32 guidlo : accountChars)
+                        {
+                            sRandomPlayerbotMgr.OnPlayerLoginError(guidlo);
+                            Player::DeleteFromDB(ObjectGuid(HIGHGUID_PLAYER, guidlo), accId, false, true);
+                        }
+                    }
                 }
 
             } while (results->NextRow());
@@ -699,6 +1239,20 @@ void RandomPlayerbotFactory::CreateRandomBots()
             uint32 guid = fields[0].GetUInt32();
             uint32 accountId = fields[1].GetUInt32();
 
+            // ProtectedBotGuids: never deleted, even if flagged temporary.
+            if (sPlayerbotAIConfig.IsProtectedBot(guid))
+            {
+                sLog.outString("Temporary bot delete: guid %u is in ProtectedBotGuids, kept", guid);
+                continue;
+            }
+
+            // During isolation a temporary marker may only delete a character
+            // already classified on the create prefix. Unknown accounts,
+            // including every preserved RNDBOT account, fail closed.
+            if (sPlayerbotAIConfig.PopulationIsolationEnabled() &&
+                !sPlayerbotAIConfig.IsCreateBotAccount(accountId))
+                continue;
+
             CharacterDatabase.PExecute("DELETE FROM ai_playerbot_random_bots WHERE bot = %d", guid);
             Player::DeleteFromDB(ObjectGuid(HIGHGUID_PLAYER, guid), accountId, true, true);
 
@@ -709,32 +1263,49 @@ void RandomPlayerbotFactory::CreateRandomBots()
         } while (temporarybots->NextRow());
     }
 
-    CharacterDatabase.PExecute("DELETE FROM ai_playerbot_random_bots WHERE ai_playerbot_random_bots.event = 'temporary'");
+    if (sPlayerbotAIConfig.PopulationIsolationEnabled())
+    {
+        // Rows for a deleted create-prefix character are already removed in
+        // the loop above. This blanket delete would also drop temporary
+        // registrations of preserved characters that were kept.
+        sLog.outDetail("PLAYERBOT_POPULATION: kept temporary registrations outside the create prefix.");
+    }
+    else
+        CharacterDatabase.PExecute("DELETE FROM ai_playerbot_random_bots WHERE ai_playerbot_random_bots.event = 'temporary'");
 
     //Loop over randombot accounts that have no characters and delete them as well, to clean up after temporary bots.
-    auto temporaryAccounts = LoginDatabase.PQuery("SELECT id FROM account WHERE username like '%s%%' and id >= %u", sPlayerbotAIConfig.randomBotAccountPrefix.c_str(), sPlayerbotAIConfig.randomBotAccountCount);
-
-    if (temporaryAccounts)
+    if (sPlayerbotAIConfig.PopulationIsolationEnabled() ||
+        sPlayerbotAIConfig.population.IsPreservedPrefix(accountPrefix))
     {
-        sLog.outString("Deleting temporary empty bot accounts");
-        do
-        {
-            Field* fields = temporaryAccounts->Fetch();
-            uint32 accountId = fields[0].GetUInt32();
-            sAccountMgr.GetCharactersCount(accountId);
+        sLog.outDetail("PLAYERBOT_POPULATION: skipped empty-account cleanup for prefix '%s'.",
+            accountPrefix.c_str());
+    }
+    else
+    {
+        auto temporaryAccounts = LoginDatabase.PQuery("SELECT id FROM account WHERE username like '%s%%' and id >= %u", accountPrefix.c_str(), sPlayerbotAIConfig.randomBotAccountCount);
 
-            if (sAccountMgr.GetCharactersCount(accountId) == 0)
+        if (temporaryAccounts)
+        {
+            sLog.outString("Deleting temporary empty bot accounts");
+            do
             {
-                sAccountMgr.DeleteAccount(accountId);
-            }
-        } while (temporaryAccounts->NextRow());
+                Field* fields = temporaryAccounts->Fetch();
+                uint32 accountId = fields[0].GetUInt32();
+                sAccountMgr.GetCharactersCount(accountId);
+
+                if (sAccountMgr.GetCharactersCount(accountId) == 0)
+                {
+                    sAccountMgr.DeleteAccount(accountId);
+                }
+            } while (temporaryAccounts->NextRow());
+        }
     }
 
     if (!sPlayerbotAIConfig.randomBotAutoCreate)
     {
         for (uint32 accountNumber = 0; accountNumber < sPlayerbotAIConfig.randomBotAccountCount; ++accountNumber)
         {
-            std::ostringstream out; out << sPlayerbotAIConfig.randomBotAccountPrefix << accountNumber;
+            std::ostringstream out; out << accountPrefix << accountNumber;
             std::string accountName = out.str();
 
             auto results = LoginDatabase.PQuery("SELECT id FROM account where username = '%s'", accountName.c_str());
@@ -744,9 +1315,14 @@ void RandomPlayerbotFactory::CreateRandomBots()
             Field* fields = results->Fetch();
             uint32 accountId = fields[0].GetUInt32();
 
-            sPlayerbotAIConfig.randomBotAccounts.push_back(accountId);
+            // Isolation: only a login prefix joins the random pool. In the
+            // legacy pool every account here is a login account.
+            if (sPlayerbotAIConfig.population.MayAddAccountToPool(accountName))
+                sPlayerbotAIConfig.AddRandomBotAccount(accountId);
+            sPlayerbotAIConfig.NoteBotAccount(accountId, accountName);
         }
 
+        LogPopulationCharacters("startup");
         return;
     }
 
@@ -764,7 +1340,7 @@ void RandomPlayerbotFactory::CreateRandomBots()
     BarGoLink bar(totalAccCount);
     for (uint32 accountNumber = 0; accountNumber < sPlayerbotAIConfig.randomBotAccountCount; ++accountNumber)
     {
-        std::ostringstream out; out << sPlayerbotAIConfig.randomBotAccountPrefix << accountNumber;
+        std::ostringstream out; out << accountPrefix << accountNumber;
         std::string accountName = out.str();
         auto results = LoginDatabase.PQuery("SELECT id FROM account where username = '%s'", accountName.c_str());
         if (results)
@@ -809,7 +1385,17 @@ void RandomPlayerbotFactory::CreateRandomBots()
     }
     account_creations.clear();
 
-    //LoginDatabase.PExecute("UPDATE account SET expansion = '%u' where username like '%s%%'", 2, sPlayerbotAIConfig.randomBotAccountPrefix.c_str());
+    // AiPlayerbot.PopulationMode: the TESTBOT population has its own capped,
+    // resumable creation with reserved names. The legacy name reload and
+    // suffix generation below never run for it.
+    if (sPlayerbotAIConfig.population.ModeConfigured())
+    {
+        CreateTestbotCharacters(accountPrefix);
+        LogPopulationCharacters("startup");
+        return;
+    }
+
+    //LoginDatabase.PExecute("UPDATE account SET expansion = '%u' where username like '%s%%'", 2, accountPrefix.c_str());
 
     int totalRandomBotChars = 0;
     uint32 totalCharCount = sPlayerbotAIConfig.randomBotAccountCount
@@ -893,9 +1479,83 @@ void RandomPlayerbotFactory::CreateRandomBots()
     // Shallow copy of the fixed config so we can modify it
     std::map<std::pair<uint8, uint8>, uint32> remaining = sPlayerbotAIConfig.fixedClassRaceCounts;
 
+    // In normal probability mode, do NOT generate a new random sample on top
+    // of an already existing pool. Calculate the weighted target for the
+    // complete configured account capacity, subtract the characters that
+    // already exist, and create only positive class/race deficits.
+    std::map<std::pair<uint8, uint8>, uint32> deficitRemaining;
+
+    if (!sPlayerbotAIConfig.useFixedClassRaceCounts)
+    {
+#ifdef MANGOSBOT_TWO
+        uint32 const charsPerAccount = 10;
+#else
+        uint32 const charsPerAccount = 9;
+#endif
+
+        std::vector<uint32> configuredAccountIds;
+        std::set<uint32> configuredAccountIdSet;
+
+        for (uint32 accountNumber = 0;
+             accountNumber < sPlayerbotAIConfig.randomBotAccountCount;
+             ++accountNumber)
+        {
+            std::ostringstream accountName;
+            accountName << accountPrefix
+                        << accountNumber;
+
+            auto result = LoginDatabase.PQuery(
+                "SELECT id FROM account where username = '%s'",
+                accountName.str().c_str());
+
+            if (!result)
+                continue;
+
+            uint32 accountId = result->Fetch()[0].GetUInt32();
+
+            configuredAccountIds.push_back(accountId);
+            configuredAccountIdSet.insert(accountId);
+        }
+
+        uint32 const targetPool =
+            static_cast<uint32>(configuredAccountIds.size()) *
+            charsPerAccount;
+
+        std::map<std::pair<uint8, uint8>, uint32> currentCounts;
+
+        uint32 currentTotal = 0;
+
+        auto chars = CharacterDatabase.Query(
+            "SELECT account, race, class FROM characters");
+
+        if (chars)
+        {
+            do
+            {
+                Field* fields = chars->Fetch();
+
+                uint32 accountId = fields[0].GetUInt32();
+
+                if (configuredAccountIdSet.find(accountId) ==
+                    configuredAccountIdSet.end())
+                    continue;
+
+                uint8 race = fields[1].GetUInt8();
+                uint8 cls  = fields[2].GetUInt8();
+
+                ++currentCounts[{cls, race}];
+                ++currentTotal;
+            }
+            while (chars->NextRow());
+        }
+
+        ComputeClassRaceDeficits(targetPool, currentCounts, currentTotal,
+            configuredAccountIds.size(), deficitRemaining);
+    }
+
     for (uint32 accountNumber = 0; accountNumber < sPlayerbotAIConfig.randomBotAccountCount; ++accountNumber)
     {
-        std::ostringstream out; out << sPlayerbotAIConfig.randomBotAccountPrefix << accountNumber;
+        std::ostringstream out; out << accountPrefix << accountNumber;
         std::string accountName = out.str();
 
         auto results = LoginDatabase.PQuery("SELECT id FROM account where username = '%s'", accountName.c_str());
@@ -905,7 +1565,9 @@ void RandomPlayerbotFactory::CreateRandomBots()
         Field* fields = results->Fetch();
         uint32 accountId = fields[0].GetUInt32();
 
-        sPlayerbotAIConfig.randomBotAccounts.push_back(accountId);
+        if (sPlayerbotAIConfig.population.MayAddAccountToPool(accountName))
+            sPlayerbotAIConfig.AddRandomBotAccount(accountId);
+        sPlayerbotAIConfig.NoteBotAccount(accountId, accountName);
 
         int count = sAccountMgr.GetCharactersCount(accountId);
 #ifdef MANGOSBOT_TWO
@@ -969,30 +1631,37 @@ void RandomPlayerbotFactory::CreateRandomBots()
 	        }
 	    }
 	}
-	else
-	{
-            for (uint8 cls = CLASS_WARRIOR; cls < MAX_CLASSES - count; ++cls)
-            {
-                // skip nonexistent classes
-                if (!((1 << (cls - 1)) & CLASSMASK_ALL_PLAYABLE))
-                    continue;
-
+        else
+        {
 #ifdef MANGOSBOT_TWO
-                if (cls != 10)
+            uint32 maxAllowed = 10 - count;
 #else
-                if (cls != 10 && cls != 6)
+            uint32 maxAllowed = 9 - count;
 #endif
-                {
-                    uint8 rclss = factory.GetRandomClass();
-                    botsCreated++;
-                    factory.CreateRandomBot(rclss);
-                    bar1.step();
-                }
-            }
-	}
+
+            // Fill only cells which are still below their full-pool target.
+            // Explicit race is important: never fall back to the old
+            // CreateRandomBot(cls) race-randomising path here.
+            botsCreated += CreateFromDeficits(factory, maxAllowed, deficitRemaining, &bar1, nullptr);
+        }
 
         totalRandomBotChars += sAccountMgr.GetCharactersCount(accountId);
     }
+    if (!sPlayerbotAIConfig.useFixedClassRaceCounts &&
+        !deficitRemaining.empty())
+    {
+        uint32 unmatched = 0;
+
+        for (auto const& entry : deficitRemaining)
+            unmatched += entry.second;
+
+        sLog.outString(
+            "DEFICIT FILL: %u weighted target slot(s) remain unmatched "
+            "after using the available account capacity. This is expected "
+            "when retained characters already occupy over-target cells.",
+            unmatched);
+    }
+
     if (sPlayerbotAIConfig.useFixedClassRaceCounts && !remaining.empty())
     {
 	sLog.outError("Unable to create all requested fixed class/race bots due to account character limits.");
@@ -1024,16 +1693,26 @@ void RandomPlayerbotFactory::CreateRandomBots()
         return;
     }
 
+    std::vector<Player*> players;
+
+    for (auto pl : sObjectAccessor.GetPlayers())
+        players.push_back(pl.second);
+
+    SaveAndReleaseCreatedBots(players);
+    sLog.outString("%zu random bot accounts with %d characters available", sPlayerbotAIConfig.randomBotAccounts.size(), totalRandomBotChars);
+}
+
+void RandomPlayerbotFactory::SaveAndReleaseCreatedBots(std::vector<Player*> const& players)
+{
     std::vector<std::future<void>> bot_creations;
     // Character saves have their own futures: account get() has already
     // consumed those states. Bound startup saves just like account creation,
     // and join each batch before any player/session can be destroyed below.
     constexpr size_t maxConcurrentBotSaves = 8;
 
-    BarGoLink bar2(sObjectAccessor.GetPlayers().size());
-    for (auto pl : sObjectAccessor.GetPlayers())
+    BarGoLink bar2(players.size());
+    for (Player* player : players)
     {
-        Player* player = pl.second;
         bot_creations.push_back(std::async([player] {player->SaveToDB(); }));
         if (bot_creations.size() >= maxConcurrentBotSaves)
         {
@@ -1053,11 +1732,6 @@ void RandomPlayerbotFactory::CreateRandomBots()
     }
     bot_creations.clear();
 
-    std::vector<Player*> players;
-
-    for (auto pl : sObjectAccessor.GetPlayers())
-        players.push_back(pl.second);
-
     for (auto player : players)
     {
         // Freshly-created bots bypass HandleCharCreateOpcode, so they were never added to the
@@ -1072,9 +1746,508 @@ void RandomPlayerbotFactory::CreateRandomBots()
         delete player;
         delete session;
     }
-    sLog.outString("%zu random bot accounts with %d characters available", sPlayerbotAIConfig.randomBotAccounts.size(), totalRandomBotChars);
 }
 
+
+namespace
+{
+char const* const TestbotNameTable = "ai_playerbot_testbot_names";
+
+#ifdef MANGOSBOT_TWO
+uint32 const TestbotCharsPerAccount = 10;
+#else
+uint32 const TestbotCharsPerAccount = 9;
+#endif
+}
+
+void RandomPlayerbotFactory::LoadTestbotNamesLocked()
+{
+    freeNames.clear();
+    allNames.clear();
+    takenNameKeys.clear();
+    exhaustedNameTypes.clear();
+
+    std::unique_ptr<QueryResult> table(CharacterDatabase.PQuery(
+        "SELECT 1 FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = '%s'",
+        TestbotNameTable));
+    testbotNamesReady = table != nullptr;
+    if (!testbotNamesReady)
+        sLog.outError("TESTBOT_NAME: table %s is missing. Apply sql/characters/20261017_ai_playerbot_testbot_names.sql. No TESTBOT character will be created.",
+            TestbotNameTable);
+
+    // Every existing character name is excluded: RNDBOT, TESTBOT, players,
+    // Ravanne and Malurith alike. Case-insensitive.
+    uint32 characterNames = 0, reservedNames = 0;
+    {
+        std::unique_ptr<QueryResult> result(CharacterDatabase.Query("SELECT name FROM characters"));
+        if (result)
+        {
+            do
+            {
+                takenNameKeys.insert(BotPopulationPolicy::NameKey(result->Fetch()[0].GetCppString()));
+                ++characterNames;
+            } while (result->NextRow());
+        }
+    }
+
+    // TESTBOT_NAME_REUSE_FIX_20261105: Reserved and Created names stay
+    // excluded. An Abandoned name is offered again; if a character still
+    // uses it, the characters list above already excludes it.
+    if (testbotNamesReady)
+    {
+        std::unique_ptr<QueryResult> result(CharacterDatabase.PQuery("SELECT name, state FROM %s", TestbotNameTable));
+        if (result)
+        {
+            do
+            {
+                Field* fields = result->Fetch();
+                if (static_cast<ai::NameReservationState>(fields[1].GetUInt8()) == ai::NameReservationState::Abandoned)
+                    continue;
+                takenNameKeys.insert(BotPopulationPolicy::NameKey(fields[0].GetCppString()));
+                ++reservedNames;
+            } while (result->NextRow());
+        }
+    }
+
+    uint32 total = 0, excluded = 0, duplicates = 0, freeCount = 0;
+    std::unordered_set<std::string> seen;
+    std::unique_ptr<QueryResult> result(CharacterDatabase.Query("SELECT gender, name FROM ai_playerbot_names"));
+    if (!result)
+    {
+        sLog.outError("TESTBOT_NAME: no names found in ai_playerbot_names. No TESTBOT character will be created.");
+        testbotNamesReady = false;
+        return;
+    }
+
+    do
+    {
+        Field* fields = result->Fetch();
+        NameRaceAndGender rg = static_cast<NameRaceAndGender>(fields[0].GetUInt8());
+        std::string const bname = fields[1].GetCppString();
+        ++total;
+        if (bname.empty())
+            continue;
+
+        std::string const key = BotPopulationPolicy::NameKey(bname);
+        if (!seen.insert(key).second)
+        {
+            ++duplicates;
+            continue;
+        }
+
+        allNames[rg].push_back(bname);
+        if (takenNameKeys.count(key))
+        {
+            ++excluded;
+            continue;
+        }
+
+        freeNames[rg].push_back(bname);
+        ++freeCount;
+    } while (result->NextRow());
+
+    sLog.outString("TESTBOT_NAME pool names=%u free=%u excluded=%u duplicates=%u character_names=%u reserved_names=%u categories=%zu suffixes=0",
+        total, freeCount, excluded, duplicates, characterNames, reservedNames, freeNames.size());
+}
+
+bool RandomPlayerbotFactory::ReserveTestbotNameLocked(NameRaceAndGender raceAndGender, uint32 accountId, std::string& name)
+{
+    if (!testbotNamesReady)
+        return false;
+
+    auto it = freeNames.find(raceAndGender);
+    while (it != freeNames.end() && !it->second.empty())
+    {
+        uint32 const idx = urand(0, it->second.size() - 1);
+        std::string const candidate = it->second[idx];
+        std::swap(it->second[idx], it->second.back());
+        it->second.pop_back();
+
+        // Taken from here on, whatever happens below. Never offered twice.
+        if (!takenNameKeys.insert(BotPopulationPolicy::NameKey(candidate)).second)
+            continue;
+
+        std::string escaped = candidate;
+        CharacterDatabase.escape_string(escaped);
+
+        // A player may have taken the name since the pool was loaded. The
+        // database collation decides, so accents and case are covered too.
+        std::unique_ptr<QueryResult> exists(CharacterDatabase.PQuery(
+            "SELECT 1 FROM characters WHERE name = '%s' LIMIT 1", escaped.c_str()));
+        if (exists)
+            continue;
+
+        // TESTBOT_NAME_REUSE_FIX_20261105: an Abandoned row is taken over
+        // (primary key on name); a Reserved/Created row is left untouched.
+        // state is assigned last so the IF()s still see the old state.
+        if (!CharacterDatabase.DirectPExecute(
+                "INSERT INTO %s (name, name_type, account, guid, state, reserved_at, updated_at) "
+                "VALUES ('%s', %u, %u, 0, %u, UNIX_TIMESTAMP(), UNIX_TIMESTAMP()) "
+                "ON DUPLICATE KEY UPDATE "
+                "name_type = IF(state = %u, VALUES(name_type), name_type), "
+                "account = IF(state = %u, VALUES(account), account), "
+                "guid = IF(state = %u, VALUES(guid), guid), "
+                "reserved_at = IF(state = %u, VALUES(reserved_at), reserved_at), "
+                "updated_at = IF(state = %u, VALUES(updated_at), updated_at), "
+                "state = IF(state = %u, VALUES(state), state)",
+                TestbotNameTable, escaped.c_str(), uint32(raceAndGender), accountId,
+                uint32(ai::NameReservationState::Reserved),
+                uint32(ai::NameReservationState::Abandoned), uint32(ai::NameReservationState::Abandoned),
+                uint32(ai::NameReservationState::Abandoned), uint32(ai::NameReservationState::Abandoned),
+                uint32(ai::NameReservationState::Abandoned), uint32(ai::NameReservationState::Abandoned)))
+        {
+            sLog.outError("TESTBOT_NAME: could not reserve '%s'; it is skipped and not offered again.", candidate.c_str());
+            continue;
+        }
+
+        // TESTBOT_NAME_REUSE_FIX_20261105: only use the name if the row is now
+        // this account's reservation (a non-Abandoned row was not taken over).
+        std::unique_ptr<QueryResult> mine(CharacterDatabase.PQuery(
+            "SELECT 1 FROM %s WHERE name = '%s' AND state = %u AND account = %u AND guid = 0 LIMIT 1",
+            TestbotNameTable, escaped.c_str(), uint32(ai::NameReservationState::Reserved), accountId));
+        if (!mine)
+            continue;
+
+        name = candidate;
+        return true;
+    }
+
+    if (exhaustedNameTypes.insert(uint8(raceAndGender)).second)
+        sLog.outError("TESTBOT_NAME: no free name left for race/gender %u. No suffix names are generated.",
+            uint32(raceAndGender));
+    return false;
+}
+
+void RandomPlayerbotFactory::SetTestbotNameState(std::string const& name, uint32 accountId, uint32 guid, uint8 state)
+{
+    if (name.empty() || !testbotNamesReady)
+        return;
+
+    std::string escaped = name;
+    CharacterDatabase.escape_string(escaped);
+    if (!CharacterDatabase.DirectPExecute(
+            "UPDATE %s SET account = %u, guid = %u, state = %u, updated_at = UNIX_TIMESTAMP() WHERE name = '%s'",
+            TestbotNameTable, accountId, guid, uint32(state), escaped.c_str()))
+        sLog.outError("TESTBOT_NAME: could not set '%s' to state %u. The next start reconciles it.", name.c_str(), uint32(state));
+}
+
+bool RandomPlayerbotFactory::AbandonTestbotName(std::string const& name, uint32 accountId, uint32 guid)
+{
+    if (name.empty())
+        return false;
+
+    std::lock_guard<std::mutex> lock(nameMutex);
+    if (!testbotNamesReady)
+    {
+        std::unique_ptr<QueryResult> table(CharacterDatabase.PQuery(
+            "SELECT 1 FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = '%s'",
+            TestbotNameTable));
+        testbotNamesReady = table != nullptr;
+    }
+    if (!testbotNamesReady)
+        return false;
+
+    std::string escaped = name;
+    CharacterDatabase.escape_string(escaped);
+    // The row stays forever. An existing reservation keeps its name_type.
+    if (!CharacterDatabase.DirectPExecute(
+            "INSERT INTO %s (name, name_type, account, guid, state, reserved_at, updated_at) "
+            "VALUES ('%s', 255, %u, %u, %u, UNIX_TIMESTAMP(), UNIX_TIMESTAMP()) "
+            "ON DUPLICATE KEY UPDATE account = VALUES(account), guid = VALUES(guid), "
+            "state = VALUES(state), updated_at = UNIX_TIMESTAMP()",
+            TestbotNameTable, escaped.c_str(), accountId, guid,
+            uint32(ai::NameReservationState::Abandoned)))
+    {
+        sLog.outError("TESTBOT_NAME: could not abandon '%s'. The character is left in place.", name.c_str());
+        return false;
+    }
+
+    std::string const key = BotPopulationPolicy::NameKey(name);
+    takenNameKeys.insert(key);
+    for (auto& bucket : freeNames)
+    {
+        std::vector<std::string>& names = bucket.second;
+        for (auto it = names.begin(); it != names.end();)
+        {
+            if (BotPopulationPolicy::NameKey(*it) == key)
+                it = names.erase(it);
+            else
+                ++it;
+        }
+    }
+    return true;
+}
+
+void RandomPlayerbotFactory::ReconcileTestbotNamesLocked()
+{
+    if (!testbotNamesReady)
+        return;
+
+    struct CharacterRow { uint32 guid; uint32 account; std::string name; };
+    std::unordered_map<std::string, CharacterRow> characters;
+    {
+        std::unique_ptr<QueryResult> result(CharacterDatabase.Query("SELECT guid, account, name FROM characters"));
+        if (result)
+        {
+            do
+            {
+                Field* fields = result->Fetch();
+                CharacterRow row{ fields[0].GetUInt32(), fields[1].GetUInt32(), fields[2].GetCppString() };
+                characters[BotPopulationPolicy::NameKey(row.name)] = row;
+            } while (result->NextRow());
+        }
+    }
+
+    struct ReservationRow { std::string name; uint8 state; uint32 guid; };
+    std::unordered_map<std::string, ReservationRow> reservations;
+    {
+        std::unique_ptr<QueryResult> result(CharacterDatabase.PQuery("SELECT name, state, guid FROM %s", TestbotNameTable));
+        if (result)
+        {
+            do
+            {
+                Field* fields = result->Fetch();
+                ReservationRow row{ fields[0].GetCppString(), fields[1].GetUInt8(), fields[2].GetUInt32() };
+                reservations[BotPopulationPolicy::NameKey(row.name)] = row;
+            } while (result->NextRow());
+        }
+    }
+
+    // 1. Characters already on TESTBOT accounts (an earlier test run) get a
+    //    row, so their names are reserved too. Nothing about them changes.
+    uint32 backfilled = 0;
+    std::string values;
+    uint32 batched = 0;
+    auto flush = [&]()
+    {
+        if (!batched)
+            return;
+        CharacterDatabase.DirectPExecute(
+            "INSERT IGNORE INTO %s (name, name_type, account, guid, state, reserved_at, updated_at) VALUES %s",
+            TestbotNameTable, values.c_str());
+        values.clear();
+        batched = 0;
+    };
+    for (auto const& entry : characters)
+    {
+        CharacterRow const& row = entry.second;
+        if (reservations.count(entry.first) ||
+            sPlayerbotAIConfig.PopulationOfAccountId(row.account) != ai::BotPopulation::Testbot)
+            continue;
+
+        std::string escaped = row.name;
+        CharacterDatabase.escape_string(escaped);
+        std::ostringstream out;
+        out << (batched ? "," : "") << "('" << escaped << "',255," << row.account << "," << row.guid << ","
+            << uint32(ai::NameReservationState::Created) << ",UNIX_TIMESTAMP(),UNIX_TIMESTAMP())";
+        values += out.str();
+        ++batched;
+        ++backfilled;
+        if (batched >= 500)
+            flush();
+    }
+    flush();
+
+    // 2. Rows left by an interrupted run: confirmed if the character exists,
+    //    otherwise abandoned. A name never goes back to the pool.
+    uint32 confirmed = 0, abandoned = 0;
+    for (auto const& entry : reservations)
+    {
+        ReservationRow const& row = entry.second;
+        auto const stored = static_cast<ai::NameReservationState>(row.state);
+        if (stored == ai::NameReservationState::Abandoned)
+            continue;
+
+        auto const character = characters.find(entry.first);
+        bool const exists = character != characters.end();
+        auto const state = BotPopulationPolicy::ReconcileReservation(stored, exists);
+        uint32 const guid = exists ? character->second.guid : row.guid;
+        if (state == stored && guid == row.guid)
+            continue;
+
+        SetTestbotNameState(row.name, exists ? character->second.account : 0, guid, uint8(state));
+        if (state == ai::NameReservationState::Created)
+            ++confirmed;
+        else
+            ++abandoned;
+    }
+
+    sLog.outString("TESTBOT_NAME reconcile reservations=%zu backfilled=%u confirmed=%u abandoned=%u",
+        reservations.size(), backfilled, confirmed, abandoned);
+}
+
+void RandomPlayerbotFactory::CreateTestbotCharacters(std::string const& accountPrefix)
+{
+    BotPopulationPolicy const& population = sPlayerbotAIConfig.population;
+    if (!population.MayCreateTestbots())
+    {
+        sLog.outString("PLAYERBOT_TESTBOT_FACTORY mode=%s creates no characters.",
+            BotPopulationPolicy::ModeName(population.mode));
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(nameMutex);
+        EnsureNamesInitialized();
+        if (!testbotNamesReady)
+        {
+            sLog.outError("PLAYERBOT_TESTBOT_FACTORY stopped: the name reservation table is not available.");
+            return;
+        }
+        ReconcileTestbotNamesLocked();
+    }
+
+    // Every TESTBOT character counts, on any TESTBOT account, so a restart
+    // or a lower limit never creates past TestbotCharacterCount.
+    ClassRaceCounts currentCounts;
+    uint32 existing = 0;
+    {
+        std::unique_ptr<QueryResult> chars(CharacterDatabase.Query("SELECT account, race, class FROM characters"));
+        if (chars)
+        {
+            do
+            {
+                Field* fields = chars->Fetch();
+                if (sPlayerbotAIConfig.PopulationOfAccountId(fields[0].GetUInt32()) != ai::BotPopulation::Testbot)
+                    continue;
+                ++currentCounts[{ fields[2].GetUInt8(), fields[1].GetUInt8() }];
+                ++existing;
+            } while (chars->NextRow());
+        }
+    }
+
+    uint32 const budget = population.TestbotCreateBudget(existing);
+    sLog.outString("PLAYERBOT_TESTBOT_FACTORY start existing=%u limit=%u batch=%u budget=%u accounts=%u prefix=%s",
+        existing, population.testbotCharacterLimit, population.testbotCreateBatch, budget,
+        sPlayerbotAIConfig.randomBotAccountCount, accountPrefix.c_str());
+    if (existing > population.testbotCharacterLimit)
+        sLog.outError("PLAYERBOT_TESTBOT_FACTORY: %u TESTBOT characters exist, above TestbotCharacterCount=%u. Nothing is deleted.",
+            existing, population.testbotCharacterLimit);
+    if (sPlayerbotAIConfig.useFixedClassRaceCounts)
+        sLog.outError("PLAYERBOT_TESTBOT_FACTORY: UseFixedClassRaceCounts is ignored for TESTBOT; the weighted class/race distribution is used.");
+    if (!budget)
+        return;
+
+    ClassRaceCounts deficitRemaining;
+    ComputeClassRaceDeficits(population.testbotCharacterLimit, currentCounts, existing,
+        sPlayerbotAIConfig.randomBotAccountCount, deficitRemaining);
+
+    uint32 created = 0, accountsFilled = 0, nextProgress = 100;
+    BarGoLink bar(budget);
+    for (uint32 accountNumber = 0;
+         accountNumber < sPlayerbotAIConfig.randomBotAccountCount && created < budget && !deficitRemaining.empty();
+         ++accountNumber)
+    {
+        std::ostringstream out; out << accountPrefix << accountNumber;
+        std::string const accountName = out.str();
+
+        std::unique_ptr<QueryResult> results(LoginDatabase.PQuery("SELECT id FROM account where username = '%s'", accountName.c_str()));
+        if (!results)
+            continue;
+
+        uint32 const accountId = results->Fetch()[0].GetUInt32();
+        if (population.MayAddAccountToPool(accountName))
+            sPlayerbotAIConfig.AddRandomBotAccount(accountId);
+        sPlayerbotAIConfig.NoteBotAccount(accountId, accountName);
+
+        uint32 const count = sAccountMgr.GetCharactersCount(accountId);
+        if (count >= TestbotCharsPerAccount)
+            continue;
+
+        uint32 const maxAllowed = std::min(TestbotCharsPerAccount - count, budget - created);
+        RandomPlayerbotFactory factory(accountId);
+        std::vector<Player*> made;
+        CreateFromDeficits(factory, maxAllowed, deficitRemaining, &bar, &made);
+        if (made.empty())
+            continue;
+
+        // One account at a time: its characters are saved before the next
+        // account starts. An interruption loses at most this batch; the
+        // next start reconciles the names and fills the account again.
+        std::vector<std::pair<std::string, uint32>> names;
+        for (Player* player : made)
+            names.emplace_back(player->GetName(), player->GetGUIDLow());
+        SaveAndReleaseCreatedBots(made);
+        {
+            std::lock_guard<std::mutex> lock(nameMutex);
+            for (auto const& entry : names)
+                SetTestbotNameState(entry.first, accountId, entry.second, uint8(ai::NameReservationState::Created));
+        }
+
+        created += uint32(made.size());
+        ++accountsFilled;
+        sLog.outDetail("PLAYERBOT_TESTBOT_FACTORY account=%s created=%zu", accountName.c_str(), made.size());
+        if (created >= nextProgress || created >= budget)
+        {
+            sLog.outString("PLAYERBOT_TESTBOT_FACTORY progress created=%u budget=%u total=%u limit=%u last_account=%s",
+                created, budget, existing + created, population.testbotCharacterLimit, accountName.c_str());
+            nextProgress = (created / 100 + 1) * 100;
+        }
+    }
+
+    sLog.outString("PLAYERBOT_TESTBOT_FACTORY done created=%u accounts_filled=%u total=%u limit=%u",
+        created, accountsFilled, existing + created, population.testbotCharacterLimit);
+    if (created < budget)
+        sLog.outError("PLAYERBOT_TESTBOT_FACTORY: %u of %u planned characters were not created (accounts full, class/race cells met or names exhausted).",
+            budget - created, budget);
+}
+
+void RandomPlayerbotFactory::LogPopulationCharacters(char const* phase)
+{
+    BotPopulationPolicy const& population = sPlayerbotAIConfig.population;
+    if (!population.ModeConfigured())
+        return;
+
+    uint32 rndbotAccounts = 0, rndbotChars = 0, testbotAccounts = 0, testbotChars = 0, testbotLevel1 = 0, testbotMaxLevel = 0;
+    std::unique_ptr<QueryResult> result(CharacterDatabase.Query(
+        "SELECT account, COUNT(*), SUM(CASE WHEN level = 1 THEN 1 ELSE 0 END), MAX(level) FROM characters GROUP BY account"));
+    if (result)
+    {
+        do
+        {
+            Field* fields = result->Fetch();
+            uint32 const chars = fields[1].GetUInt32();
+            switch (sPlayerbotAIConfig.PopulationOfAccountId(fields[0].GetUInt32()))
+            {
+                case ai::BotPopulation::Rndbot:
+                    ++rndbotAccounts;
+                    rndbotChars += chars;
+                    break;
+                case ai::BotPopulation::Testbot:
+                    ++testbotAccounts;
+                    testbotChars += chars;
+                    testbotLevel1 += fields[2].GetUInt32();
+                    testbotMaxLevel = std::max(testbotMaxLevel, fields[3].GetUInt32());
+                    break;
+                default:
+                    break;
+            }
+        } while (result->NextRow());
+    }
+
+    sLog.outString("PLAYERBOT_POPULATION_CHARACTERS phase=%s mode=%s rndbot_accounts=%u rndbot_characters=%u testbot_accounts=%u testbot_characters=%u testbot_level1=%u testbot_max_level=%u testbot_limit=%u",
+        phase, BotPopulationPolicy::ModeName(population.mode), rndbotAccounts, rndbotChars,
+        testbotAccounts, testbotChars, testbotLevel1, testbotMaxLevel, population.testbotCharacterLimit);
+
+    // ProtectedBotGuids (Ravanne 970, Malurith 2190 on this server): show
+    // that they exist and where they live. Nothing here changes them.
+    for (uint32 guid : sPlayerbotAIConfig.protectedBotGuids)
+    {
+        std::unique_ptr<QueryResult> row(CharacterDatabase.PQuery(
+            "SELECT name, account, level FROM characters WHERE guid = %u", guid));
+        if (!row)
+        {
+            sLog.outError("PLAYERBOT_POPULATION_PROTECTED guid=%u missing", guid);
+            continue;
+        }
+        Field* fields = row->Fetch();
+        ai::BotPopulation const owner = sPlayerbotAIConfig.PopulationOfAccountId(fields[1].GetUInt32());
+        sLog.outString("PLAYERBOT_POPULATION_PROTECTED guid=%u name=%s account=%u population=%s level=%u pinned=%u",
+            guid, fields[0].GetCppString().c_str(), fields[1].GetUInt32(),
+            BotPopulationPolicy::PopulationName(owner), fields[2].GetUInt32(),
+            population.IsPinnedGuid(guid) ? 1u : 0u);
+    }
+}
 
 void RandomPlayerbotFactory::CreateRandomGuilds()
 {

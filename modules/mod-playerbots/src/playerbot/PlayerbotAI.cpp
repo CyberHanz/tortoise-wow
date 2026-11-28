@@ -1,8 +1,15 @@
 #include "PlayerbotMgr.h"
 #include "ahbot/AhBot.h"
 #include "playerbot/playerbot.h"
+#include "playerbot/strategy/values/DeadValues.h"
+#include "playerbot/ResurrectionSickness.h" // RESURRECTION_SICKNESS_WAIT_20261121
+#include "playerbot/DisableProfessions.h" // DISABLE_PROFESSIONS_20261104
 #include "playerbot/AiContextAugment.h"
 #include "playerbot/PerformanceMonitor.h"
+#include "playerbot/PartySearchDiag.h"
+#include "playerbot/DeeprunTransitionDiag.h" // TEMP DRT-DIAG
+#include "playerbot/DeeprunRequestDiag.h" // DRT_REQ_DIAG_20261127 (TEMP)
+#include "playerbot/StartQuestDryRun.h" // TEMP START_QUEST_DRY_20261023
 #include <stdarg.h>
 #include <iomanip>
 
@@ -14,15 +21,22 @@
 #include "Maps/CellImpl.h"
 #include "strategy/values/LastMovementValue.h"
 #include "strategy/actions/LogLevelAction.h"
+#include "strategy/actions/DebugAction.h" // STUCK_ARMORY_DIAG_20261122
 #include "strategy/actions/PlayerbotChatAI.h"
 #include "strategy/actions/EmoteAction.h"
+#include "strategy/actions/ReleaseSpiritAction.h"
 #include "strategy/values/LastSpellCastValue.h"
 #include "LootObjectStack.h"
+#include "strategy/actions/LootAction.h"
+#include "GoLootLockDiag.h"
 #include "LootSkinRetention.h"
 #include "playerbot/PlayerbotAIConfig.h"
 #include "PlayerbotAI.h"
 #include "PlayerbotChatRegistry.h"
+#include "PlayerbotGuildConversation.h"
+#include "PlayerbotInteractionWake.h"
 #include "BotDiagnostics.h"
+#include "playerbot/BotChatBudget.h"
 #include "playerbot/PlayerbotFactory.h"
 #include "PlayerbotSecurity.h"
 #include "Group/Group.h"
@@ -33,11 +47,18 @@
 #include "PlayerbotMemoryStore.h"
 #include <cstdlib>
 #include "strategy/values/PositionValue.h"
+#include "strategy/values/ItemUsageValue.h"
 #include "playerbot/ServerFacade.h"
 #include "playerbot/TravelMgr.h"
+#include "playerbot/DuelWatchdog.h"
+#include "playerbot/QuestLevelingDiag.h"
 #include "Movement/spline/MoveSplineInitArgs.h"
+#include "MoveSpline.h" // LAVA_RING_FIX_20261028: movespline->Finalized()
+#include "playerbot/LavaRingFixBot.h" // LAVA_RING_FIX_20261028
 #include "Maps/InstanceData.h"
 #include "ChatHelper.h"
+#include "ComeToSpeakerCommand.h"
+#include "ComeToSpeakerState.h"
 #include "strategy/values/BudgetValues.h"
 #include "SocialMgr.h"
 #include "PlayerbotTextMgr.h"
@@ -47,10 +68,19 @@
 #include "strategy/values/AttackersValue.h"
 #include "Transports/Transport.h"
 #include "Guild/GuildMgr.h"
+
+// TEMP ELEV_LEG_DIAG (2026-10-04): log only, defined in strategy/actions/MovementActions.cpp.
+void ElevLegDiagEvent(PlayerbotAI* botAi, Player* bot, LastMovement& lastMove, char const* site, char const* ev, char const* detail = "");
+void ElevLegDiagState(PlayerbotAI* botAi, Player* bot, char const* site);
+void ObserveDeeprunExitWindow(PlayerbotAI* ai); // TEMP DRT_EXIT_DIAG
 #include "Chat/ChannelMgr.h"
 #include "PlayerbotLLMInterface.h"
 
 #include <boost/algorithm/string.hpp>
+#include <map>   // WARLOCK_PET_AUTOCAST_FIX_20261120
+#include <mutex>
+#include <tuple>
+#include <vector>
 
 #ifdef MANGOSBOT_TWO
 #include "Entities/Vehicle.h"
@@ -61,6 +91,7 @@
 #endif
 #include "AI/ScriptDevAI/ScriptDevAIMgr.h"
 #include "strategy/values/GuildValues.h"
+#include "TestbotLevelingWiring.h" // TESTBOT_LEVELING_V1_20261031
 
 using namespace ai;
 
@@ -87,19 +118,27 @@ void PacketHandlingHelper::AddHandler(uint16 opcode, std::string handler, bool s
     delay[opcode] = shouldDelay;
 }
 
-void PacketHandlingHelper::Handle(ExternalEventHelper &helper)
+void PacketHandlingHelper::Handle(ExternalEventHelper &helper, ObjectGuid diagnosticActor)
 {
     if (!m_botPacketMutex.try_lock()) //Packets do not have to be handled now. Handle them later.
         return;
 
     // queue holds unique_ptr<WorldPacket> due to Penqle's move-only WorldPacket.
     std::stack<std::unique_ptr<WorldPacket>> delayed;
+    std::vector<std::pair<bool, std::unique_ptr<WorldPacket>>> tracedPackets;
 
     while (!queue.empty())
     {
-        if (!helper.HandlePacket(handlers, *queue.top()))
+        bool const traceDelivery = diagnosticActor && queue.top()->GetOpcode() == SMSG_LOOT_RESPONSE &&
+            GoLootLockDiag::PacketTarget(*queue.top());
+        bool delivered = false;
+        if (!helper.HandlePacket(handlers, *queue.top(), nullptr, traceDelivery ? &delivered : nullptr))
+        {
             if (delay[queue.top()->GetOpcode()])
                 delayed.push(std::move(queue.top()));
+        }
+        else if (traceDelivery)
+            tracedPackets.emplace_back(delivered, std::move(queue.top()));
 
         queue.pop();
     }
@@ -107,20 +146,231 @@ void PacketHandlingHelper::Handle(ExternalEventHelper &helper)
     queue = std::move(delayed);
 
     m_botPacketMutex.unlock();
+
+    for (auto const& [delivered, packet] : tracedPackets)
+        GoLootLockDiag::Packet(delivered ? "queue_delivered" : "queue_no_trigger", diagnosticActor, *packet);
 }
 
-void PacketHandlingHelper::AddPacket(const WorldPacket& packet)
+void PacketHandlingHelper::AddPacket(const WorldPacket& packet, ObjectGuid diagnosticActor)
 {
     if (packet.empty() && packet.GetOpcode() != MSG_RAID_READY_CHECK)
         return;
 
     m_botPacketMutex.lock(); //We are going to add packets. Stop any new handling and add them.
 
-	if (handlers.find(packet.GetOpcode()) != handlers.end())
-        queue.push(std::make_unique<WorldPacket>(packet));
+    if (handlers.find(packet.GetOpcode()) != handlers.end())
+    {
+        if (packet.GetOpcode() == SMSG_LOOT_RESPONSE && packet.ShouldFinishConsumableLoot())
+            consumableLootResponse = std::make_unique<WorldPacket>(packet);
+        else
+            queue.push(std::make_unique<WorldPacket>(packet));
+    }
 
     m_botPacketMutex.unlock();
+
+    if (diagnosticActor)
+        GoLootLockDiag::Packet("queue_added", diagnosticActor, packet);
 }
+
+std::unique_ptr<WorldPacket> PacketHandlingHelper::TakeConsumableLootResponse()
+{
+    std::lock_guard<std::mutex> guard(m_botPacketMutex);
+    return std::move(consumableLootResponse);
+}
+
+void PlayerbotAI::FinishConsumableLootResponse()
+{
+    // CONSUMABLE_GO_LIFECYCLE_FIX_20261116: run on Player::Update, after
+    // native registration, outside the strategy action queue.
+    if (IsRealPlayer() || !bot->GetLootGuid().IsGameObject())
+        return;
+
+    auto packet = botOutgoingPacketHandlers.TakeConsumableLootResponse();
+    if (!packet)
+        return;
+
+    GoLootLockDiag::Packet("queue_delivered_owner", bot->GetObjectGuid(), *packet);
+    Event event("loot response", *packet);
+    StoreLootAction(this).Execute(event);
+}
+
+#ifdef MANGOSBOT_ZERO
+// WARLOCK_PET_AUTOCAST_FIX_20261120 (phase 1)
+//
+// Bot warlock imps kept the native ACT_DISABLED default for Firebolt, so an
+// imp (melee disabled in PetAI) stood idle. Defaults for automatically
+// managed imp abilities:
+//   Firebolt, Blood Pact      -> autocast on
+//   Fire Shield, Phase Shift  -> autocast off
+// Other spells (other demons, unknown Turtle abilities) are left untouched.
+//
+// Trigger: SMSG_PET_SPELLS, which the core sends after every spellbook
+// change (summon, DB load, LearnSpell/grimoire, untrain, unsummon). The
+// packet hook only raises a flag; this function runs on the owner thread
+// and re-reads the live pet. It sends no packet, so it cannot feed its own
+// trigger, and it only touches spells whose state differs (idempotent).
+//
+// Explicit choices ("pet autocast <spell>") are recorded per owner, pet
+// number and spell chain and always win over the defaults, also after a
+// rank upgrade or resummon. The record lives for the server's uptime.
+namespace
+{
+    enum class WarlockPetAutocastDefault : uint8 { NONE, ON, OFF };
+
+    struct WarlockPetPolicyChain
+    {
+        uint32 firstRank;
+        WarlockPetAutocastDefault def;
+        uint32 ranks[8];
+    };
+
+    // Vanilla 1.12 rank ids. Used directly, and as a fallback when SpellMgr
+    // has no chain node for a rank; SpellMgr chains are still consulted so
+    // a custom rank in a known chain is classified too.
+    WarlockPetPolicyChain const warlockImpPolicy[] =
+    {
+        { 3110, WarlockPetAutocastDefault::ON,  { 3110, 7799, 7800, 7801, 7802, 11762, 11763, 0 } }, // Firebolt
+        { 6307, WarlockPetAutocastDefault::ON,  { 6307, 7804, 7805, 11766, 11767, 0, 0, 0 } },       // Blood Pact
+        { 2947, WarlockPetAutocastDefault::OFF, { 2947, 8316, 8317, 11770, 11771, 0, 0, 0 } },       // Fire Shield
+        { 4511, WarlockPetAutocastDefault::OFF, { 4511, 0, 0, 0, 0, 0, 0, 0 } },                     // Phase Shift
+    };
+
+    WarlockPetPolicyChain const* FindImpPolicyByRank(uint32 spellId)
+    {
+        if (!spellId)
+            return nullptr;
+
+        for (WarlockPetPolicyChain const& chain : warlockImpPolicy)
+            for (uint32 rank : chain.ranks)
+                if (rank && rank == spellId)
+                    return &chain;
+
+        return nullptr;
+    }
+
+    WarlockPetPolicyChain const* FindImpPolicy(uint32 spellId)
+    {
+        if (WarlockPetPolicyChain const* chain = FindImpPolicyByRank(spellId))
+            return chain;
+
+        uint32 const first = sSpellMgr.GetFirstSpellInChain(spellId);
+        return first != spellId ? FindImpPolicyByRank(first) : nullptr;
+    }
+
+    // Key for explicit choices: policy chain if known, else the SpellMgr chain.
+    uint32 WarlockPetChainKey(uint32 spellId)
+    {
+        if (WarlockPetPolicyChain const* chain = FindImpPolicy(spellId))
+            return chain->firstRank;
+
+        return sSpellMgr.GetFirstSpellInChain(spellId);
+    }
+
+    // Different bots run on different map threads; every access is guarded.
+    // Only explicit commands add entries, so the map stays tiny.
+    std::mutex warlockPetOverrideMutex;
+    std::map<std::tuple<uint32, uint32, uint32>, bool> warlockPetOverrides;
+
+    bool FindWarlockPetOverride(uint32 ownerLow, uint32 petNumber, uint32 chainKey, bool& enabled)
+    {
+        std::lock_guard<std::mutex> guard(warlockPetOverrideMutex);
+        auto itr = warlockPetOverrides.find(std::make_tuple(ownerLow, petNumber, chainKey));
+        if (itr == warlockPetOverrides.end())
+            return false;
+
+        enabled = itr->second;
+        return true;
+    }
+
+    bool IsPetSpellAutocastActive(Pet const* pet, uint32 spellId)
+    {
+        for (uint32 autoSpell : pet->m_autospells)
+            if (autoSpell == spellId)
+                return true;
+
+        return false;
+    }
+
+    // Only a warlock's own permanent summoned pet; never hunter pets,
+    // charmed units, guardians or temporary summons.
+    bool IsManagedWarlockPet(Player* owner, Pet* pet)
+    {
+        return owner && pet && owner->getClass() == CLASS_WARLOCK &&
+            pet->IsInWorld() && pet->getPetType() == SUMMON_PET &&
+            pet->GetOwnerGuid() == owner->GetObjectGuid() &&
+            pet->IsPermanentPetFor(owner) && pet->GetCharmInfo();
+    }
+}
+
+void PlayerbotAI::NoteExplicitWarlockPetAutocast(Player* owner, Pet* pet, uint32 spellId, bool enabled)
+{
+    if (!spellId || !IsManagedWarlockPet(owner, pet))
+        return;
+
+    uint32 const petNumber = pet->GetCharmInfo()->GetPetNumber();
+    if (!petNumber)
+        return;
+
+    std::lock_guard<std::mutex> guard(warlockPetOverrideMutex);
+    warlockPetOverrides[std::make_tuple(owner->GetGUIDLow(), petNumber, WarlockPetChainKey(spellId))] = enabled;
+}
+
+void PlayerbotAI::ProcessWarlockPetAutocast()
+{
+    warlockPetSpellsDirty.store(false, std::memory_order_release);
+
+    // Real players (including a real client on a bot character) keep the
+    // native behaviour. Every AI-driven bot is included, with or without a
+    // (real) master.
+    if (!bot || !bot->IsInWorld() || IsRealPlayer())
+        return;
+
+    Pet* pet = bot->GetPet();
+    if (!IsManagedWarlockPet(bot, pet))
+        return;
+
+    CreatureInfo const* info = pet->GetCreatureInfo();
+    if (!info || info->Family != CREATURE_FAMILY_IMP)
+        return;
+
+    CharmInfo* charmInfo = pet->GetCharmInfo();
+    uint32 const petNumber = charmInfo->GetPetNumber();
+    uint32 const ownerLow = bot->GetGUIDLow();
+
+    // Collect first: ToggleAutocast changes entries of m_petSpells.
+    std::vector<std::pair<uint32, bool>> changes;
+    for (auto const& itr : pet->m_petSpells)
+    {
+        uint32 const spellId = itr.first;
+        if (itr.second.state == PETSPELL_REMOVED || Spells::IsPassiveSpell(spellId))
+            continue;
+
+        WarlockPetPolicyChain const* chain = FindImpPolicy(spellId);
+        if (!chain || chain->def == WarlockPetAutocastDefault::NONE)
+            continue;
+
+        bool desired = chain->def == WarlockPetAutocastDefault::ON;
+        bool overridden = false;
+        if (petNumber && FindWarlockPetOverride(ownerLow, petNumber, chain->firstRank, overridden))
+            desired = overridden;
+
+        if (IsPetSpellAutocastActive(pet, spellId) != desired)
+            changes.emplace_back(spellId, desired);
+    }
+
+    for (auto const& change : changes)
+    {
+        // Same pair of calls as the native CMSG_PET_SPELL_AUTOCAST handler:
+        // spellbook state (saved to pet_spell) and the action bar entry.
+        pet->ToggleAutocast(change.first, change.second);
+        charmInfo->SetSpellAutocast(change.first, change.second);
+    }
+
+    if (!changes.empty())
+        sLog.outDetail("WARLOCK_PET_AUTOCAST_FIX_20261120: %s pet %u (#%u) autocast changes: %u",
+            bot->GetName(), pet->GetEntry(), petNumber, uint32(changes.size()));
+}
+#endif
 
 PlayerbotAI::PlayerbotAI() : PlayerbotAIBase(), bot(NULL), aiObjectContext(NULL),
     currentEngine(NULL), chatHelper(this), chatFilter(this), accountId(0), security(NULL), master(NULL), currentState(BotState::BOT_STATE_NON_COMBAT), faceTargetUpdateDelay(0), jumpTime(0), fallAfterJump(false)
@@ -303,10 +553,10 @@ PlayerbotAI::~PlayerbotAI()
     {
         ParkAbandonedChatReplyFuture(std::move(pendingChatReplyFuture));
         chatReplyInFlight.store(false, std::memory_order_release);
-        playerDirectedChatReplyInFlight.store(false, std::memory_order_release);
+        PlayerbotInteractionWake::SetFlight(this, false);
     }
     else
-        playerDirectedChatReplyInFlight.store(false, std::memory_order_release);
+        PlayerbotInteractionWake::SetFlight(this, false);
 
     // Unregister first, before any other teardown below -- covers every
     // deletion path uniformly (RemoveBotAI() in HostHooks.cpp, and
@@ -314,7 +564,12 @@ PlayerbotAI::~PlayerbotAI()
     // RemoveBotAI()). bot is still fully valid here in every existing
     // deletion path. See PlayerbotChatRegistry.h.
     if (bot)
+    {
+        // The future-gear selection is process memory only. The next login builds it from the bags.
+        ItemUsageValue::ClearFutureGearCache(bot->GetGUIDLow());
+        ai::botdiag::PartyStallRelease(bot->GetGUIDLow());
         PlayerbotChatRegistry::UnregisterBot(bot->GetObjectGuid());
+    }
 
     for (uint8 i = 0 ; i < (uint8)BotState::BOT_STATE_ALL; i++)
     {
@@ -326,6 +581,69 @@ PlayerbotAI::~PlayerbotAI()
         delete aiObjectContext;
 }
 
+void PlayerbotAI::CopyPartyStallView(ai::botdiag::PartyStallView& out)
+{
+    out = ai::botdiag::PartyStallView();
+    if (!bot)
+        return;
+
+    out.state = static_cast<uint8>(currentState);
+    out.delayMs = GetAIInternalUpdateDelay();
+    out.waiting = isWaiting ? 1 : 0;
+    out.allowCached = allowActive[ALL_ACTIVITY] ? 1 : 0;
+    out.unitCombat = bot->IsInCombat() ? 1 : 0;
+    out.masterLow = masterGuid.GetCounter();
+    out.mapId = bot->GetMapId();
+    out.instanceId = bot->GetInstanceId();
+
+    if (Group* group = bot->GetGroup())
+        out.leaderLow = group->GetLeaderGuid().GetCounter();
+    if (MotionMaster* motion = bot->GetMotionMaster())
+        out.motion = static_cast<uint32>(motion->GetCurrentMovementGeneratorType());
+
+    bool const continent = bot->GetMap() && bot->GetMap()->IsContinent();
+    bool const autonomous = bot->IsInCombat() || bot->InBattleGround() || bot->InBattleGroundQueue()
+        || bot->IsTaxiFlying() || bot->GetTransport();
+    out.realMaster = HasRealPlayerMaster() ? 1 : 0;
+    out.foregroundLikely = (!continent || autonomous || out.realMaster) ? 1 : 0;
+
+    static std::string const waitForAttack("wait for attack");
+    out.waitForAttack = HasStrategy(waitForAttack, BotState::BOT_STATE_COMBAT) ? 1 : 0;
+
+    Spell* generic = bot->GetCurrentSpell(CURRENT_GENERIC_SPELL);
+    Spell* channeled = bot->GetCurrentSpell(CURRENT_CHANNELED_SPELL);
+    if ((generic && generic->getState() == SPELL_STATE_CASTING) ||
+        (channeled && channeled->getState() == SPELL_STATE_CASTING))
+        out.casting = 1;
+    if (bot->HasUnitState(UNIT_STAT_MELEE_ATTACKING) || bot->GetCurrentSpell(CURRENT_AUTOREPEAT_SPELL))
+        out.engaging = 1;
+    out.x = bot->GetPositionX();
+    out.y = bot->GetPositionY();
+    out.z = bot->GetPositionZ();
+    out.attackTimer = bot->GetAttackTimer(BASE_ATTACK);
+
+    if (!reactionEngine)
+        return;
+    Reaction const* reaction = reactionEngine->GetReaction();
+    if (!reaction)
+        return;
+    out.reactLeftMs = reaction->GetDuration();
+    Action* action = reaction->GetAction();
+    if (!action)
+        return;
+    std::string name = action->getName();
+    size_t n = name.size();
+    if (n > 47)
+        n = 47;
+    for (size_t i = 0; i < n; ++i)
+    {
+        char c = name[i];
+        if (c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == '=')
+            c = '_';
+        out.react[i] = c;
+    }
+    out.react[n] = '\0';
+}
 
 bool PlayerbotAI::HasRealPlayerMaster()
 {
@@ -439,18 +757,111 @@ void PlayerbotAI::CleanupExpiredValuesIfDue()
     lastValueCacheCleanupMs = now;
 }
 
+// GROUP_TRAVEL_SHARE_20261127 (GroupTravelShare.h): a group leader publishes
+// its own active travel target so a follower on another map can copy it.
+// Runs in the leader's own update, at most once per second (kCheckMs): one
+// short lock for the generation, a second only to publish or withdraw.
+static void UpdateGroupTravelShare(PlayerbotAI* ai, Player* bot)
+{
+    ai::group_travel_share::PublishState& state = ai->GetGroupTravelShareState();
+    uint32 const nowMs = WorldTimer::getMSTime();
+    if (int32(nowMs - state.nextCheckMs) < 0)
+        return;
+    state.nextCheckMs = nowMs + ai::group_travel_share::kCheckMs;
+
+    uint64 const ownGuid = bot->GetObjectGuid().GetRawValue();
+
+    // GROUP_TRAVEL_SHARE_TS_20261127: read before the target, so pointers a
+    // TravelMgr::Clear deletes in between are refused by Publish.
+    uint64 const generation = ai::group_travel_share::CurrentGeneration();
+
+    Group* group = bot->GetGroup();
+    TravelTarget* target = nullptr;
+    if (group && group->IsLeader(bot->GetObjectGuid()) && !bot->InBattleGround() && bot->IsInWorld() &&
+        !bot->IsBeingTeleported() && ai->GetAiObjectContext())
+        target = ai->GetAiObjectContext()->GetValue<TravelTarget*>("travel target")->Get();
+
+    TravelStatus const status = target ? target->GetStatus() : TravelStatus::TRAVEL_STATUS_NONE;
+    TravelDestination* destination = target ? target->GetDestination() : nullptr;
+    WorldPosition* position = target ? target->GetPosition() : nullptr;
+
+    // Same kind of target "choose group travel target" copies from a member on
+    // the same map: own (no copy), not forced, a real destination, moving or
+    // working. COOLDOWN is excluded: a cooling target is not shared.
+    bool const shareable = target && destination && position && !target->IsGroupCopy() && !target->IsForced() &&
+        (status == TravelStatus::TRAVEL_STATUS_READY || status == TravelStatus::TRAVEL_STATUS_TRAVEL ||
+         status == TravelStatus::TRAVEL_STATUS_WORK) &&
+        !dynamic_cast<NullTravelDestination*>(destination) && !dynamic_cast<TemporaryTravelDestination*>(destination);
+
+    if (!shareable)
+    {
+        if (state.published)
+        {
+            ai::group_travel_share::Withdraw(ownGuid);
+            uint32 const nextCheck = state.nextCheckMs;
+            state = ai::group_travel_share::PublishState();
+            state.nextCheckMs = nextCheck;
+        }
+        return;
+    }
+
+    uint32 const groupId = group->GetId();
+    if (!ai::group_travel_share::NeedsPublish(state, destination, position, uint8(status), groupId,
+            bot->GetMapId(), bot->GetInstanceId(), nowMs, generation))
+        return;
+
+    ai::group_travel_share::Entry entry;
+    entry.groupId = groupId;
+    entry.mapId = bot->GetMapId();
+    entry.instanceId = bot->GetInstanceId();
+    entry.destination = destination;
+    entry.position = position;
+    entry.relevance = target->GetRelevance();
+    entry.conditions = target->GetConditions();
+    entry.leaderX = bot->GetPositionX();
+    entry.leaderY = bot->GetPositionY();
+    entry.leaderZ = bot->GetPositionZ();
+    entry.expiresMs = nowMs + ai::group_travel_share::kEntryLifetimeMs;
+    if (!ai::group_travel_share::Publish(ownGuid, std::move(entry), generation, nowMs))
+    {
+        // The table was cleared after `generation` was read: publish nothing
+        // and look again on the next check with the new generation.
+        uint32 const nextCheck = state.nextCheckMs;
+        state = ai::group_travel_share::PublishState();
+        state.nextCheckMs = nextCheck;
+        return;
+    }
+
+    state.published = true;
+    state.generation = generation;
+    state.destination = destination;
+    state.position = position;
+    state.status = uint8(status);
+    state.groupId = groupId;
+    state.mapId = bot->GetMapId();
+    state.instanceId = bot->GetInstanceId();
+    state.nextRefreshMs = nowMs + ai::group_travel_share::kRefreshMs;
+}
+
 void PlayerbotAI::UpdateAI(uint32 elapsed, bool minimal)
 {
     std::unique_lock<std::mutex> updateLock(updateExecutionMutex, std::try_to_lock);
-    if (!updateLock.owns_lock()) return;
+    if (!updateLock.owns_lock())
+    {
+        if (sPlayerbotAIConfig.partyStallTrace && bot)
+            ai::botdiag::PartyStallNoteLock(bot->GetGUIDLow());
+        return;
+    }
+    ai::botdiag::PartyStallFrame partyStallFrame(this);
+    ObserveDeeprunExitWindow(this); // TEMP DRT_EXIT_DIAG
     RevalidateMasterPointer();
+    start_quest_dry::OnZone(bot, startQuestDryZone);
+    // EXPLORATION_AT_GENERIC_20261106: areatrigger credit like a client,
+    // independent of the travel target (organic TESTBOTs only; a time compare
+    // per call, a volume check at most once per second after moving).
+    ai::exploration_at::Credit(this, bot, explorationAtState);
 
-    // Player-directed wake (real-player reply / in-flight LLM / group invite)
-    // must clear the internal delay before CanUpdateAIInternal() below so
-    // Handle()/chat dispatch run on this same UpdateAI call, not the next
-    // due slot. PollPendingChatReply stays above that gate regardless.
-    if (HasPlayerDirectedWake() || (bot && bot->GetGroupInvite()))
-        ResetAIInternalUpdateDelay();
+    PlayerbotInteractionWake::OnUpdateAI(this);
 
     // Single-flight chat-reply pipeline (2026-09-19 fix): polled here,
     // before the AllowActivity()/aiInternalUpdateDelay/CanUpdateAIInternal()
@@ -460,6 +871,8 @@ void PlayerbotAI::UpdateAI(uint32 elapsed, bool minimal)
     // ordinary AI-action purposes. See PollPendingChatReply() itself for
     // the full contract.
     PollPendingChatReply();
+    if (HasStrategy("come to once", BotState::BOT_STATE_NON_COMBAT))
+        ComeToSpeakerState::Expire(this, time(nullptr));
 
     // Existing opt-in, bounded trace: sample progress even while no action can
     // execute (e.g. a taxi leg). Reads occur on this bot's current AI owner.
@@ -467,11 +880,13 @@ void PlayerbotAI::UpdateAI(uint32 elapsed, bool minimal)
     if (uint32 const trigger = requestedTransition.exchange(0, std::memory_order_acq_rel))
     {
         AreaTriggerEntry const* entry = sAreaTriggerStore.LookupEntry(trigger);
-        if (!IsAreaTriggerRelaySuppressed() && !IsRealPlayer() && bot->IsInWorld() &&
+        if (bot->IsAlive() && !bot->HasFlag(PLAYER_FLAGS, PLAYER_FLAGS_GHOST) &&
+            !IsAreaTriggerRelaySuppressed() && !IsRealPlayer() && bot->IsInWorld() &&
             entry && sObjectMgr.GetAreaTrigger(trigger) && bot->GetMapId() == entry->mapid &&
             bot->GetDistance(entry->x, entry->y, entry->z) <= sPlayerbotAIConfig.sightDistance)
             RequestUrgentTransition(trigger);
-        else if (!sObjectMgr.GetAreaTrigger(trigger))
+        else if (bot->IsAlive() && !bot->HasFlag(PLAYER_FLAGS, PLAYER_FLAGS_GHOST) &&
+            !sObjectMgr.GetAreaTrigger(trigger))
         {
             WorldPacket original(CMSG_AREATRIGGER);
             original << trigger;
@@ -480,7 +895,12 @@ void PlayerbotAI::UpdateAI(uint32 elapsed, bool minimal)
     }
     if (urgentTransitionPending.exchange(false, std::memory_order_acq_rel))
         PrepareForUrgentTransition();
-    if (ProcessPendingTransition()) return;
+    if (ProcessPendingTransition())
+    {
+        if (sPlayerbotAIConfig.partyStallTrace)
+            ai::botdiag::PartyStallPublish(this, ai::botdiag::PartyStallGate::Transition);
+        return;
+    }
     AiObjectContext* context = aiObjectContext;
     // Event-driven loot registration (2026-09-18): consume any corpse guid
     // queued by NotifyLootable() (called from Unit::DealDamage() the instant
@@ -489,6 +909,8 @@ void PlayerbotAI::UpdateAI(uint32 elapsed, bool minimal)
     // completely unchanged as a fallback for whatever this does not catch.
     if (uint64 const pendingGuidRaw = pendingLootableGuid.exchange(0, std::memory_order_acq_rel))
         AI_VALUE(LootObjectStack*, "available loot")->Add(ObjectGuid(pendingGuidRaw));
+    ComeToSpeakerCommand::ConsumePendingGroupResult(this);
+    ComeToSpeakerCommand::ConsumePendingLeaveResult(this);
     std::string mapString = WorldPosition(bot).isInstance() ? "I" : std::to_string(bot->GetMapId());
     auto pmo = sPerformanceMonitor.start(PERF_MON_TOTAL, "PlayerbotAI::UpdateAI " + mapString, nullptr, bot->GetMapId(), bot->GetInstanceId());
 
@@ -543,55 +965,32 @@ void PlayerbotAI::UpdateAI(uint32 elapsed, bool minimal)
     {
         isMoving = true;
 
-        GuidPosition lootObject(bot->GetLootGuid(), bot);
-
-        bool shouldRelease = true;
-
-        if (lootObject)
+        ObjectGuid const lootGuid = bot->GetLootGuid();
+        if ((lootGuid.IsGameObject() || lootGuid.IsAnyTypeCreature()) && !IsRealPlayer())
         {
-            if (lootObject.IsGameObject() && lootObject.GetGameObjectInfo()->type == GAMEOBJECT_TYPE_FISHINGNODE)
-                shouldRelease = false;
-            else if (lootObject.GetWorldObject(bot->GetInstanceId()) && bot->GetDistance(lootObject.GetWorldObject(bot->GetInstanceId())) < INTERACTION_DISTANCE)
-                shouldRelease = false;
-
-            
-            if (Loot* loot = sLootMgr.GetLoot(bot, bot->GetLootGuid()))
+            WorldObject* target = bot->GetMap()->GetWorldObject(lootGuid);
+            if (GameObject* go = target ? target->ToGameObject() : nullptr)
             {
-                if (lootObject.IsUnit())
-                {
-                    Unit* unitTarget = (Unit*)loot->GetLootTarget();
-                    // Unit doesn't have m_loot; only Creature does.
-                    Loot* utLoot = (unitTarget && unitTarget->GetTypeId() == TYPEID_UNIT) ? ((Creature*)unitTarget)->m_loot : nullptr;
-                    // LootAccess wraps Loot* now (no more reinterpret_cast layout-cheat).
-                    LootAccess lootAccess(utLoot);
-                    if (utLoot && lootAccess.playersLooting().count(bot->GetObjectGuid()) == 0)
-                    {
-                        // You shouldn't release if you aren't looting already
-                        shouldRelease = false;
-                    }
-                }
-                else if (lootObject.IsGameObject())
-                {
-                    GameObject* gameobjectTarget = (GameObject*)loot->GetLootTarget();
-                    // LootAccess wraps Loot* now.
-                    LootAccess lootAccess(gameobjectTarget ? gameobjectTarget->m_loot : nullptr);
-                    if (!lootAccess.playersLooting().count(bot->GetObjectGuid()))
-                    {
-                        // You shouldn't release if you aren't looting already
-                        shouldRelease = false;
-                    }
-                }
-                else
-                {
-                    // If it's not a unit or GO, what looting would this be?
-                    // safe to assume you probably shouldn't release
-                    shouldRelease = false;
-                }
-                // release loot if moving and far from object.
-                if (shouldRelease)
-                {
-                    loot->Release(bot);
-                }
+                // Fishing can legitimately open loot from outside interact range.
+                if (go->GetGoType() == GAMEOBJECT_TYPE_FISHINGNODE ||
+                    go->GetGoType() == GAMEOBJECT_TYPE_FISHINGHOLE || go->IsAtInteractDistance(bot))
+                    target = nullptr;
+            }
+            else if (Creature* creature = target ? target->ToCreature() : nullptr)
+            {
+                bool const inRange = creature->lootForSkin
+                    ? creature->IsWithinCombatDistInMap(bot, INTERACTION_DISTANCE + 1.25f)
+                    : creature->IsWithinDistInMap(bot, bot->GetMaxLootDistance(creature), true, SizeFactor::None);
+                if (inRange)
+                    target = nullptr;
+            }
+
+            // BOT_LOOT_LIFECYCLE_FIX_20261115: this AI pass runs on the owning map.
+            if (target)
+            {
+                Loot* loot = sLootMgr.GetLoot(bot, lootGuid);
+                if (loot && loot->GetLootingPlayers().count(bot->GetObjectGuid()) && bot->GetLootGuid() == lootGuid)
+                    bot->GetSession()->DoLootRelease(lootGuid);
             }
         }
     }
@@ -648,14 +1047,50 @@ void PlayerbotAI::UpdateAI(uint32 elapsed, bool minimal)
         StopMoving();
     }
 
+    // LAVA_RING_FIX_20261028 (LavaRingFix.h, env_heartbeat): a bot sends no
+    // movement packets, so a rest position reached without Player::SetPosition
+    // (login, jump/knockback landing) never gets its environment flags and a
+    // TESTBOT in magma takes no lava damage. Report each new rest position
+    // once, as a client heartbeat would: SetPosition with the same position.
+    // ALL_BOTS_GENERIC_FIX_SCOPE_20261115: every bot (was organic TESTBOTs
+    // only); a real player's own character sends its own packets: excluded.
+    if (bot->IsInWorld() && bot->GetSession() && !IsRealPlayer())
+    {
+        env_heartbeat::Gate gate;
+        gate.organic = true;
+        gate.inWorld = true;
+        gate.teleporting = bot->IsBeingTeleported();
+        gate.onTransport = bot->GetTransport() != nullptr;
+        gate.taxiFlight = bot->IsTaxiFlying();
+        gate.atRest = (!bot->movespline || bot->movespline->Finalized()) && !IsJumping();
+        float const hx = bot->GetPositionX(), hy = bot->GetPositionY(), hz = bot->GetPositionZ();
+        if (env_heartbeat::Applies(gate) && env_heartbeat::Due(envReported, bot->GetMapId(), hx, hy, hz))
+        {
+            bot->SetPosition(hx, hy, hz, bot->GetOrientation());
+            envReported = env_heartbeat::Remember(bot->GetMapId(), hx, hy, hz);
+        }
+    }
+
     // land after knockback/jump
     uint32 curTime = sWorld.GetCurrentMSTime();
-    if (jumpTime && (jumpTime < curTime || (jumpTime + 10000 < curTime)))
+    // JUMP_LANDING_FIX_20261101: wrap-safe compare (getMSTime wraps after ~49.7 days;
+    // "jumpTime < curTime" stayed false for a jumpTime set just before the wrap).
+    if (jumpTime && int32(curTime - jumpTime) > 0)
     {
         // might be not needed
         if (GetJumpDestination())
         {
             bot->Relocate(jumpDestination.getX(), jumpDestination.getY(), jumpDestination.getZ());
+        }
+        // JUMP_LANDING_FIX_20261101: no stored landing point - land on the
+        // ground under the bot instead of keeping the current (air) height.
+        else if (!fallAfterJump && bot->IsInWorld() && !bot->GetTransport() && !bot->IsInWater())
+        {
+            float const lx = bot->GetPositionX(), ly = bot->GetPositionY(), lz = bot->GetPositionZ();
+            float gz = lz + 0.5f;
+            ai::ResolveWalkZ(bot, lx, ly, gz);
+            if (gz < lz && lz - gz <= 8.0f)
+                bot->Relocate(lx, ly, gz);
         }
 
         // normal landing
@@ -680,6 +1115,7 @@ void PlayerbotAI::UpdateAI(uint32 elapsed, bool minimal)
             land << bot->m_movementInfo;
             QueuePacket(land);
             sLog.outDetail("%s: Jump: Landed, landTime: %u", bot->GetName(), curTime);
+            jumpFixLandedMs = curTime ? curTime : 1; // JUMP_LANDING_FIX_20261101
 
             // Player::IsFalling() (m_fallStartZ != 0, set by SetFallInformation() above
             // this block and in the knockback handler) is what actually gates CanMove().
@@ -720,7 +1156,7 @@ void PlayerbotAI::UpdateAI(uint32 elapsed, bool minimal)
             else
             {
                 float landingHeight = bot->m_movementInfo.pos.z;
-                bot->UpdateAllowedPositionZ(bot->m_movementInfo.pos.x, bot->m_movementInfo.pos.y, landingHeight);
+                ai::ResolveWalkZ(bot, bot->m_movementInfo.pos.x, bot->m_movementInfo.pos.y, landingHeight); // LAVA_RING_FIX_20261028
 
                 // calculate fall time
                 float gravity = 19.2911f;
@@ -743,6 +1179,10 @@ void PlayerbotAI::UpdateAI(uint32 elapsed, bool minimal)
             }
         }
     }
+
+    // JUMP_LANDING_FIX_20261101: recover an own jump whose landing was missed
+    // (jump state cleared, m_fallStartZ still set, bot not on the ground).
+    RecoverStuckJump(curTime);
 
     // cheat options
     if (bot->IsAlive() && ((uint32)GetCheat() > 0 || (uint32)sPlayerbotAIConfig.botCheatMask > 0))
@@ -841,32 +1281,104 @@ void PlayerbotAI::UpdateAI(uint32 elapsed, bool minimal)
         }
     }
 
-    if (master && IsSafe(master) && bot->GetDistance(master) < INTERACTION_DISTANCE * 2.5 && master->GetTransport() != bot->GetTransport() && bot->GetMotionMaster()->GetCurrentMovementGeneratorType() == FOLLOW_MOTION_TYPE)
+    ElevLegDiagState(this, bot, "UpdateAI"); // TEMP ELEV_LEG_DIAG
+
+    // DRT_FALL_FIX (2026-10-17): aboard an elevator/tram (type 11) that is
+    // moving right now. A real client is never an elevator passenger
+    // (GetTransport() is null for it), so "master on another transport" below
+    // was true on every tick for a bot riding with its real master and took the
+    // bot off the moving car. While the car moves, leaving it is left to
+    // UseTransport()/the recorded leg; at a stop everything is as before.
+    ElevatorTransport const* const ridingMovingCar = [this]() -> ElevatorTransport const*
+    {
+        ElevatorTransport const* car = bot->GetTransport() ? dynamic_cast<ElevatorTransport const*>(bot->GetTransport()) : nullptr;
+        return car && car->IsMovingNow() ? car : nullptr;
+    }();
+
+    if (!ridingMovingCar && master && IsSafe(master) && bot->GetDistance(master) < INTERACTION_DISTANCE * 2.5 && master->GetTransport() != bot->GetTransport() && bot->GetMotionMaster()->GetCurrentMovementGeneratorType() == FOLLOW_MOTION_TYPE)
     {
         bot->StopMoving();
         if (master->GetTransport() && WorldPosition(bot).isOnTransport(master->GetTransport()))
+        {
             master->GetTransport()->AddPassenger(bot);
+            ElevLegDiagEvent(this, bot, aiObjectContext->GetValue<LastMovement&>("last movement")->Get(), "UpdateAI.master", "add_without_leg"); // TEMP ELEV_LEG_DIAG
+        }
         else if (bot->GetTransport())
         {
             WorldPosition botPos(bot);
+            ElevLegDiagEvent(this, bot, aiObjectContext->GetValue<LastMovement&>("last movement")->Get(), "UpdateAI.master", "remove"); // TEMP ELEV_LEG_DIAG
             bot->GetTransport()->RemovePassenger(bot);
             bot->NearTeleportTo(bot->m_movementInfo.pos.x, bot->m_movementInfo.pos.y, bot->m_movementInfo.pos.z, bot->m_movementInfo.pos.o);
             MANGOS_ASSERT(botPos.fDist(bot) < 500.0f);
         }
     }
-    else if (!HasRealPlayerMaster() && !bot->IsBeingTeleported() && bot->GetTransport() && bot->GetMapId() == bot->GetTransport()->GetMapId() && !WorldPosition(bot).isOnTransport(bot->GetTransport()) && !isMovingToTransport)
+    // A registered passenger is carried by Transport::UpdatePassengerPosition()
+    // from t_pos; isOnTransport() is only a boarding probe and gives false
+    // negatives under way (static geometry below the deck). Only repair a
+    // registration that is internally inconsistent.
+    else if (!HasRealPlayerMaster() && !bot->IsBeingTeleported() && bot->GetTransport() && bot->GetMapId() == bot->GetTransport()->GetMapId())
     {
-        if (HasStrategy("debug move", BotState::BOT_STATE_NON_COMBAT))
+        Transport* trans = bot->GetTransport();
+        MovementInfo const& mi = bot->m_movementInfo;
+        Position const& tp = mi.GetTransportPos();
+
+        bool const structurallyConsistent = trans->IsInWorld() &&
+            trans->GetPassengers().count(bot) &&
+            mi.GetTransportGuid() == trans->GetObjectGuid() &&
+            std::fabs(tp.x) <= 250.0f && std::fabs(tp.y) <= 250.0f && std::fabs(tp.z) <= 100.0f;
+
+        // The movement flag can be cleared by playerbot movement/spline code
+        // while passenger registration, transport guid and relative position
+        // are still valid. Repair that flag instead of detaching the passenger.
+        if (structurallyConsistent && !mi.HasMovementFlag(MOVEFLAG_ONTRANSPORT))
         {
-            TellPlayer(GetMaster(), "Jumping off " + std::string(bot->GetTransport()->GetName()));
+            bot->m_movementInfo.AddMovementFlag(MOVEFLAG_ONTRANSPORT);
         }
 
-        WorldPosition botPos(bot);
-        bot->GetTransport()->RemovePassenger(bot);
-        bot->NearTeleportTo(bot->m_movementInfo.pos.x, bot->m_movementInfo.pos.y, bot->m_movementInfo.pos.z, bot->m_movementInfo.pos.o);
-        MANGOS_ASSERT(botPos.fDist(bot) < 500.0f);
-        bot->StopMoving();
+        if (!structurallyConsistent)
+        {
+            sLog.outError("Playerbot %s: inconsistent transport state on %s (flag=%u tguid=%s t_pos=%.1f,%.1f,%.1f), detaching",
+                bot->GetName(), trans->GetName(), uint32(mi.HasMovementFlag(MOVEFLAG_ONTRANSPORT)),
+                mi.GetTransportGuid().GetString().c_str(), tp.x, tp.y, tp.z);
+            ElevLegDiagEvent(this, bot, aiObjectContext->GetValue<LastMovement&>("last movement")->Get(), "UpdateAI.consistency", "remove"); // TEMP ELEV_LEG_DIAG
+            trans->RemovePassenger(bot);
+            bot->NearTeleportTo(bot->m_movementInfo.pos.x, bot->m_movementInfo.pos.y, bot->m_movementInfo.pos.z, bot->m_movementInfo.pos.o);
+            bot->StopMoving();
+        }
     }
+
+    // A chase generator still running aboard recomputes a world-space spline in
+    // ChaseMovementGenerator::UpdateAsync, and MoveSplineInit::Launch then
+    // removes the passenger. The AI pass runs before the map's async motion
+    // update (Map::Update: UpdatePlayerAI before UpdateCells), so finalize it here.
+    if (bot->GetTransport() && bot->GetMotionMaster()->GetCurrentMovementGeneratorType() == CHASE_MOTION_TYPE)
+        bot->GetMotionMaster()->ClearType(CHASE_MOTION_TYPE);
+
+    // DRT_FALL_FIX: same for a follow generator while the elevator/tram moves.
+    // Its world-space spline is refused in MoveSplineInit::Launch (DRT_FALL_FIX)
+    // anyway; clearing it here saves a path search per update while aboard.
+    if (ridingMovingCar && bot->GetTransport() == ridingMovingCar && bot->GetMotionMaster()->GetCurrentMovementGeneratorType() == FOLLOW_MOTION_TYPE)
+        bot->GetMotionMaster()->ClearType(FOLLOW_MOTION_TYPE);
+
+    // LEGACY_RECOVERY: an autonomous boat/zeppelin passenger without a recorded
+    // leg must not depend on MoveTo2 being the chosen action while the vessel
+    // is docked. Cheap no-op for every other bot (early return on no transport).
+    if (bot->GetTransport())
+        MovementAction::TryLegacyTransportRecovery(this);
+
+    QuestLevelingDiag::MaybeProbeFocusBot(bot);
+
+    // NAV_UNSTUCK_20261015: navmesh-island rescue. One config check when off;
+    // O(1) per update until the bot looks stuck.
+    NavUnstuck::Update(this);
+
+    // GROUP_TRAVEL_SHARE_20261127: publish/withdraw the leader's own target.
+    UpdateGroupTravelShare(this, bot);
+
+    // START_ZONE_LOCK_20261018 (return): an organic bot below the lock level
+    // that is outside its start area is brought back. One config read and one
+    // level compare per update; the rest every RETURN_CHECK_MS for those bots.
+    TravelMgr::UpdateStartZoneReturn(this);
 
     // Update facing
     SC_PHASE("UpdateAI.UpdateFaceTarget", bot ? bot->GetName() : "(null)");
@@ -880,9 +1392,11 @@ void PlayerbotAI::UpdateAI(uint32 elapsed, bool minimal)
         e->OnUpdateAI(this, bot->GetName());
 #endif
 
-    // Only update the internal ai when no reaction is running and the internal ai can be updated
+    // Only update the internal ai when no reaction is running and the internal ai can be updated.
+    // partyStallReaction is the same single UpdateAIReaction call as before.
     SC_PHASE("UpdateAI.UpdateAIReaction", bot ? bot->GetName() : "(null)");
-    if(!UpdateAIReaction(elapsed, doMinimalReaction, bot->IsTaxiFlying()) && CanUpdateAIInternal())
+    bool const partyStallReaction = UpdateAIReaction(elapsed, doMinimalReaction, bot->IsTaxiFlying());
+    if (!partyStallReaction && CanUpdateAIInternal())
     {
         // Update the delay with the spell cast time
         Spell* currentSpell = bot->GetCurrentSpell(CURRENT_GENERIC_SPELL);
@@ -893,7 +1407,9 @@ void PlayerbotAI::UpdateAI(uint32 elapsed, bool minimal)
             // Cancel the update if the new delay increased
             if (!CanUpdateAIInternal())
             {
-                RefreshPlayerDirectedReplyWake();
+                if (sPlayerbotAIConfig.partyStallTrace)
+                    ai::botdiag::PartyStallPublish(this, ai::botdiag::PartyStallGate::Cast);
+                PlayerbotInteractionWake::Refresh(this);
                 return;
             }
         }
@@ -911,8 +1427,16 @@ void PlayerbotAI::UpdateAI(uint32 elapsed, bool minimal)
 
         SC_PHASE("UpdateAI.YieldAIInternalThread", bot ? bot->GetName() : "(null)");
         YieldAIInternalThread(min);
+        if (sPlayerbotAIConfig.partyStallTrace)
+            ai::botdiag::PartyStallPublish(this, ai::botdiag::PartyStallGate::Internal);
     }
-    RefreshPlayerDirectedReplyWake();
+    else if (sPlayerbotAIConfig.partyStallTrace)
+    {
+        ai::botdiag::PartyStallPublish(this, partyStallReaction
+            ? ai::botdiag::PartyStallGate::Reaction
+            : ai::botdiag::PartyStallGate::Delay);
+    }
+    PlayerbotInteractionWake::Refresh(this);
     SC_PHASE("UpdateAI.exit", bot ? bot->GetName() : "(null)");
 }
 
@@ -1070,6 +1594,90 @@ bool PlayerbotAI::IsInPvp()
     }
 
     return false;
+}
+
+// The core's own rules end a duel only when someone wins, cancels, leaves the
+// flag or leaves the map, so a request nobody answers and a started duel
+// nobody fights both last for as long as the two players stay near the flag.
+// This bounds both, see DuelWatchdog.h. It is called from UpdateAIInternal(),
+// in every bot state and whatever strategies the bot has.
+void PlayerbotAI::UpdateDuelWatchdog()
+{
+    const DuelInfo* duel = bot->m_duel;
+
+    // No duel, or one the core has already completed and deletes on the
+    // player's next update.
+    if (!duel || duel->finished)
+    {
+        duelWatchId = 0;
+        duelWatchSince = 0;
+        return;
+    }
+
+    // A real player whose own character runs this AI decides about their own
+    // duels.
+    if (IsRealPlayer())
+        return;
+
+    const DuelWatchVerdict verdict = EvaluateDuelWatch(duelWatchId, duelWatchSince,
+        static_cast<std::uint64_t>(bot->GetGuidValue(PLAYER_DUEL_ARBITER).GetRawValue()), duel->startTime, duel->startTimer != 0, time(nullptr),
+        sPlayerbotAIConfig.duelUnstartedTimeout, sPlayerbotAIConfig.duelMaxDuration);
+
+    if (verdict == DuelWatchVerdict::CANCEL_UNSTARTED)
+        CancelDuel("unstarted");
+    else if (verdict == DuelWatchVerdict::CANCEL_OVERDUE)
+        CancelDuel("overdue");
+}
+
+bool PlayerbotAI::CancelDuel(const char* reason, uint32 minAgeSeconds)
+{
+    if (!bot || !bot->IsInWorld() || bot->IsBeingTeleported())
+        return false;
+
+    const DuelInfo* duel = bot->m_duel;
+    if (!duel || duel->finished)
+        return false;
+
+    WorldSession* session = bot->GetSession();
+    if (!session)
+        return false;
+
+    // Age: a started duel by the core's start time, a request by when this
+    // bot first saw it (duelWatchSince), an accepted duel counting down is new.
+    const time_t now = time(nullptr);
+    const bool started = duel->startTime != 0;
+    const bool countingDown = !started && duel->startTimer != 0;
+    const uint32 opponent = duel->opponent.GetCounter();
+    uint32 age = 0;
+    if (started)
+        age = DuelRunningSeconds(duel->startTime, now);
+    else if (!countingDown && duelWatchSince && now > duelWatchSince)
+        age = uint32(now - duelWatchSince);
+
+    if (minAgeSeconds && age < minAgeSeconds)
+        return false;
+
+    // The packet a client sends for "cancel" on a request and for /forfeit in
+    // a running duel. The core handler does the rest: a request ends as
+    // interrupted, a running duel as forfeited by this bot, and in both cases
+    // DuelComplete() removes the flag and marks the DuelInfo of both players
+    // finished. Nothing here writes m_duel.
+    WorldPacket packet(CMSG_DUEL_CANCELLED, 8);
+    packet << bot->GetGuidValue(PLAYER_DUEL_ARBITER);
+    session->HandleDuelCancelledOpcode(packet);
+
+    const bool ended = !bot->m_duel || bot->m_duel->finished;
+
+    sLog.outString("[DUEL_WATCHDOG] bot=%s opponent=%u reason=%s duel=%s age=%us result=%s",
+        bot->GetName(), opponent, reason ? reason : "", started ? "started" : "requested", age, ended ? "ended" : "still-active");
+
+    if (ended)
+    {
+        duelWatchId = 0;
+        duelWatchSince = 0;
+    }
+
+    return ended;
 }
 
 bool PlayerbotAI::IsInRaid()
@@ -1313,6 +1921,7 @@ void PlayerbotAI::OnDeath()
             return;
         }
 
+        ClearPendingTransition();
         StopMoving();
 
         Player* master = GetMaster();
@@ -1385,6 +1994,101 @@ void PlayerbotAI::OnDeath()
 
                 sPlayerbotAIConfig.log("deaths.csv", out.str().c_str());
             }
+
+            // Death loop guard (DeathLoopGuard.h). Its own memory, next to
+            // "death count" and unaffected by XP. When this death creates or
+            // refreshes an avoided zone the travel target that led here is
+            // dropped, after deaths.csv above has recorded it.
+            if (sPlayerbotAIConfig.deathLoop.enabled && UsesConsistentDeathRecovery(this))
+            {
+                TravelTarget* travelTarget = AI_VALUE(TravelTarget*, "travel target");
+                TravelDestination* destination = travelTarget && travelTarget->IsActive() ? travelTarget->GetDestination() : nullptr;
+                if (destination && dynamic_cast<NullTravelDestination*>(destination))
+                    destination = nullptr;
+
+                DeathLoopState* deathLoop = AI_VALUE(DeathLoopState*, "death loop");
+                DeathLoopResult const result = deathLoop->OnDeath(bot->GetMapId(), bot->GetPositionX(), bot->GetPositionY(),
+                    time(nullptr), destination, sPlayerbotAIConfig.deathLoop);
+
+                // DEATH_LOOP_GIVEUP_AVOID_20261030 (DeathLoopGuard.h): an autonomous bot that gives its corpse run up at this spot
+                // (CorpseGiveUpDeaths, before a zone exists) also avoids the
+                // travel destination that led here for AvoidMinutes and drops
+                // it, exactly like a zone does below. Zone results keep the
+                // zone path. One counter read for every other bot.
+                if (result == DeathLoopResult::Counted && destination && sPlayerbotAIConfig.deathLoop.corpseGiveUpDeaths &&
+                    deathLoop->GetSpotDeaths() >= sPlayerbotAIConfig.deathLoop.corpseGiveUpDeaths && bot->GetSession() &&
+                    ShouldGiveUpCorpseRun(true, false, deathLoop->GetSpotDeaths(), sPlayerbotAIConfig.deathLoop) &&
+                    deathLoop->AvoidGiveUpDestination(destination, time(nullptr), sPlayerbotAIConfig.deathLoop))
+                {
+                    sPlayerbotAIConfig.logEvent(this, "DeathLoopGiveUpAvoid", destination->GetTitle(), std::to_string(deathLoop->GetSpotDeaths()));
+
+                    if (travelTarget && travelTarget->GetStatus() != TravelStatus::TRAVEL_STATUS_PREPARE)
+                    {
+                        QuestLevelingDiag::TravelStatusReason why(QuestLevelingDiag::IsFocusBot(bot->GetGUIDLow()), "death_loop", "death_loop_giveup"); // TRAVEL_STEP_DIAG_20261015
+                        sTravelMgr.SetNullTravelTarget(travelTarget);
+                        travelTarget->SetStatus(TravelStatus::TRAVEL_STATUS_EXPIRED);
+                        travelTarget->SetExpireIn(1000);
+                    }
+                }
+
+                if (result != DeathLoopResult::Counted)
+                {
+                    Log::Instance().out(LOG_BOT_DIAG, "[DeathLoop] bot=%s guid=%u level=%u map=%u pos=%.1f,%.1f result=%s destination=\"%s\" status=%u",
+                        bot->GetName(), bot->GetGUIDLow(), bot->GetLevel(), bot->GetMapId(), bot->GetPositionX(), bot->GetPositionY(),
+                        result == DeathLoopResult::Activated ? "zone_created" : "zone_refreshed",
+                        destination ? destination->GetTitle().c_str() : "none", uint32(travelTarget ? travelTarget->GetStatus() : TravelStatus::TRAVEL_STATUS_NONE));
+
+                    // Same clearing as RepopAction and Reset(full). It only
+                    // touches this bot's TravelTarget object: a destination
+                    // search in flight runs on copies (PlayerTravelInfo, center)
+                    // and owns only the "future travel destinations" future,
+                    // which is not touched here - destroying a pending
+                    // std::async future would block until the search ends.
+                    // While a search is pending (PREPARE) the status is left as
+                    // it is; its results are filtered in SetBestTarget.
+                    if (travelTarget && travelTarget->GetStatus() != TravelStatus::TRAVEL_STATUS_PREPARE)
+                    {
+                        QuestLevelingDiag::TravelStatusReason why(QuestLevelingDiag::IsFocusBot(bot->GetGUIDLow()), "death_loop", "death_loop_zone"); // TRAVEL_STEP_DIAG_20261015
+                        sTravelMgr.SetNullTravelTarget(travelTarget);
+                        travelTarget->SetStatus(TravelStatus::TRAVEL_STATUS_EXPIRED);
+                        travelTarget->SetExpireIn(1000);
+                    }
+                }
+            }
+
+            // TESTBOT_LEVELING_V1_20261031 (TestbotLeveling.h): deaths per
+            // hour over all spots (DeathLoopGuard sees one spot) switch an
+            // organic TESTBOT to cautious pull limits; RouteDeaths deaths on
+            // the way to one destination blacklist it and drop the trip,
+            // like the death loop zone above.
+            if (testbot_leveling::AppliesTo(this))
+            {
+                testbot_leveling::State* testbot = GetAiObjectContext()->GetValue<testbot_leveling::State*>("testbot leveling")->Get();
+                std::time_t const now = time(nullptr);
+                if (testbot->OnDeath(now, sPlayerbotAIConfig.testbotLeveling))
+                    testbot_leveling::Log(this, testbot_leveling::LogKind::DeathsPerHour, bot->GetName(),
+                        "deaths_1h=" + std::to_string(testbot->DeathsWithin(now, 3600)) + ";cautious_min=" +
+                        std::to_string(sPlayerbotAIConfig.testbotLeveling.cautiousSeconds / 60), true);
+
+                TravelTarget* travelTarget = GetAiObjectContext()->GetValue<TravelTarget*>("travel target")->Get();
+                TravelDestination* destination = travelTarget && travelTarget->IsActive() && !travelTarget->IsForced() &&
+                    !travelTarget->IsGroupCopy() ? travelTarget->GetDestination() : nullptr;
+                if (destination && dynamic_cast<NullTravelDestination*>(destination))
+                    destination = nullptr;
+                uint32 seconds = 0;
+                if (destination && sPlayerbotAIConfig.testbotLeveling.watchdog &&
+                    testbot->NoteRouteDeath(destination, now, sPlayerbotAIConfig.testbotLeveling, &seconds))
+                {
+                    testbot_leveling::Log(this, testbot_leveling::LogKind::RouteDeathBlacklist, destination->GetTitle(),
+                        "deaths=" + std::to_string(sPlayerbotAIConfig.testbotLeveling.routeDeaths) + ";blacklist_s=" + std::to_string(seconds), true);
+                    if (travelTarget->GetStatus() != TravelStatus::TRAVEL_STATUS_PREPARE)
+                    {
+                        sTravelMgr.SetNullTravelTarget(travelTarget);
+                        travelTarget->SetStatus(TravelStatus::TRAVEL_STATUS_EXPIRED);
+                        travelTarget->SetExpireIn(1000);
+                    }
+                }
+            }
         }
 
         SET_AI_VALUE(Unit*, "current target", nullptr);
@@ -1403,11 +2107,34 @@ void PlayerbotAI::OnResurrected()
 {
     if (IsStateActive(BotState::BOT_STATE_DEAD) && sServerFacade.IsAlive(bot))
     {
+        AiObjectContext* context = aiObjectContext;
+        SET_AI_VALUE(bool, "corpse run", false);
+        if (auto* release = dynamic_cast<AutoReleaseSpiritAction*>(context->GetAction("auto release")))
+            release->ResetResurrectionWait();
         // Stop following on resurrected
         if ((HasStrategy("follow", BotState::BOT_STATE_COMBAT) || HasStrategy("wander", BotState::BOT_STATE_COMBAT)) &&
             !(HasStrategy("follow", BotState::BOT_STATE_NON_COMBAT) || HasStrategy("wander", BotState::BOT_STATE_NON_COMBAT)))
         {
             StopMoving();
+        }
+
+        // RESURRECTION_SICKNESS_WAIT_20261121: the aura is already on the
+        // player. SICKNESS_GRAVEYARD_HOLD_20261121: drop every real travel
+        // target, including trainer, vendor and generic RPG. A PREPARE search
+        // stays so its future is not destroyed; choose-travel will not
+        // install it while the aura is up.
+        if (ResurrectionSicknessBlocksActivity(bot))
+        {
+            StopMoving();
+            TravelTarget* travelTarget = AI_VALUE(TravelTarget*, "travel target");
+            TravelDestination* destination = travelTarget ? travelTarget->GetDestination() : nullptr;
+            if (travelTarget && destination &&
+                !dynamic_cast<NullTravelDestination*>(destination) &&
+                travelTarget->GetStatus() != TravelStatus::TRAVEL_STATUS_PREPARE)
+            {
+                sTravelMgr.SetNullTravelTarget(travelTarget);
+                travelTarget->SetStatus(TravelStatus::TRAVEL_STATUS_EXPIRED);
+            }
         }
 
         ChangeEngine(BotState::BOT_STATE_NON_COMBAT);
@@ -1575,6 +2302,13 @@ void PlayerbotAI::UpdateAIInternal(uint32 elapsed, bool minimal)
     std::string mapString = WorldPosition(bot).isInstance() ? "I" : std::to_string(bot->GetMapId());
     auto pmo = sPerformanceMonitor.start(PERF_MON_TOTAL, "PlayerbotAI::UpdateAIInternal " + mapString, nullptr, bot->GetMapId(), bot->GetInstanceId());
 
+    // LLM behavior director, default off. Throttled inside and never waits
+    // for the endpoint: it only polls a request in flight and, at meaningful
+    // events, queues a new one for a worker thread. Inside the PERF_MON_TOTAL
+    // scope above, so its cost shows up in this function's total.
+    if (sPlayerbotAIConfig.llmBehaviorEnabled)
+        sLlmBehaviorDirector.Update(this);
+
     ExternalEventHelper helper(aiObjectContext);
 
     // chat replies -- single-flight fix (2026-09-19): chatReplies is left
@@ -1617,19 +2351,56 @@ void PlayerbotAI::UpdateAIInternal(uint32 elapsed, bool minimal)
                 // signal without needing ChatReplyDo() to return anything
                 // or every one of those paths to be individually audited.
 
-                // 2026-09-19 [CHAT TIMING] -- TEMPORARY, see the matching
-                // comment at QueueChatResponse(). "rijp" (checkTime already
-                // reached) and "dispatch naar ChatReplyDo" are the same
-                // tick in this non-blocked branch -- drift is however late
-                // THIS tick is versus checkTime, i.e. the tick-scheduling
-                // part of the pre-LLM delay (UpdateAIInternal() only runs
-                // when CanUpdateAIInternal() allows it).
-                sLog.outString("[CHAT TIMING] bot=%s stage=dispatch t=%ld checkTime=%ld driftMs=%ld msg=%s",
-                    bot ? bot->GetName() : "(null)", (long)time(0), (long)checkTime, (long)(time(0) - checkTime) * 1000, holder.m_msg.c_str());
+                // BOT_CHAT_BUDGET_FIX_20261019: take the LLM slot before
+                // ChatReplyDo() builds a prompt. Real-player lines may use all
+                // slots and wait (deferred, max kMaxDeferSec) when none is
+                // free; bot-to-bot lines get at most the background share and
+                // are dropped. If no LLM call was started, the slot and any
+                // group claim are given back here; a started call releases
+                // its own slot when the worker ends.
+                uint64 const flightKey = bot->GetObjectGuid().GetRawValue();
+                uint32 const flightGroup = bot->GetGroup() ? bot->GetGroup()->GetId() : 0;
+                bool reserved = false;
+                if (IsLlmChatCapable())
+                {
+                    uint64 const deferKey = static_cast<uint64>(std::hash<std::string>{}(
+                        std::to_string(flightKey) + "|" + std::to_string(holder.m_guid1) + "|" + holder.m_msg));
+                    if (!ai::bot_chat::Budget::Instance().TryAcquire(flightKey, holder.m_playerDirected))
+                    {
+                        chatReplies.pop();
+                        if (holder.m_playerDirected && ai::bot_chat::Budget::Instance().AllowDefer(deferKey, time(0)))
+                        {
+                            holder.m_time = time(0) + 2;
+                            delayedResponses.push_back(holder);
+                        }
+                        else
+                        {
+                            ai::bot_chat::Budget::Instance().CancelGroupClaim(flightGroup, flightKey);
+                            if (holder.m_playerDirected)
+                                ai::bot_chat::Budget::Instance().ClearDefer(deferKey);
+                            static std::atomic<uint32> droppedReplies{0};
+                            uint32 const n = ++droppedReplies;
+                            if (n == 1 || n % 100 == 0)
+                                sLog.outBasic("BOT_CHAT_BUDGET_FIX_20261019 event=reply_dropped bot=%s player_directed=%u total=%u",
+                                    bot->GetName(), uint32(holder.m_playerDirected), n);
+                        }
+                        continue;
+                    }
+                    reserved = true;
+                    if (holder.m_playerDirected)
+                        ai::bot_chat::Budget::Instance().ClearDefer(deferKey);
+                }
 
                 chatReplies.pop();
                 ChatReplyAction::ChatReplyDo(bot, holder.m_type, holder.m_guid1, holder.m_guid2, holder.m_msg, holder.m_chanName, holder.m_name, holder.m_playerDirected);
-                if (chatReplyInFlight.load(std::memory_order_acquire))
+                bool const started = chatReplyInFlight.load(std::memory_order_acquire);
+                if (!started)
+                {
+                    if (reserved)
+                        ai::bot_chat::Budget::Instance().Release(flightKey);
+                    ai::bot_chat::Budget::Instance().CancelGroupClaim(flightGroup, flightKey);
+                }
+                if (started)
                     break;
                 continue;
             }
@@ -1641,28 +2412,6 @@ void PlayerbotAI::UpdateAIInternal(uint32 elapsed, bool minimal)
         for (std::list<ChatQueuedReply>::iterator i = delayedResponses.begin(); i != delayedResponses.end(); ++i)
         {
             chatReplies.push(*i);
-        }
-    }
-    else
-    {
-        // 2026-09-19 [CHAT TIMING] -- TEMPORARY, read-only peek (no pop, no
-        // mutation -- chatReplies/chatReplyInFlight behavior is completely
-        // unchanged). Only taken while a PREVIOUS reply for this same bot
-        // is still in flight; logs the case where the FRONT entry's own
-        // checkTime has already elapsed but dispatch is blocked purely by
-        // the single-flight chatReplyInFlight gate, i.e. Hans's "wachten op
-        // chatReplyInFlight" stage. May log once per tick for as long as
-        // the block lasts -- acceptable for a short, targeted trace; remove
-        // together with the rest of [CHAT TIMING].
-        std::scoped_lock lock(chatRepliesMutex);
-        if (!chatReplies.empty())
-        {
-            ChatQueuedReply const& front = chatReplies.front();
-            if (front.m_allowReply && front.m_time && time(0) >= front.m_time)
-            {
-                sLog.outString("[CHAT TIMING] bot=%s stage=wait-inflight t=%ld checkTime=%ld pendingChatReplyStarted=%ld msg=%s",
-                    bot ? bot->GetName() : "(null)", (long)time(0), (long)front.m_time, (long)pendingChatReplyStarted, front.m_msg.c_str());
-            }
         }
     }
     // logout if logout timer is ready or if instant logout is possible
@@ -1702,12 +2451,56 @@ void PlayerbotAI::UpdateAIInternal(uint32 elapsed, bool minimal)
         return;
     }
 
+    // Duel watchdog. A bot that is not in a duel pays for two member reads.
+    // Ahead of the packet handlers, so a request is seen (and its age starts)
+    // before the bot's own "accept duel" answers it.
+    if (bot->m_duel || duelWatchId)
+        UpdateDuelWatchdog();
+
+#ifdef MANGOSBOT_ZERO
+    // WARLOCK_PET_AUTOCAST_FIX_20261120: one atomic load per tick unless a
+    // SMSG_PET_SPELLS event (or AI attach) is pending.
+    if (warlockPetSpellsDirty.load(std::memory_order_acquire))
+        ProcessWarlockPetAutocast();
+#endif
+
     SC_PHASE("UpdateAIInternal.botOutgoingPackets", bot ? bot->GetName() : "(null)");
-    botOutgoingPacketHandlers.Handle(helper);
+    botOutgoingPacketHandlers.Handle(helper, bot->GetObjectGuid());
     SC_PHASE("UpdateAIInternal.masterIncomingPackets", bot ? bot->GetName() : "(null)");
     masterIncomingPacketHandlers.Handle(helper);
     SC_PHASE("UpdateAIInternal.masterOutgoingPackets", bot ? bot->GetName() : "(null)");
     masterOutgoingPacketHandlers.Handle(helper);
+
+    // TRAVEL_LIFECYCLE_20261122: status bookkeeping must not compete with
+    // mail/packet actions at relevance 100 or ordinary service actions. Reuse
+    // CheckStatus and its existing five-second clock, after native packets
+    // and before selecting an action. Never run travel during death, combat,
+    // sickness hold, taxi/transport, forced orders or an async PREPARE search.
+    if (!IsRealPlayer() && IsStateActive(BotState::BOT_STATE_NON_COMBAT) && bot->IsAlive() &&
+        !bot->HasFlag(PLAYER_FLAGS, PLAYER_FLAGS_GHOST) && !bot->IsInCombat() &&
+        !bot->IsTaxiFlying() && !bot->GetTransport() && !ResurrectionSicknessBlocksActivity(bot))
+    {
+        time_t const now = time(nullptr);
+        auto* nextCheck = aiObjectContext->GetValue<time_t>("manual time", "next travel check");
+        TravelTarget* target = aiObjectContext->GetValue<TravelTarget*>("travel target")->Get();
+        if (target && target->IsActive() && !target->IsForced() && nextCheck->Get() <= now)
+        {
+            TravelStatus const old = target->GetStatus();
+            int32 const timeLeft = target->GetTimeLeft();
+            drt_req_diag::ByScope drtBy(drt_req_diag::Watched(bot), "lifecycle"); // DRT_REQ_DIAG_20261127 (TEMP)
+            if (!target->ReleaseLeashedOwnTarget())
+                target->CheckStatus("ai_lifecycle");
+            nextCheck->Set(now + 5);
+            if (old != target->GetStatus())
+            {
+                for (char const* value : {"travel target active", "travel target working", "travel target traveling", "travel target ready"})
+                    aiObjectContext->GetValue<bool>(value)->Reset();
+                Log::Instance().out(LOG_BOT_DIAG,
+                    "[TravelLifecycle] bot=%s guid=%u event=status_check old_status=%u new_status=%u old_time_left_ms=%d source=before_action",
+                    bot->GetName(), bot->GetGUIDLow(), uint32(old), uint32(target->GetStatus()), timeLeft);
+            }
+        }
+    }
 
     SC_PHASE("UpdateAIInternal.DoNextAction", bot ? bot->GetName() : "(null)");
 	DoNextAction(minimal);
@@ -1808,6 +2601,7 @@ void PlayerbotAI::Reset(bool full)
         RESET_AI_VALUE(LastMovement&,"last taxi");
 
         TravelTarget* target = AI_VALUE(TravelTarget*, "travel target");
+        QuestLevelingDiag::TravelStatusReason why(QuestLevelingDiag::IsFocusBot(bot->GetGUIDLow()), "ai_reset", "full_reset"); // TRAVEL_STEP_DIAG_20261015
         sTravelMgr.SetNullTravelTarget(target);
         target->SetStatus(TravelStatus::TRAVEL_STATUS_EXPIRED);
         target->SetExpireIn(1000);
@@ -1825,9 +2619,19 @@ void PlayerbotAI::Reset(bool full)
 
         StopMoving();
 
-        jumpTime = 0;
-        fallAfterJump = false;
-        ResetJumpDestination();
+        // JUMP_LANDING_FIX_20261101: a jump in progress used to be dropped here
+        // (jumpTime = 0) without a landing, leaving the bot at its jump height
+        // with m_fallStartZ set (CanMove() false). Land it: on the ground at the
+        // stored landing point (or under the bot), unless the bot is being
+        // teleported / was moved away, then only the jump/fall state is cleared.
+        if (jumpTime)
+            LandPendingJump();
+        else
+        {
+            jumpTime = 0;
+            fallAfterJump = false;
+            ResetJumpDestination();
+        }
 
         WorldSession* botWorldSessionPtr = bot->GetSession();
         bool logout = botWorldSessionPtr->ShouldLogOut(time(nullptr));
@@ -2231,6 +3035,51 @@ void PlayerbotAI::HandleBotOutgoingPacket(const WorldPacket& packet)
             }
 #endif
 
+            // NO_BOT_YELL_20261018: receive-side yell filter. It runs right
+            // after the header parse, before the sender/account lookups,
+            // reply rolls, context recording, ChatReplyAction queueing and
+            // any LLM work. Yells from other bots stop here, so no bot-to-bot
+            // yell chain is possible. Real-player yells reach at most a few
+            // bots (global window cap plus a per-bot cooldown). See BotYell.h.
+            if (msgtype == CHAT_MSG_YELL &&
+                ai::bot_yell::PolicyActive(sPlayerbotAIConfig.botYellMode))
+            {
+                bool const fromSelf = guid1 == bot->GetObjectGuid();
+                bool senderIsBot = true;
+                if (!fromSelf)
+                {
+                    Player* sender = sObjectMgr.GetPlayer(guid1);
+                    if (sender && sender->GetSession())
+                    {
+                        std::string const& addr = sender->GetSession()->GetRemoteAddress();
+                        senderIsBot = addr == "disconnected/bot" || addr == "<BOT>";
+                    }
+                }
+
+                bool const mentioned = !fromSelf && !senderIsBot &&
+                    ChatHelper::isNameMentioned(message, bot->GetName());
+
+                if (ai::bot_yell::AcceptIncomingYell(sPlayerbotAIConfig.botYellMode,
+                        fromSelf, senderIsBot, bot->GetObjectGuid().GetRawValue(), time(nullptr),
+                        sPlayerbotAIConfig.botYellReplyCooldown,
+                        sPlayerbotAIConfig.botYellReplyGlobalMax,
+                        sPlayerbotAIConfig.botYellReplyGlobalWindow, mentioned,
+                        ai::bot_yell::ReplyLimiter::Instance()) == ai::bot_yell::IncomingYell::IGNORE)
+                {
+                    static std::atomic<uint32> ignoredFromBots{0};
+                    static std::atomic<uint32> ignoredFromPlayers{0};
+                    uint32 const n = senderIsBot ? ++ignoredFromBots : ++ignoredFromPlayers;
+                    if (n == 1 || n % 500 == 0)
+                        sLog.outBasic("NO_BOT_YELL_20261018 event=recv_ignore sender=%s bot=%s total=%u",
+                            senderIsBot ? "bot" : "player", bot->GetName(), n);
+                    return;
+                }
+
+                if (!fromSelf)
+                    sLog.outBasic("NO_BOT_YELL_20261018 event=recv_accept bot=%s sender_guid=%u mentioned=%u",
+                        bot->GetName(), guid1.GetCounter(), uint32(mentioned));
+            }
+
             bool isAiChat = IsLlmChatCapable();
 
             if (m_recordIncommingMessages)
@@ -2287,6 +3136,44 @@ void PlayerbotAI::HandleBotOutgoingPacket(const WorldPacket& packet)
 
             if (guid1 != bot->GetObjectGuid()) // do not reply to self
             {
+                // Bot-authored World chat cannot produce an LLM reply when World
+                // is in LLMBlockedReplyChannels. Skip last-said GetValue and the
+                // rest of this handler for that case. LFG/LFM, WTB, toxic-link
+                // and Thunderfury replies stay on the existing path below.
+                // Real-player World chat, party/guild/whisper, memory and
+                // ComeToSpeaker are not gated here.
+                if (msgtype == CHAT_MSG_CHANNEL && chanName == "World" &&
+                    sPlayerbotAIConfig.llmBlockedReplyChannels.find(ChatChannelSource::SRC_WORLD)
+                        != sPlayerbotAIConfig.llmBlockedReplyChannels.end())
+                {
+                    uint32 accountId = sObjectMgr.GetPlayerAccountIdByGUID(guid1);
+                    bool senderIsFreeBot = sPlayerbotAIConfig.IsInRandomAccountList(accountId);
+                    if (!senderIsFreeBot)
+                    {
+                        senderIsFreeBot = sPlayerbotAIConfig.IsFreeAltBot(guid1);
+                        if (senderIsFreeBot)
+                        {
+                            Player* sender = sObjectMgr.GetPlayer(guid1);
+                            if (sender && IsRealPlayer(sender))
+                                senderIsFreeBot = false;
+                        }
+                    }
+
+                    if (senderIsFreeBot)
+                    {
+                        bool keepLegacySpecial =
+                            boost::algorithm::istarts_with(message, "LFG") ||
+                            boost::algorithm::istarts_with(message, "LFM") ||
+                            boost::algorithm::istarts_with(message, "WTB") ||
+                            boost::algorithm::istarts_with(message, sPlayerbotAIConfig.toxicLinksPrefix) ||
+                            (message.find("Hitem:") != std::string::npos &&
+                             ChatHelper::ExtractAllItemIds(message).count(19019));
+
+                        if (!keepLegacySpecial)
+                            return;
+                    }
+                }
+
                 // try to always reply to real player
                 time_t lastChat = GetAiObjectContext()->GetValue<time_t>("last said", "chat")->Get();
                 bool isPaused = time(0) < lastChat;
@@ -2308,27 +3195,93 @@ void PlayerbotAI::HandleBotOutgoingPacket(const WorldPacket& packet)
                     }
                 }
 
+                // BOT_CHAT_BUDGET_FIX_20261019: every bot session is a bot here,
+                // also ".bot add" alts that are neither random nor free alt
+                // bots. Same test as IsRealPlayer(); they used to pass as real
+                // players and could answer each other without limit.
+                if (!isFromFreeBot)
+                {
+                    Player* sender = sObjectMgr.GetPlayer(guid1);
+                    if (sender && sender != bot && sender->GetSession() &&
+                        ai::bot_chat::IsBotSessionAddress(sender->GetSession()->GetRemoteAddress()))
+                        isFromFreeBot = true;
+                }
+
                 bool isMentioned = ChatHelper::isNameMentioned(message, bot->GetName());
 
                 ChatChannelSource chatChannelSource = GetChatChannelSource(bot, msgtype, chanName);
 
-                // Bot-authored party messages cannot produce an LLM reply when
-                // LLMBotToBotChatChance is zero, but they are still useful context.
-                if (isAiChat && isFromFreeBot &&
-                    chatChannelSource == ChatChannelSource::SRC_PARTY &&
-                    !sPlayerbotAIConfig.llmBotToBotChatChance)
+                // BOT_CHAT_BUDGET_20261019: bot-to-bot LLM is scene policy, not
+                // LLMBotToBotChatChance. Open world is ignored. Combat is
+                // context only. Party and dungeon may reply, one bot per
+                // group window. See BotChatBudget.h. NO_BOT_YELL is untouched
+                // and already returned above for yells it rejects.
+                bool sceneAdmitted = false;
+                if (isAiChat && isFromFreeBot)
                 {
-                    QueueChatContext(msgtype, guid1, message, chanName, name);
-                    return;
+                    ai::bot_chat::Facts facts;
+                    facts.senderIsBot = true;
+                    facts.inCombat = sServerFacade.IsInCombat(bot);
+                    if (Map* map = bot->GetMap())
+                        facts.inDungeon = map->IsDungeon() || map->IsRaid();
+                    if (Group* group = bot->GetGroup())
+                        facts.sameGroup = group->IsMember(guid1);
+
+                    switch (chatChannelSource)
+                    {
+                    case ChatChannelSource::SRC_WHISPER: facts.channel = ai::bot_chat::Channel::Whisper; break;
+                    case ChatChannelSource::SRC_PARTY:
+                    case ChatChannelSource::SRC_RAID:    facts.channel = ai::bot_chat::Channel::Party; break;
+                    case ChatChannelSource::SRC_SAY:     facts.channel = ai::bot_chat::Channel::Say; break;
+                    case ChatChannelSource::SRC_YELL:    facts.channel = ai::bot_chat::Channel::Yell; break;
+                    case ChatChannelSource::SRC_EMOTE:
+                    case ChatChannelSource::SRC_TEXT_EMOTE: facts.channel = ai::bot_chat::Channel::Emote; break;
+                    case ChatChannelSource::SRC_GUILD:   facts.channel = ai::bot_chat::Channel::Guild; break;
+                    case ChatChannelSource::SRC_WORLD:
+                    case ChatChannelSource::SRC_GENERAL:
+                    case ChatChannelSource::SRC_TRADE:
+                    case ChatChannelSource::SRC_LOOKING_FOR_GROUP:
+                    case ChatChannelSource::SRC_LOCAL_DEFENSE:
+                    case ChatChannelSource::SRC_WORLD_DEFENSE:
+                    case ChatChannelSource::SRC_GUILD_RECRUITMENT:
+                        facts.channel = ai::bot_chat::Channel::Public;
+                        break;
+                    default:
+                        facts.channel = ai::bot_chat::Channel::Other;
+                        break;
+                    }
+
+                    ai::bot_chat::Verdict const verdict = ai::bot_chat::Decide(facts);
+                    if (verdict == ai::bot_chat::Verdict::Ignore)
+                        return;
+
+                    if (verdict == ai::bot_chat::Verdict::ContextOnly)
+                    {
+                        QueueChatContext(msgtype, guid1, message, chanName, name);
+                        return;
+                    }
+
+                    uint32 groupId = 0;
+                    if (Group* group = bot->GetGroup())
+                        groupId = group->GetId();
+
+                    // BOT_CHAT_BUDGET_FIX_20261019: claim only; the window and the
+                    // conversation counters move when the LLM call starts
+                    // (ChatReplyDo), and a dropped claim is cancelled.
+                    if (!ai::bot_chat::Budget::Instance().TryClaimGroup(
+                            groupId, bot->GetObjectGuid().GetRawValue(), guid1.GetRawValue(),
+                            time(nullptr), facts.inDungeon))
+                    {
+                        QueueChatContext(msgtype, guid1, message, chanName, name);
+                        return;
+                    }
+
+                    sceneAdmitted = true;
                 }
 
                 // Detect when a real party member explicitly addresses another
                 // member instead of this bot.
                 std::vector<ObjectGuid> namedOtherMemberGuids;
-                // Guild counterpart of namedOtherMemberGuids, populated below
-                // (GUILD-only). Declared here (rather than nested inside the
-                // "else if" block below) so the generic guild top-N gate,
-                // further down, can check it stayed empty for this message.
                 std::vector<ObjectGuid> namedOtherGuildMemberGuids;
                 if (isAiChat && !isFromFreeBot && !isMentioned &&
                     chatChannelSource == ChatChannelSource::SRC_PARTY)
@@ -2346,167 +3299,11 @@ void PlayerbotAI::HandleBotOutgoingPacket(const WorldPacket& packet)
                         }
                     }
                 }
-                // Same detection for guild chat, entirely self-contained so
-                // it never touches namedOtherMemberGuids/addressedGuid/
-                // wonInterjection above (those stay PARTY-only, untouched)
-                // and never reaches the PARTY interjection roll below (which
-                // is hardcoded to bot->GetGroup() and would be meaningless
-                // for a guild-mate who isn't in this bot's party).
-                //
-                // Mirrors the PARTY roll's intent -- an online guild member
-                // is named, so this bot normally stands down, but a second,
-                // independent hash-based lottery (same deterministic
-                // gate-then-winner-take-max shape, same
-                // AiPlayerbot.PartyInterjectionChance knob) lets exactly one
-                // other guild bot occasionally reply anyway -- except the
-                // candidate pool here is the guild roster via
-                // Guild::BroadcastWorker() (existing API, no DB query per
-                // chat message), never bot->GetGroup().
-                else if (isAiChat && !isFromFreeBot && !isMentioned &&
-                    chatChannelSource == ChatChannelSource::SRC_GUILD)
+                else if (PlayerbotGuildConversation::TryHandleNamedOutgoing(this, bot,
+                    chatChannelSource, isAiChat, isFromFreeBot, isMentioned, msgtype, guid1,
+                    message, chanName, name, namedOtherGuildMemberGuids))
                 {
-                    if (uint32 guildId = bot->GetGuildId())
-                    {
-                        if (Guild* guild = sGuildMgr.GetGuildById(guildId))
-                        {
-                            auto collectNamedGuildMember = [&](Player* member)
-                            {
-                                if (!member || member->GetObjectGuid() == guid1)
-                                    return;
-
-                                if (ChatHelper::isNameMentioned(message, member->GetName()))
-                                    namedOtherGuildMemberGuids.push_back(member->GetObjectGuid());
-                            };
-
-                            guild->BroadcastWorker(collectNamedGuildMember, bot);
-
-                            if (namedOtherGuildMemberGuids.size() == 1)
-                            {
-                                ObjectGuid guildAddressedGuid = namedOtherGuildMemberGuids.front();
-
-                                // Guild turn-taking: a human-to-human address
-                                // (neither side has an active PlayerbotAI,
-                                // checked value-only via the registry, never
-                                // sObjectMgr.GetPlayer()/IsRealPlayer() in
-                                // this cross-thread path) pauses GENERIC
-                                // guild messages from either side for 15s --
-                                // see PlayerbotChatRegistry.h. guildId here
-                                // is the same direct bot->GetGuildId() read
-                                // this pre-existing block already relies on
-                                // above; unrelated to the registry's own
-                                // published-guildId staleness story.
-                                if (!PlayerbotChatRegistry::IsRegistered(guid1) &&
-                                    !PlayerbotChatRegistry::IsRegistered(guildAddressedGuid))
-                                {
-                                    PlayerbotChatRegistry::NoteGuildAddressing(guildId, guid1, guildAddressedGuid);
-                                }
-
-                                bool wonGuildInterjection = false;
-
-                                std::vector<ObjectGuid> guildCandidateGuids;
-
-                                // Candidate pool: every online bot in the
-                                // guild, including this bot itself -- NOT
-                                // excluded via BroadcastWorker's `except`,
-                                // since the winner-take-max check below needs
-                                // this bot present in the same pool every
-                                // other guild bot sees, or it could never win
-                                // and every bot would be scoring a different
-                                // set. Only the sender and the addressed
-                                // member are excluded, in the lambda.
-                                auto collectGuildCandidate = [&](Player* member)
-                                {
-                                    if (!member || !GetBotAI(member))
-                                        return;
-
-                                    if (member->GetObjectGuid() == guid1 ||
-                                        member->GetObjectGuid() == guildAddressedGuid)
-                                        return;
-
-                                    guildCandidateGuids.push_back(member->GetObjectGuid());
-                                };
-
-                                guild->BroadcastWorker(collectGuildCandidate);
-
-                                if (!guildCandidateGuids.empty())
-                                {
-                                    const time_t messageEpoch = time(nullptr);
-
-                                    std::string gateKey =
-                                        std::to_string(guid1.GetCounter()) + "|" + message + "|" +
-                                        std::to_string(static_cast<uint32>(chatChannelSource)) + "|" +
-                                        std::to_string(messageEpoch) + "|guildgate";
-
-                                    uint32 gateRoll =
-                                        static_cast<uint32>(std::hash<std::string>()(gateKey) % 100);
-
-                                    if (gateRoll < sPlayerbotAIConfig.partyInterjectionChance)
-                                    {
-                                        ObjectGuid winnerGuid = guildCandidateGuids.front();
-
-                                        std::string firstWinnerKey =
-                                            std::to_string(guid1.GetCounter()) + "|" + message + "|" +
-                                            std::to_string(static_cast<uint32>(chatChannelSource)) + "|" +
-                                            std::to_string(messageEpoch) + "|" +
-                                            std::to_string(winnerGuid.GetCounter()) + "|guildwinner";
-
-                                        uint64 bestScore = std::hash<std::string>()(firstWinnerKey);
-
-                                        for (size_t i = 1; i < guildCandidateGuids.size(); ++i)
-                                        {
-                                            ObjectGuid const& candidate = guildCandidateGuids[i];
-
-                                            std::string winnerKey =
-                                                std::to_string(guid1.GetCounter()) + "|" + message + "|" +
-                                                std::to_string(static_cast<uint32>(chatChannelSource)) + "|" +
-                                                std::to_string(messageEpoch) + "|" +
-                                                std::to_string(candidate.GetCounter()) + "|guildwinner";
-
-                                            uint64 score = std::hash<std::string>()(winnerKey);
-                                            if (score > bestScore)
-                                            {
-                                                bestScore = score;
-                                                winnerGuid = candidate;
-                                            }
-                                        }
-
-                                        if (winnerGuid == bot->GetObjectGuid())
-                                        {
-                                            time_t lastInterjection =
-                                                GetAiObjectContext()->GetValue<time_t>(
-                                                    "last said", "interjection")->Get();
-
-                                            if (time(0) >= lastInterjection)
-                                            {
-                                                GetAiObjectContext()->GetValue<time_t>(
-                                                    "last said", "interjection")->Set(
-                                                        time(0) + urand(45, 90));
-
-                                                wonGuildInterjection = true;
-                                            }
-                                        }
-                                    }
-                                }
-
-                                if (!wonGuildInterjection)
-                                {
-                                    QueueChatContext(msgtype, guid1, message, chanName, name);
-                                    return;
-                                }
-
-                                MANGOS_ASSERT(!message.empty());
-                                QueueChatResponse(msgtype, guid1, guildAddressedGuid, message, chanName, name, isAiChat, true);
-                                GetAiObjectContext()->GetValue<time_t>("last said", "chat")->Set(time(0) + urand(5, 25));
-                                return;
-                            }
-
-                            if (!namedOtherGuildMemberGuids.empty())
-                            {
-                                QueueChatContext(msgtype, guid1, message, chanName, name);
-                                return;
-                            }
-                        }
-                    }
+                    return;
                 }
 
                 ObjectGuid addressedGuid;
@@ -2596,7 +3393,7 @@ void PlayerbotAI::HandleBotOutgoingPacket(const WorldPacket& packet)
                     }
                 }
 
-                if (!isAiChat || isFromFreeBot)
+                if ((!isAiChat || isFromFreeBot) && !sceneAdmitted)
                 {
                     // random bot speaks, chat CD
                     if ((isFromFreeBot || isAiChat) && isPaused)
@@ -2655,75 +3452,30 @@ void PlayerbotAI::HandleBotOutgoingPacket(const WorldPacket& packet)
                     return;
                 }
 
-                if (isAiChat && !isFromFreeBot && !isMentioned &&
-                    chatChannelSource == ChatChannelSource::SRC_GUILD &&
-                    !wonInterjection &&
-                    namedOtherGuildMemberGuids.empty())
+                if (PlayerbotGuildConversation::TryHandleGenericOutgoing(this, bot,
+                    isAiChat, isFromFreeBot, isMentioned, wonInterjection,
+                    chatChannelSource, msgtype, guid1, message, chanName, name,
+                    namedOtherGuildMemberGuids))
                 {
-                    // Value-only cross-bot read: no Guild::BroadcastWorker,
-                    // no GuildMgr, no ObjectAccessor::FindPlayer, no
-                    // GetBotAI(other), no Player*/PlayerbotAI*/Engine* of
-                    // other bots -- see PlayerbotChatRegistry.h. Does not
-                    // re-read bot->GetGuildId() here either: the registry
-                    // already holds this bot's last-published guildId (kept
-                    // fresh by the throttled check in UpdateAIInternal())
-                    // and uses it internally for the snapshot. One read
-                    // serves both the turn-taking pause check below and the
-                    // top-N candidate set, rather than two registry calls.
-                    PlayerbotChatRegistry::GuildResponderSnapshot snapshot =
-                        PlayerbotChatRegistry::GetGuildResponders(
-                            bot->GetObjectGuid().GetCounter(), sPlayerbotAIConfig.llmEnabled);
+                    return;
+                }
 
-                    // Guild turn-taking pause: independent of
-                    // GuildMaxResponders (applies even when that's 0/
-                    // unlimited) -- a human-to-human exchange should not be
-                    // crowded by bot replies either way. See
-                    // PlayerbotChatRegistry.h.
-                    if (PlayerbotChatRegistry::IsGuildAddressingPaused(snapshot.guildId, guid1.GetCounter()))
-                    {
-                        QueueChatContext(msgtype, guid1, message, chanName, name);
+                // BOT_CHAT_BUDGET_20261019: an undirected public or guild line
+                // from a real player is offered to at most four bots. Whisper,
+                // a name mention, and party/raid chat are not crowd-capped;
+                // the in-flight cap of four still applies when generation starts.
+                if (isAiChat && !isFromFreeBot && !isMentioned &&
+                    msgtype != CHAT_MSG_WHISPER &&
+                    chatChannelSource != ChatChannelSource::SRC_PARTY &&
+                    chatChannelSource != ChatChannelSource::SRC_RAID)
+                {
+                    std::string crowdRaw = std::to_string(guid1.GetCounter()) + "|" +
+                        std::to_string(static_cast<uint32>(chatChannelSource)) + "|" +
+                        message + "|" + std::to_string(time(nullptr) / 2);
+                    uint64_t const crowdKey = static_cast<uint64_t>(std::hash<std::string>{}(crowdRaw));
+                    if (!ai::bot_chat::Budget::Instance().TryAdmitCrowd(
+                            crowdKey, bot->GetObjectGuid().GetRawValue(), time(nullptr)))
                         return;
-                    }
-
-                    if (sPlayerbotAIConfig.guildMaxResponders &&
-                        snapshot.candidates.size() > sPlayerbotAIConfig.guildMaxResponders)
-                    {
-                        std::vector<std::pair<uint64, uint32>> scored;
-                        scored.reserve(snapshot.candidates.size());
-                        for (uint32 candidateCounter : snapshot.candidates)
-                        {
-                            std::string key =
-                                std::to_string(guid1.GetCounter()) + "|" + message + "|" +
-                                chanName + "|" + std::to_string(snapshot.guildId) + "|" +
-                                std::to_string(candidateCounter) + "|guildresponder";
-                            scored.emplace_back(std::hash<std::string>()(key), candidateCounter);
-                        }
-
-                        std::partial_sort(scored.begin(),
-                            scored.begin() + sPlayerbotAIConfig.guildMaxResponders, scored.end(),
-                            [](std::pair<uint64, uint32> const& a, std::pair<uint64, uint32> const& b)
-                            {
-                                if (a.first != b.first)
-                                    return a.first > b.first;
-                                return a.second > b.second;
-                            });
-
-                        bool selected = false;
-                        for (size_t i = 0; i < sPlayerbotAIConfig.guildMaxResponders; ++i)
-                        {
-                            if (scored[i].second == bot->GetObjectGuid().GetCounter())
-                            {
-                                selected = true;
-                                break;
-                            }
-                        }
-
-                        if (!selected)
-                        {
-                            QueueChatContext(msgtype, guid1, message, chanName, name);
-                            return;
-                        }
-                    }
                 }
 
                 MANGOS_ASSERT(!message.empty());
@@ -2804,7 +3556,7 @@ void PlayerbotAI::HandleBotOutgoingPacket(const WorldPacket& packet)
             float ox = dest_calculated.getX();
             float oy = dest_calculated.getY();
             float oz = dest_calculated.getZ();
-            bot->UpdateAllowedPositionZ(ox, oy, oz);
+            ai::ResolveWalkZ(bot, ox, oy, oz); // LAVA_RING_FIX_20261028
             // set to fall after land if not at the ground
             if (fabs(oz - dest_calculated.getZ()) > 5.0f)
             {
@@ -2848,6 +3600,7 @@ void PlayerbotAI::HandleBotOutgoingPacket(const WorldPacket& packet)
         uint32 curTime = sWorld.GetCurrentMSTime();
         jumpTime = curTime + sWorld.GetAverageDiff() + (uint32)(timeToLand * static_cast<uint32>(IN_MILLISECONDS)) + 1000;
         SetJumpDestination(dest_calculated);
+        jumpFixArmed = false; // JUMP_LANDING_FIX_20261101: a knockback is never recovered by the stuck-jump net
 
         // set highest jump point to relocate
         WorldPosition highestPoint = dest_calculated;
@@ -2862,6 +3615,24 @@ void PlayerbotAI::HandleBotOutgoingPacket(const WorldPacket& packet)
         sLog.outDetail("%s: KNOCKBACK x: %f, y: %f, z: %f, time: %f, dist: %f, maxHeight: %f inPlace: %u, landTime: %u", bot->GetName(), dest_calculated.getX(), dest_calculated.getY(), dest_calculated.getZ(), timeToLand, distToLand, maxHeight, jumpInPlace, jumpTime);
         return;
     }
+#ifdef MANGOSBOT_ZERO
+    case SMSG_PET_SPELLS:
+        // WARLOCK_PET_AUTOCAST_FIX_20261120: native pet-spellbook event
+        // (summon, load, learn, untrain, unsummon). This can run off the
+        // owner thread, so only raise the flag; the pet is read and changed
+        // later by ProcessWarlockPetAutocast() on the owner thread.
+        warlockPetSpellsDirty.store(true, std::memory_order_release);
+        return;
+#endif
+    case SMSG_LOOT_RESPONSE:
+        botOutgoingPacketHandlers.AddPacket(packet, bot ? bot->GetObjectGuid() : ObjectGuid());
+        return;
+    case SMSG_ITEM_PUSH_RESULT:
+        // Item entered the bags. Drop the selection; do not walk the inventory on this thread.
+        if (bot)
+            ItemUsageValue::InvalidateFutureGearCache(bot->GetGUIDLow());
+        botOutgoingPacketHandlers.AddPacket(packet);
+        return;
 	default:
 		// log group invite arrivals so we
 		// can verify the auto-accept handler fires. If we see this line in
@@ -2980,6 +3751,7 @@ void PlayerbotAI::PrepareForUrgentTransition()
     }
 
     StopMoving();
+    ElevLegDiagEvent(this, bot, aiObjectContext->GetValue<LastMovement&>("last movement")->Get(), "PrepareForUrgentTransition", "leg_clear", "reason=lastmove_clear"); // TEMP ELEV_LEG_DIAG
     aiObjectContext->GetValue<LastMovement&>("last movement")->Get().clear();
     aiObjectContext->GetValue<LastMovement&>("last area trigger")->Get().clear();
 }
@@ -2998,11 +3770,25 @@ bool PlayerbotAI::ProcessPendingTransition()
 
     if (!state.triggerId)
         return false;
-    if (IsAreaTriggerRelaySuppressed()) { ClearPendingTransition(state.triggerId, true); return false; }
+    if (!bot->IsAlive() && !bot->HasFlag(PLAYER_FLAGS, PLAYER_FLAGS_GHOST))
+    {
+        ClearPendingTransition(state.triggerId, true);
+        return false;
+    }
+    // TEMP DRT-DIAG: log only; every branch below is unchanged.
+    bool const drt = drtdiag::Active(bot);
+    if (IsAreaTriggerRelaySuppressed())
+    {
+        if (drt && drtdiag::Allow(bot, drtdiag::EV_PENDING, drtdiag::STEADY_INTERVAL_MS, 1))
+            drtdiag::Out(bot, "pending", "ACTION_SUPPRESSED", "trigger=%u reason=relay_suppressed_dungeon_clear", state.triggerId);
+        ClearPendingTransition(state.triggerId, true); return false;
+    }
 
     uint32 const now = WorldTimer::getMSTime();
     if (WorldTimer::getMSTimeDiff(state.startedAtMs, now) >= TRANSITION_TIMEOUT_MS)
     {
+        if (drt && drtdiag::Allow(bot, drtdiag::EV_PENDING, drtdiag::STEADY_INTERVAL_MS, 2)) // TEMP DRT-DIAG
+            drtdiag::Out(bot, "pending", "TRANSITION_GAVE_UP", "trigger=%u reason=timeout_ms attempts=%u", state.triggerId, state.attempts);
         ClearPendingTransition(state.triggerId, true);
         return false;
     }
@@ -3049,6 +3835,9 @@ bool PlayerbotAI::ProcessPendingTransition()
 
     if (state.attempts >= MAX_TRANSITION_ATTEMPTS)
     {
+        if (drt && drtdiag::Allow(bot, drtdiag::EV_PENDING, drtdiag::STEADY_INTERVAL_MS, 3)) // TEMP DRT-DIAG
+            drtdiag::Out(bot, "pending", "TRANSITION_GAVE_UP", "trigger=%u reason=max_attempts attempts=%u in05=%u",
+                state.triggerId, state.attempts, unsigned(insideTrigger));
         ClearPendingTransition(state.triggerId, true);
         return false;
     }
@@ -3067,9 +3856,23 @@ bool PlayerbotAI::ProcessPendingTransition()
     triggerPacket.rpos(0);
 
     if (insideTrigger)
+    {
+        // TEMP DRT-DIAG: pre-call snapshot; the call itself is unchanged.
+        drtdiag::ZoneState const drtPre = drt ? drtdiag::Zone(state.triggerId, bot) : drtdiag::ZoneState();
+        uint32 const drtMapBefore = bot->GetMapId();
+        if (drt)
+            g_drtAreaTriggerResult = nullptr;
         bot->GetSession()->HandleAreaTriggerOpcode(triggerPacket);
+        if (drt)
+            drtdiag::LogHandlerResult(bot, "pending_transition", state.triggerId, drtPre, drtMapBefore);
+    }
     else
+    {
+        if (drt && drtdiag::Allow(bot, drtdiag::EV_PENDING, drtdiag::STEADY_INTERVAL_MS, 4)) // TEMP DRT-DIAG
+            drtdiag::Out(bot, "pending", "TRIGGER_NOT_REACHED", "trigger=%u reason=retry_reach attempt=%u",
+                state.triggerId, state.attempts + 1);
         DoSpecificAction("reach area trigger", Event("transition retry", triggerPacket), true);
+    }
 
     return true;
 }
@@ -3091,6 +3894,7 @@ void PlayerbotAI::ClearPendingTransition(uint32 expectedTriggerId, bool stopMove
         return;
 
     StopMoving();
+    ElevLegDiagEvent(this, bot, aiObjectContext->GetValue<LastMovement&>("last movement")->Get(), "ClearPendingTransition", "leg_clear", "reason=lastmove_clear"); // TEMP ELEV_LEG_DIAG
     aiObjectContext->GetValue<LastMovement&>("last movement")->Get().clear();
     aiObjectContext->GetValue<LastMovement&>("last area trigger")->Get().clear();
     ResetAIInternalUpdateDelay();
@@ -3129,6 +3933,20 @@ void PlayerbotAI::ChangeEngine(BotState type)
 
     if (currentEngine != engine)
     {
+        // EXPLORATION_AT_GENERIC_20261106: the TRAVEL budget of an organic own
+        // trip pauses outside the non-combat engine (combat, dead, reaction)
+        // and resumes on return. TravelTarget decides whether it applies.
+        if (aiObjectContext && bot)
+        {
+            if (TravelTarget* travel = aiObjectContext->GetValue<TravelTarget*>("travel target")->Get())
+            {
+                if (ai::exploration_at::PausesInEngine(type == BotState::BOT_STATE_NON_COMBAT))
+                    travel->BeginTravelPause();
+                else
+                    travel->EndTravelPause();
+            }
+        }
+
         currentEngine = engine;
         currentState = type;
         ReInitCurrentEngine();
@@ -3177,7 +3995,17 @@ void PlayerbotAI::DoNextAction(bool min)
     bool minimal = !AllowActivity();
 
     SC_PHASE("DoNextAction.engineDoNextAction", bot ? bot->GetName() : "(null)");
-    currentEngine->DoNextAction(NULL, 0, (minimal || min), bot->IsTaxiFlying());
+    // LIVE_EXPORT_SCHED_20261018: every bot AI path (foreground, idle batch,
+    // hibernated) reaches the engine only here. Count and time are set together
+    // for this step, only while the live export wants them; no behaviour change.
+    if (sPlayerbotAIConfig.liveExportSchedulerActive)
+    {
+        lastAIExecMs.store(WorldTimer::getMSTime(), std::memory_order_relaxed);
+        aiExecCount.fetch_add(1, std::memory_order_relaxed);
+    }
+    bool const partyStallRan = currentEngine->DoNextAction(NULL, 0, (minimal || min), bot->IsTaxiFlying());
+    if (sPlayerbotAIConfig.partyStallTrace)
+        ai::botdiag::PartyStallNoteTick(this, partyStallRan);
     SC_PHASE("DoNextAction.afterEngine", bot ? bot->GetName() : "(null)");
 
     if (!bot->IsInWorld()) //Teleport out of bg
@@ -3632,6 +4460,7 @@ bool PlayerbotAI::PlayEmote(uint32 emote)
 
 bool PlayerbotAI::ContainsStrategy(StrategyType type)
 {
+    ai::party_search_diag::Timer timing(ai::party_search_diag::Contains);
     for (uint8 i = 0 ; i < (uint8)BotState::BOT_STATE_ALL; i++)
     {
         if(engines[i])
@@ -3734,6 +4563,7 @@ bool PlayerbotAI::IsMelee(Player* player, bool inGroup)
 
 bool PlayerbotAI::IsTank(Player* player, bool inGroup)
 {
+    ai::party_search_diag::Timer timing(ai::party_search_diag::Tank);
     PlayerbotAI* botAi = GetBotAI(player);
     if (botAi)
     {
@@ -3742,6 +4572,9 @@ bool PlayerbotAI::IsTank(Player* player, bool inGroup)
             return isTank;
     }
 
+    if (auto* sample = ai::party_search_diag::current)
+        sample->talentUnder10 += player->GetLevel() < 10;
+    ai::party_search_diag::Timer talentTiming(ai::party_search_diag::Talent);
     BotRoles botRoles = AiFactory::GetPlayerRoles(player);
 
     return (botRoles & BOT_ROLE_TANK) != 0;
@@ -3749,6 +4582,7 @@ bool PlayerbotAI::IsTank(Player* player, bool inGroup)
 
 bool PlayerbotAI::IsHeal(Player* player, bool inGroup)
 {
+    ai::party_search_diag::Timer timing(ai::party_search_diag::Heal);
     PlayerbotAI* botAi = GetBotAI(player);
     if (botAi)
     {
@@ -3757,9 +4591,46 @@ bool PlayerbotAI::IsHeal(Player* player, bool inGroup)
             return isHeal;
     }
 
+    if (auto* sample = ai::party_search_diag::current)
+        sample->talentUnder10 += player->GetLevel() < 10;
+    ai::party_search_diag::Timer talentTiming(ai::party_search_diag::Talent);
     BotRoles botRoles = AiFactory::GetPlayerRoles(player);
 
     return (botRoles & BOT_ROLE_HEALER) != 0;
+}
+
+StrategyType PlayerbotAI::GetPartyMemberRole(Player* player, bool ignoreTanks)
+{
+    if (ignoreTanks)
+        return IsHeal(player) ? STRATEGY_TYPE_HEAL : STRATEGY_TYPE_GENERIC;
+
+    // PARTY_ROLE_DEDUP_OPT_20261111: match the default inGroup role checks.
+    // A tank match in an earlier engine must still yield to a healer match later.
+    if (PlayerbotAI* candidateAI = GetBotAI(player))
+    {
+        ai::party_search_diag::Timer timing(ai::party_search_diag::Contains);
+        StrategyType role = STRATEGY_TYPE_GENERIC;
+        for (Engine* engine : candidateAI->engines)
+        {
+            if (!engine)
+                continue;
+            StrategyType const fallback = role == STRATEGY_TYPE_TANK ? STRATEGY_TYPE_GENERIC : STRATEGY_TYPE_TANK;
+            StrategyType const match = engine->FindPreferredStrategyType(STRATEGY_TYPE_HEAL, fallback);
+            if (match == STRATEGY_TYPE_HEAL)
+                return match;
+            if (match == STRATEGY_TYPE_TANK)
+                role = match;
+        }
+        return role;
+    }
+
+    if (auto* sample = ai::party_search_diag::current)
+        sample->talentUnder10 += player->GetLevel() < 10;
+    ai::party_search_diag::Timer talentTiming(ai::party_search_diag::Talent);
+    BotRoles const roles = AiFactory::GetPlayerRoles(player);
+    if (roles & BOT_ROLE_HEALER)
+        return STRATEGY_TYPE_HEAL;
+    return (roles & BOT_ROLE_TANK) ? STRATEGY_TYPE_TANK : STRATEGY_TYPE_GENERIC;
 }
 
 namespace MaNGOS
@@ -4588,8 +5459,27 @@ bool PlayerbotAI::SayToRaid(std::string msg)
     return true;
 }
 
-bool PlayerbotAI::Yell(std::string msg, bool likePlayer)
+bool PlayerbotAI::Yell(std::string msg, bool likePlayer, ai::bot_yell::Origin origin)
 {
+    // NO_BOT_YELL_20261018: one gate for every yell made through the AI.
+    switch (ai::bot_yell::Decide(sPlayerbotAIConfig.botYellMode, origin))
+    {
+    case ai::bot_yell::Outcome::DROP:
+    {
+        static std::atomic<uint32> dropped{0};
+        uint32 const n = ++dropped;
+        if (n == 1 || n % 500 == 0)
+            sLog.outBasic("NO_BOT_YELL_20261018 event=send_drop bot=%s origin=%u total=%u",
+                bot->GetName(), uint32(origin), n);
+        return false;
+    }
+    case ai::bot_yell::Outcome::SAY:
+        return Say(msg, likePlayer);
+    case ai::bot_yell::Outcome::YELL:
+    default:
+        break;
+    }
+
     uint32 lang = LANG_UNIVERSAL;
     if (bot->GetTeam() == ALLIANCE)
     {
@@ -4851,8 +5741,53 @@ bool PlayerbotAI::IsTellAllowed(Player* player, PlayerbotSecurityLevel securityL
     return true;
 }
 
+// STUCK_ARMORY_DIAG_20261122: Dedicated capture that never enters chat,
+// never updates the whisper repeat map and never invokes action listeners.
+void PlayerbotAI::CaptureStuckDiagnosticLine(const std::string& text)
+{
+    if (m_stuckDiagnosticCapture)
+        m_stuckDiagnosticLines.push_back(text);
+}
+
+std::string PlayerbotAI::CaptureStuckDiagnostic()
+{
+    if (m_stuckDiagnosticCapture)
+        return "stuck diagnostic already running";
+
+    m_stuckDiagnosticLines.clear();
+    m_stuckDiagnosticCapture = true;
+
+    // Only this fixed command is executed. This is deliberately NOT routed via
+    // DoSpecificAction/Engine::ExecuteAction, which changes AI action timing.
+    DebugAction action(this);
+    Event event(".bot", "stuck", bot);
+    bool const ok = action.Execute(event);
+
+    m_stuckDiagnosticCapture = false;
+    if (!ok)
+    {
+        m_stuckDiagnosticLines.clear();
+        return "stuck diagnostic failed";
+    }
+
+    std::string result;
+    for (std::string const& line : m_stuckDiagnosticLines)
+    {
+        result += line;
+        result += '\n';
+    }
+    m_stuckDiagnosticLines.clear();
+    return result.empty() ? "(no output)" : result;
+}
+
 bool PlayerbotAI::TellPlayer(Player* player, std::string text, PlayerbotSecurityLevel securityLevel, bool isPrivate, bool ignoreSilent)
 {
+    if (m_stuckDiagnosticCapture)
+    {
+        CaptureStuckDiagnosticLine(text);
+        return true;
+    }
+
     if (!TellPlayerNoFacing(player, text, securityLevel, isPrivate, ignoreSilent))
         return false;
 
@@ -4890,9 +5825,17 @@ bool PlayerbotAI::HasAura(std::string name, Unit* unit, bool maxStack, bool chec
     if (!unit)
         return false;
 
+    if (auto* sample = ai::party_search_diag::current)
+        sample->auraHolders += unit->GetSpellAuraHolderMap().size();
+    ai::party_search_diag::Timer timing(ai::party_search_diag::Aura);
+
     std::wstring wnamepart;
 
-    std::vector<uint32> ids = chatHelper.SpellIds(name);
+    // AI_VALUE_COST2_20261107 (AiValueCost2.h (2)): read the id list in place
+    // instead of copying it on every call; same contents, same order.
+    static std::vector<uint32> const noSpellIds;
+    std::vector<uint32> const* const idsInPlace = ChatHelper::SpellIdsPtr(name);
+    std::vector<uint32> const& ids = idsInPlace ? *idsInPlace : noSpellIds;
 
     if (ids.empty())
     {
@@ -4923,7 +5866,7 @@ bool PlayerbotAI::HasAura(std::string name, Unit* unit, bool maxStack, bool chec
 
             if (ids.empty())
             {
-                const std::string auraName = aura->GetSpellProto()->SpellName[0];
+                const std::string& auraName = aura->GetSpellProto()->SpellName[0]; // AI_VALUE_COST2_20261107: no copy
                 if (auraName.empty() || auraName.length() != wnamepart.length() || !Utf8FitTo(auraName, wnamepart))
                     continue;
             }
@@ -5026,7 +5969,10 @@ Aura* PlayerbotAI::GetAura(std::string name, Unit* unit, bool checkIsOwner)
     if (!name.empty() && unit)
     {
         std::wstring wnamepart;
-        std::vector<uint32> ids = chatHelper.SpellIds(name);
+        // AI_VALUE_COST2_20261107: see HasAura(std::string, ...).
+        static std::vector<uint32> const noSpellIds;
+        std::vector<uint32> const* const idsInPlace = ChatHelper::SpellIdsPtr(name);
+        std::vector<uint32> const& ids = idsInPlace ? *idsInPlace : noSpellIds;
 
         if (ids.empty())
         {
@@ -5052,7 +5998,7 @@ Aura* PlayerbotAI::GetAura(std::string name, Unit* unit, bool checkIsOwner)
 
                 if (ids.empty())
                 {
-                    const std::string auraName = aura->GetSpellProto()->SpellName[0];
+                    const std::string& auraName = aura->GetSpellProto()->SpellName[0]; // AI_VALUE_COST2_20261107: no copy
                     if (auraName.empty() || auraName.length() != wnamepart.length() || !Utf8FitTo(auraName, wnamepart))
                         continue;
                 }
@@ -5479,7 +6425,7 @@ bool PlayerbotAI::CanCastSpell(uint32 spellid, Unit* target, uint8 effectMask, b
     }
 }
 
-bool PlayerbotAI::CanCastSpell(uint32 spellid, GameObject* goTarget, uint8 effectMask, bool checkHasSpell, bool ignoreRange, bool ignoreInCombat, bool ignoreMount, SpellCastResult* checkResult)
+bool PlayerbotAI::CanCastSpell(uint32 spellid, GameObject* goTarget, uint8 effectMask, bool checkHasSpell, bool ignoreRange, bool ignoreInCombat, bool ignoreMount, SpellCastResult* checkResult, Item* castItem)
 {
     if (!spellid || !sServerFacade.LookupSpellInfo(spellid) || !goTarget ||
         !goTarget->IsInWorld() || goTarget->GetMapId() != bot->GetMapId())
@@ -5574,8 +6520,15 @@ bool PlayerbotAI::CanCastSpell(uint32 spellid, GameObject* goTarget, uint8 effec
     Spell* spell = new Spell(bot, spellInfo, false);
 
     spell->m_targets.setGOTarget(goTarget);
-    spell->SetCastItem(aiObjectContext->GetValue<Item*>("item for spell", spellid)->Get());
-    spell->m_targets.setItemTarget(spell->GetCastItem());
+    // QUEST_LOCK_KEY_USE_20261107: a given cast item (lock key) is the item the
+    // spell comes from, not an item target; without one, unchanged.
+    if (castItem)
+        spell->SetCastItem(castItem);
+    else
+    {
+        spell->SetCastItem(aiObjectContext->GetValue<Item*>("item for spell", spellid)->Get());
+        spell->m_targets.setItemTarget(spell->GetCastItem());
+    }
 
     SpellCastResult result = spell->CheckCast(true);
     delete spell;
@@ -6726,6 +7679,9 @@ bool PlayerbotAI::IsInterruptableSpellCasting(Unit* target, std::string spell, u
 
 bool PlayerbotAI::HasAuraToDispel(Unit* target, uint32 dispelType)
 {
+    if (auto* sample = ai::party_search_diag::current)
+        sample->dispelHolders += target->GetSpellAuraHolderMap().size();
+    ai::party_search_diag::Timer timing(ai::party_search_diag::Dispel);
     bool isFriend = sServerFacade.IsFriendlyTo(bot, target);
 	for (uint32 type = SPELL_AURA_NONE; type < TOTAL_AURAS; ++type)
 	{
@@ -7006,7 +7962,11 @@ GrouperType PlayerbotAI::GetGrouperType()
     int32 grouperOverride = AI_VALUE2(int32, "manual saved int", "grouper override");
 
     if (grouperOverride >= 0)
+    {
+        if (!IsRealPlayer() && bot->GetLevel() < 60 && grouperOverride > int32(GrouperType::LEADER_5))
+            return GrouperType::LEADER_5;
         return GrouperType(grouperOverride);
+    }
 
     uint32 maxGroupType = sPlayerbotAIConfig.randomBotRaidNearby ? 100 : 95;
     uint32 grouperNumber = GetFixedBotNumber(BotTypeNumber::GROUPER_TYPE_NUMBER, maxGroupType, 0);
@@ -7026,7 +7986,7 @@ GrouperType PlayerbotAI::GetGrouperType()
         return GrouperType::LEADER_3;
     if (grouperNumber < 90 || bot->GetLevel() < 7)
         return GrouperType::LEADER_4;
-    if (grouperNumber <= 95 || bot->GetLevel() < 9)
+    if (grouperNumber <= 95 || bot->GetLevel() < 9 || (!IsRealPlayer() && bot->GetLevel() < 60))
         return GrouperType::LEADER_5;
 #ifdef MANGOSBOT_ZERO
     if (grouperNumber <= 97)
@@ -7066,17 +8026,21 @@ uint32 PlayerbotAI::GetMaxPreferedGuildSize()
 {
     uint32 maxSize = (uint8)GetGuilderType();
 
-    if (!bot->GetGuildId()) return maxSize;
+    uint32 guildId = bot->GetGuildId();
+    if (!guildId)
+        return maxSize;
 
-    Guild* guild =sGuildMgr.GetGuildById(bot->GetGuildId());
+    uint32 rankId = 0;
+    uint32 maxRank = 0;
 
-    uint32 maxRank = guild->GetRanksSize();
+    if (!sGuildMgr.GetGuildMemberRankSnapshot(
+            guildId, bot->GetObjectGuid(), rankId, maxRank))
+        return maxSize;
 
-    MemberSlot* botMember = guild->GetMemberSlot(bot->GetObjectGuid());
+    if (!rankId || !maxRank)
+        return maxSize;
 
-    if (!botMember->RankId) return maxSize;
-
-    uint32 memberMod = (botMember->RankId * 20) / maxRank;
+    uint32 memberMod = (rankId * 20) / maxRank;
 
     return (maxSize * (100 - memberMod)) / 100;
 }
@@ -7232,7 +8196,8 @@ ActivePiorityType PlayerbotAI::GetPriorityType()
     {
         AiObjectContext* context = GetAiObjectContext();
         GuildOrder guildOrder = AI_VALUE(GuildOrder, "guild order");
-        if (guildOrder.IsValid())
+        // DISABLE_PROFESSIONS_20261104: a craft order no longer keeps the bot always active.
+        if (guildOrder.IsValid() && !(guildOrder.IsCraftOrder() && disable_professions::Active(this)))
             return ActivePiorityType::IS_ALWAYS_ACTIVE;
     }
 
@@ -7454,17 +8419,55 @@ bool PlayerbotAI::AllowActivity(ActivityType activityType, bool checkNow)
 
 bool PlayerbotAI::HasCheat(BotCheatMask mask) const
 {
+    // A chat-command cheat stays, including the NativeTaxi exception above
+    // the config masks. Population isolation withdraws configured taxi and
+    // quest bits from preserved accounts and the organic create prefix, and
+    // item and gold bits from the organic create prefix only (TESTBOT).
+    // Breath and repair are left in place; RNDBOT keeps every bit.
+    static_assert(uint32(BotCheatMask::taxi) == ai::BotPopulationPolicy::CheatTaxi &&
+        uint32(BotCheatMask::gold) == ai::BotPopulationPolicy::CheatGold &&
+        uint32(BotCheatMask::item) == ai::BotPopulationPolicy::CheatItem &&
+        uint32(BotCheatMask::quest) == ai::BotPopulationPolicy::CheatQuest,
+        "BotPopulationPolicy cheat bits must match BotCheatMask");
+    uint32 bits = (uint32)mask;
+    if (bot && (bits & (ai::BotPopulationPolicy::ProgressCheatBits | ai::BotPopulationPolicy::OrganicEconomyCheatBits)))
+    {
+        uint32 const accountId = bot->GetSession() ? bot->GetSession()->GetAccountId() : 0;
+        bool const allowsProgress = !(bits & ai::BotPopulationPolicy::ProgressCheatBits) ||
+            sPlayerbotAIConfig.AllowsArtificialProgress(accountId, bot->GetGUIDLow());
+        bool const organic = (bits & ai::BotPopulationPolicy::OrganicEconomyCheatBits) &&
+            sPlayerbotAIConfig.IsOrganicCreateBotAccount(accountId);
+        bits = ai::BotPopulationPolicy::AllowedCheatBits(bits, allowsProgress, organic);
+    }
+    // TestbotNativeTaxi: the TESTBOT population never gets the configured
+    // taxi bit, also when organic progression is switched off.
+    if (bot && (bits & uint32(BotCheatMask::taxi)) && bot->GetSession() &&
+        sPlayerbotAIConfig.UsesNativeTaxi(bot->GetSession()->GetAccountId()))
+        bits &= ~uint32(BotCheatMask::taxi);
+
     if (((uint32)mask & (uint32)cheatMask) != 0)
         return true;
+    if (!bits)
+        return false;
 
     if (sRandomPlayerbotMgr.IsRandomBot(bot))
     {
-        if (((uint32)mask & sPlayerbotAIConfig.rndBotCheatMask) != 0)
+        uint32 rndBotCheatMask = sPlayerbotAIConfig.rndBotCheatMask;
+
+        // RandomBotNativeTaxi: random bots learn flight paths like players,
+        // so the configured "taxi" cheat does not apply to them. This is the
+        // one place it is read: the taxi-cheater flag at login
+        // (PlayerbotAI::PlayerbotAI) and the free fare in MovementAction::UseTaxi.
+        // A "cheat taxi" set on this bot by chat command (cheatMask above) stays.
+        if (sPlayerbotAIConfig.randomBotNativeTaxi)
+            rndBotCheatMask &= ~uint32(BotCheatMask::taxi);
+
+        if ((bits & rndBotCheatMask) != 0)
             return true;
     }
     else
     {
-        if (((uint32)mask & sPlayerbotAIConfig.botCheatMask) != 0)
+        if ((bits & sPlayerbotAIConfig.botCheatMask) != 0)
             return true;
     }
 
@@ -8979,63 +9982,72 @@ void PlayerbotAI::AccelerateRespawn(Creature* creature, float accelMod)
             m_respawnDelay -= totalDelay * accelMod;
     }
 
+    // RESPAWN_FLOOR_20261019: never accelerate below min(DB respawn, RespawnModMinDelay).
+    // The core removes a corpse at m_respawnTime (Creature.cpp:848), so the respawn delay
+    // stored here is also the maximum unlooted-corpse lifetime of this creature's NEXT death
+    // (SetDeathState computes m_respawnTime from m_respawnDelay at death, Creature.cpp:2010-2023;
+    // SetRespawnDelay only stores m_respawnDelay, Creature.h:872). min(DB, ...) keeps short DB
+    // respawns from being lengthened. RespawnModMinDelay = 0 restores the old behaviour.
+    {
+        CreatureData const* floorData = sObjectMgr.GetCreatureData(creature->GetDbGuid());
+        // min of both range ends: GetRandomRespawnTime() = urand(min, max) (Creature.h:315), so the floor
+        // never exceeds any respawn the DB range can produce; non-DB creatures use their current delay.
+        uint32 baseDelaySec = floorData ? std::min(floorData->spawntimesecsmin, floorData->spawntimesecsmax) : creature->GetRespawnDelay();
+        uint32 floorSec = std::min(baseDelaySec, sPlayerbotAIConfig.respawnModMinDelay);
+        if (m_respawnDelay < floorSec * IN_MILLISECONDS)
+            m_respawnDelay = floorSec * IN_MILLISECONDS;
+    }
+
     creature->SetRespawnDelay(m_respawnDelay / IN_MILLISECONDS,true);
 
+    // RESPAWN_FLOOR_20261019: m_corpseDelay (Creature.h:1152) is in SECONDS, but the values computed
+    // below were milliseconds (MINIMUM_LOOTING_TIME=1000 -> 1000 s; neutral 107142..150000 s) and
+    // ReduceCorpseDecayTimer() is a no-op (Creature.h:641). The core corpse decay is therefore no longer
+    // rewritten here; m_corpseDelay keeps its LoadFromDB/Corpse.Decay.* value.
     if (!m_corpseAccelerationDecayDelay && creature->m_loot)
     {
         // LootAccess wraps Loot* now.
         LootAccess lootAccess(creature->m_loot);
 
-        if (lootAccess.IsLootedForAll() && !ShouldKeepCorpseForSkinning(creature)) //No loot left. Just despawn the corpse.
+        // IsLootedForAll() only checks gold + Loot::items. Quest drops live in Loot::m_questItems
+        // (LootMgr.h:425, LootMgr.cpp:496-499) and per-player state in the QuestItem maps (LootMgr.h:426-428);
+        // free-for-all entries never get LootItem::is_looted (LootHandler.cpp:248-249), so any of them keeps the corpse.
+        Loot const* corpseLoot = creature->m_loot;
+        bool lootLeft = corpseLoot->HasPlayersLooting(); // loot window still open (LootMgr.h:399)
+        for (auto const& questItem : corpseLoot->m_questItems)
+        {
+            if (lootLeft)
+                break;
+            if (!questItem.is_looted)
+                lootLeft = true;
+        }
+        for (QuestItemMap const* perPlayer : { &corpseLoot->m_playerQuestItems, &corpseLoot->m_playerFFAItems, &corpseLoot->m_playerNonQuestNonFFAConditionalItems })
+        {
+            for (auto const& entry : *perPlayer)
+            {
+                if (lootLeft)
+                    break;
+                if (!entry.second)
+                    continue;
+                for (QuestItem const& playerItem : *entry.second)
+                {
+                    if (!playerItem.is_looted)
+                    {
+                        lootLeft = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (lootAccess.IsLootedForAll() && !lootLeft && !ShouldKeepCorpseForSkinning(creature)) //No loot left. Just despawn the corpse.
         {
             creature->RemoveCorpse();
             return;
         }
 
-        uint32 defaultDelay = 2 * MINUTE;
-
-        CreatureInfo const* cinfo = creature->GetCreatureInfo();
-
-        if (cinfo->CorpseDelay)
-            defaultDelay = cinfo->CorpseDelay;
-        else if (sObjectMgr.IsEncounter(creature->GetEntry(), creature->GetMapId()))
-        {
-            // encounter boss forced decay timer to 1h
-            defaultDelay = 3600;                               // TODO: maybe add that to config file
-        }
-        else
-        {
-            switch (cinfo->Rank)
-            {
-            case CREATURE_ELITE_RARE:
-                defaultDelay = sWorld.getConfig(CONFIG_UINT32_CORPSE_DECAY_RARE);
-                break;
-            case CREATURE_ELITE_ELITE:
-                defaultDelay = sWorld.getConfig(CONFIG_UINT32_CORPSE_DECAY_ELITE);
-                break;
-            case CREATURE_ELITE_RAREELITE:
-                defaultDelay = sWorld.getConfig(CONFIG_UINT32_CORPSE_DECAY_RAREELITE);
-                break;
-            case CREATURE_ELITE_WORLDBOSS:
-                defaultDelay = sWorld.getConfig(CONFIG_UINT32_CORPSE_DECAY_WORLDBOSS);
-                break;
-            default:
-                defaultDelay = sWorld.getConfig(CONFIG_UINT32_CORPSE_DECAY_NORMAL);
-                break;
-            }
-        }
-
-        defaultDelay *= static_cast<uint32>(IN_MILLISECONDS) / (1+accelMod);
-
-        //We will decrease the loot time by a factor capping at 20 seconds.
-        m_corpseAccelerationDecayDelay = std::max(uint32(20 * static_cast<uint32>(IN_MILLISECONDS)), defaultDelay);
-        creature->SetCorpseAccelerationDelay(m_corpseAccelerationDecayDelay);
-
-        creature->ReduceCorpseDecayTimer();
         return;
     }
-    MANGOS_ASSERT(m_corpseAccelerationDecayDelay < 24 * HOUR * static_cast<uint32>(IN_MILLISECONDS));
-    creature->SetCorpseAccelerationDelay(m_corpseAccelerationDecayDelay);
 }
 
 std::list<Unit*> PlayerbotAI::GetAllHostileUnitsAroundWO(WorldObject* wo, float distanceAround)
@@ -9110,7 +10122,7 @@ void PlayerbotAI::StartPendingChatReply(std::future<std::vector<std::pair<WorldP
     pendingChatReplyFuture = std::move(future);
     pendingChatReplyStarted = time(0);
     chatReplyInFlight.store(true, std::memory_order_release);
-    playerDirectedChatReplyInFlight.store(playerDirected, std::memory_order_release);
+    PlayerbotInteractionWake::SetFlight(this, playerDirected);
 }
 
 // Single-flight chat-reply pipeline (2026-09-19 fix, Hans's queue/async
@@ -9143,7 +10155,7 @@ void PlayerbotAI::PollPendingChatReply()
 {
     if (!chatReplyInFlight.load(std::memory_order_acquire))
     {
-        playerDirectedChatReplyInFlight.store(false, std::memory_order_release);
+        PlayerbotInteractionWake::SetFlight(this, false);
         return;
     }
 
@@ -9160,25 +10172,13 @@ void PlayerbotAI::PollPendingChatReply()
         // chatReplyInFlight stuck true over a future in a state we can't
         // even query.
         chatReplyInFlight.store(false, std::memory_order_release);
-        playerDirectedChatReplyInFlight.store(false, std::memory_order_release);
+        PlayerbotInteractionWake::SetFlight(this, false);
         pendingChatReplyStarted = 0;
         return;
     }
 
     if (status == std::future_status::ready)
     {
-        // 2026-09-19 [CHAT TIMING] -- TEMPORARY, see QueueChatResponse().
-        // Tick-thread's view of "completion": the future became ready
-        // sometime between the last poll and now, so this timestamp is an
-        // upper bound on the true completion time (poll granularity =
-        // however often UpdateAI() runs for this bot), not the exact
-        // moment GenerateResponsePackets() returned -- see the dedicated
-        // start/finish timestamps logged inside GenerateResponsePackets
-        // itself (PlayerbotChatAI.cpp) for the precise LLM-call duration.
-        sLog.outString("[CHAT TIMING] bot=%s stage=poll-ready t=%ld startedAt=%ld waitedMs=%ld",
-            bot ? bot->GetName() : "(null)", (long)time(0), (long)pendingChatReplyStarted,
-            pendingChatReplyStarted ? (long)(time(0) - pendingChatReplyStarted) * 1000 : -1L);
-
         try
         {
             std::vector<std::pair<WorldPacket, uint32>> packets = pendingChatReplyFuture.get();
@@ -9206,10 +10206,6 @@ void PlayerbotAI::PollPendingChatReply()
                         session->QueuePacket(std::move(packetPtr));
                     }
                 }
-
-                // 2026-09-19 [CHAT TIMING] -- TEMPORARY, see above.
-                sLog.outString("[CHAT TIMING] bot=%s stage=packet-send t=%ld packetCount=%zu sessionValid=%d",
-                    bot->GetName(), (long)time(0), packets.size(), bot->GetSession() ? 1 : 0);
             }
         }
         catch (const std::exception& e)
@@ -9232,7 +10228,7 @@ void PlayerbotAI::PollPendingChatReply()
         }
 
         chatReplyInFlight.store(false, std::memory_order_release);
-        playerDirectedChatReplyInFlight.store(false, std::memory_order_release);
+        PlayerbotInteractionWake::SetFlight(this, false);
         pendingChatReplyStarted = 0;
         return;
     }
@@ -9255,14 +10251,9 @@ void PlayerbotAI::PollPendingChatReply()
     // (30s) adds up to ~35-45s end to end, matching what Hans asked for.
     if (pendingChatReplyStarted && (time(0) - pendingChatReplyStarted) > sPlayerbotAIConfig.llmGenerationTimeout)
     {
-        // 2026-09-19 [CHAT TIMING] -- TEMPORARY, see QueueChatResponse().
-        sLog.outString("[CHAT TIMING] bot=%s stage=timeout t=%ld startedAt=%ld waitedMs=%ld llmGenerationTimeout=%u",
-            bot ? bot->GetName() : "(null)", (long)time(0), (long)pendingChatReplyStarted,
-            (long)(time(0) - pendingChatReplyStarted) * 1000, sPlayerbotAIConfig.llmGenerationTimeout);
-
         ParkAbandonedChatReplyFuture(std::move(pendingChatReplyFuture));
         chatReplyInFlight.store(false, std::memory_order_release);
-        playerDirectedChatReplyInFlight.store(false, std::memory_order_release);
+        PlayerbotInteractionWake::SetFlight(this, false);
         pendingChatReplyStarted = 0;
     }
 
@@ -9778,6 +10769,165 @@ uint32 PlayerbotAI::GetBuffedCount(Player* player, std::string spellname)
     return bcount;
 }
 
+// JUMP_LANDING_FIX_20261101: shared end of a jump for Reset(true) and the
+// stuck-jump safety net. With relocate the same MSG_MOVE_STOP + FALL_LAND as
+// the normal landing block in UpdateAI() are queued (no teleport packets).
+void PlayerbotAI::ForceJumpLanding(bool relocate, float x, float y, float z)
+{
+    if (relocate)
+    {
+        bot->Relocate(x, y, z);
+        bot->m_movementInfo.AddMovementFlag(MOVEFLAG_FALLINGFAR);
+
+        WorldPacket stop(MSG_MOVE_STOP);
+#ifdef MANGOSBOT_TWO
+        stop << bot->GetObjectGuid().WriteAsPacked();
+#endif
+        stop << bot->m_movementInfo;
+        QueuePacket(stop);
+
+        bot->m_movementInfo.SetMovementFlags(MOVEFLAG_NONE);
+        bot->m_movementInfo.jump = MovementInfo::JumpInfo();
+
+        WorldPacket land(MSG_MOVE_FALL_LAND);
+#ifdef MANGOSBOT_TWO
+        land << bot->GetObjectGuid().WriteAsPacked();
+#endif
+        land << bot->m_movementInfo;
+        QueuePacket(land);
+    }
+    else
+    {
+#ifdef MANGOSBOT_ZERO
+        bot->m_movementInfo.RemoveMovementFlag(MOVEFLAG_JUMPING | MOVEFLAG_FALLINGFAR);
+#else
+        bot->m_movementInfo.RemoveMovementFlag(MOVEFLAG_FALLING | MOVEFLAG_FALLINGFAR);
+#endif
+        bot->m_movementInfo.jump = MovementInfo::JumpInfo();
+    }
+
+    bot->SetFallInformation(0, 0.0f);
+    jumpTime = 0;
+    fallAfterJump = false;
+    ResetJumpDestination();
+    jumpFixArmed = false;
+    jumpFixLandedMs = 0;
+    jumpFixStuckSinceMs = 0;
+}
+
+// JUMP_LANDING_FIX_20261101: land a pending jump at the stored landing point
+// (within 40 yd) or on the ground under the bot. Not relocated while being
+// teleported / on a transport / in water: then only the jump state is cleared.
+float PlayerbotAI::LandPendingJump()
+{
+    WorldPosition const dest = GetJumpDestination();
+    bool const local = bot->IsInWorld() && !bot->IsBeingTeleported() && !bot->GetTransport() && !bot->IsInWater();
+    bool const nearDest = dest && dest.getMapId() == bot->GetMapId() &&
+        bot->GetDistance(dest.getX(), dest.getY(), dest.getZ()) < 40.0f;
+    float lx = nearDest ? dest.getX() : bot->GetPositionX();
+    float ly = nearDest ? dest.getY() : bot->GetPositionY();
+    float lz = (nearDest ? dest.getZ() : bot->GetPositionZ()) + 0.5f;
+    if (local)
+        ai::ResolveWalkZ(bot, lx, ly, lz);
+    ForceJumpLanding(local, lx, ly, lz);
+    return local ? lz : bot->GetPositionZ();
+}
+
+// JUMP_LANDING_FIX_20261101: safety net, only for an own jump (armed by DoJump;
+// a knockback disarms it). Never while teleporting / taxi / transport / water /
+// flying / an active spline (real server-driven fall) or swim/fly/hover flags.
+// The own jump's stale MOVEFLAG_JUMPING/FALLINGFAR is expected (DoJump sets it,
+// only the landing clears it).
+//  reason=timeout: jumpTime still set 3 s after its expected landing (time
+//    measured from when the value was first seen, flight capped at 10 s, so a
+//    far-future / wrapped jumpTime is also covered).
+//  reason=falling: no jump pending but m_fallStartZ (Player::IsFalling()) set
+//    for >= 3 s with the bot at most 8 yd above known ground.
+void PlayerbotAI::RecoverStuckJump(uint32 curTime)
+{
+    if (!jumpFixArmed)
+        return;
+
+    bool const excluded = !bot->IsInWorld() || bot->IsBeingTeleported() || bot->IsTaxiFlying() ||
+        bot->GetTransport() || bot->IsInWater() || bot->IsFlying() ||
+        (bot->movespline && !bot->movespline->Finalized()) ||
+        bot->m_movementInfo.HasMovementFlag(MovementFlags(MOVEFLAG_SWIMMING | MOVEFLAG_FLYING | MOVEFLAG_CAN_FLY |
+            MOVEFLAG_LEVITATING | MOVEFLAG_HOVER | MOVEFLAG_SAFE_FALL));
+
+    if (IsJumping())
+    {
+        jumpFixStuckSinceMs = 0;
+        // JUMP_LANDING_FIX_20261101 timeout
+        if (!jumpFixSeenAtMs || jumpTime != jumpFixSeenJumpTime)
+        {
+            int32 const remain = int32(jumpTime - curTime);
+            jumpFixSeenJumpTime = jumpTime;
+            jumpFixSeenAtMs = curTime ? curTime : 1;
+            jumpFixSeenRemainMs = remain <= 0 ? 0 : std::min<uint32>(uint32(remain), 10000);
+            return;
+        }
+        uint32 const waitedMs = curTime - jumpFixSeenAtMs;
+        if (waitedMs < jumpFixSeenRemainMs + 3000)
+            return;
+        if (excluded)
+        {
+            jumpFixSeenAtMs = curTime ? curTime : 1; // re-check 3 s after the exclusion ends
+            jumpFixSeenRemainMs = 0;
+            return;
+        }
+
+        float const zBefore = bot->GetPositionZ();
+        uint32 const jumpTimeBefore = jumpTime;
+        bool const fallingBefore = bot->IsFalling();
+        float const zAfter = LandPendingJump();
+        sLog.outString("JUMP_STUCK %s: jumpTime=%u curTime=%u isFalling=%u stuck_ms=%u z_before=%.2f z_after=%.2f reason=timeout",
+            bot->GetName(), jumpTimeBefore, curTime, uint32(fallingBefore ? 1 : 0), waitedMs, zBefore, zAfter);
+        return;
+    }
+    jumpFixSeenAtMs = 0;
+
+    if (!bot->IsFalling())
+    {
+        jumpFixStuckSinceMs = 0;
+        // stay armed briefly after a landing: a late MSG_MOVE_JUMP can set m_fallStartZ again
+        if (!jumpFixLandedMs || curTime - jumpFixLandedMs > 5000)
+            jumpFixArmed = false;
+        return;
+    }
+
+    if (excluded)
+    {
+        jumpFixStuckSinceMs = 0;
+        return;
+    }
+
+    if (!jumpFixStuckSinceMs)
+    {
+        jumpFixStuckSinceMs = curTime ? curTime : 1;
+        return;
+    }
+    if (curTime - jumpFixStuckSinceMs < 3000)
+        return;
+
+    float const x = bot->GetPositionX(), y = bot->GetPositionY(), zBefore = bot->GetPositionZ();
+    float const groundZ = bot->GetMap()->GetHeight(x, y, zBefore + 0.5f, true);
+    float landZ = zBefore + 0.5f;
+    ai::ResolveWalkZ(bot, x, y, landZ);
+    // ground must be known and the bot on or at most 8 yd above it
+    if (groundZ <= INVALID_HEIGHT || landZ > zBefore + 0.5f || zBefore - landZ < -1.0f || zBefore - landZ > 8.0f)
+    {
+        jumpFixStuckSinceMs = curTime ? curTime : 1; // re-check in 3 s, do not touch
+        return;
+    }
+
+    uint32 const stuckMs = curTime - jumpFixStuckSinceMs;
+    uint32 const jumpTimeBefore = jumpTime;
+    bool const fallingBefore = bot->IsFalling();
+    ForceJumpLanding(true, x, y, landZ);
+    sLog.outString("JUMP_STUCK %s: jumpTime=%u curTime=%u isFalling=%u stuck_ms=%u z_before=%.2f z_after=%.2f reason=falling",
+        bot->GetName(), jumpTimeBefore, curTime, uint32(fallingBefore ? 1 : 0), stuckMs, zBefore, landZ);
+}
+
 bool PlayerbotAI::CanMove()
 {
     // do not allow if not vehicle driver
@@ -9914,14 +11064,20 @@ void PlayerbotAI::StopMoving()
 
 bool PlayerbotAI::IsInRealGuild()
 {
-    if (!bot->GetGuildId())
+    uint32 guildId = bot->GetGuildId();
+    if (!guildId)
         return false;
 
-    Guild* guild = sGuildMgr.GetGuildById(bot->GetGuildId());
-    if (!guild)
+    uint32 memberCount = 0;
+    ObjectGuid leaderGuid;
+
+    if (!sGuildMgr.GetGuildTriggerSnapshot(
+            guildId, memberCount, leaderGuid))
         return false;
 
-    uint32 leaderAccount = sObjectMgr.GetPlayerAccountIdByGUID(guild->GetLeaderGuid());
+    uint32 leaderAccount =
+        sObjectMgr.GetPlayerAccountIdByGUID(leaderGuid);
+
     if (!leaderAccount)
         return false;
 
@@ -9976,45 +11132,17 @@ void PlayerbotAI::QueueChatResponse(uint32 msgType, ObjectGuid guid1, ObjectGuid
         uint32 stagger = inCombat ? 0 : (bot->GetGUIDLow() % 3);
         time_t checkTime = time(0) + (noDelay ? 0 : (baseDelay + stagger));
         chatReplies.push(ChatQueuedReply(msgType, guid1.GetCounter(), guid2.GetCounter(), message, chanName, name, checkTime, true, playerDirected));
-
-        // 2026-09-19 [CHAT TIMING] -- TEMPORARY, no behavior change. Added at
-        // Hans's request to trace the full QueueChatResponse -> checkTime ->
-        // chatReplyInFlight-wait -> ChatReplyDo -> LLM start -> completion ->
-        // packet-send pipeline with real timestamps, specifically to find the
-        // pre-LLM delay ([LLM CONTEXT DIAG] itself sometimes appearing late).
-        // Remove this whole [CHAT TIMING] instrumentation (this file and
-        // PlayerbotChatAI.cpp) once the investigation is done.
-        sLog.outString("[CHAT TIMING] bot=%s stage=enqueue t=%ld checkTime=%ld delay=%u msg=%s",
-            bot ? bot->GetName() : "(null)", (long)time(0), (long)checkTime, baseDelay + stagger, message.c_str());
     }
 
     // Wake only after the queue item is visible to a concurrent scanner.
     // Bot-to-bot/context-only callers pass playerDirected=false.
     if (playerDirected)
-        playerDirectedReplyWake.store(true, std::memory_order_release);
+        PlayerbotInteractionWake::OnQueuedPlayerDirected(this);
 }
 
 bool PlayerbotAI::HasPlayerDirectedWake() const
 {
-    return playerDirectedReplyWake.load(std::memory_order_acquire) ||
-        playerDirectedChatReplyInFlight.load(std::memory_order_acquire);
-}
-
-void PlayerbotAI::RefreshPlayerDirectedReplyWake()
-{
-    playerDirectedReplyWake.store(false, std::memory_order_release);
-    std::scoped_lock lock(chatRepliesMutex);
-    std::queue<ChatQueuedReply> snapshot = chatReplies;
-    while (!snapshot.empty())
-    {
-        ChatQueuedReply const& item = snapshot.front();
-        if (item.m_allowReply && item.m_playerDirected)
-        {
-            playerDirectedReplyWake.store(true, std::memory_order_release);
-            break;
-        }
-        snapshot.pop();
-    }
+    return PlayerbotInteractionWake::IsActive(this);
 }
 
 void PlayerbotAI::QueueChatContext(uint32 msgType, ObjectGuid guid1, std::string message, std::string chanName, std::string name)
@@ -10045,6 +11173,71 @@ void PlayerbotAI::QueuePacket(WorldPacket& pkt)
     // Penqle WorldPacket has deleted copy-assign; copy-construct + move-assign.
     std::unique_ptr<WorldPacket> packet(new WorldPacket(pkt));
     bot->GetSession()->QueuePacket(std::move(packet));
+}
+
+bool PlayerbotAI::RequestComeToSpeakerGroup(uint64 requesterGuid)
+{
+    if (!requesterGuid)
+        return false;
+
+    uint64 expected = 0;
+    return pendingComeToSpeakerGroupRequester.compare_exchange_strong(
+        expected, requesterGuid, std::memory_order_acq_rel, std::memory_order_acquire);
+}
+
+void PlayerbotAI::InvalidateComeToSpeakerGroupHandoff(uint32& discardedResultCode, uint64& discardedRequesterGuid)
+{
+    comeToSpeakerGroupEpoch.fetch_add(1, std::memory_order_acq_rel);
+    pendingComeToSpeakerGroupRequester.exchange(0, std::memory_order_acq_rel);
+    discardedResultCode = pendingComeToSpeakerGroupResultCode.exchange(0, std::memory_order_acq_rel);
+    discardedRequesterGuid = pendingComeToSpeakerGroupResultRequester.exchange(0, std::memory_order_acq_rel);
+    pendingComeToSpeakerGroupResultEpoch.store(0, std::memory_order_release);
+}
+
+void PlayerbotAI::NotifyComeToSpeakerGroupResult(uint64 requesterGuid, uint32 resultCode, uint32 epoch)
+{
+    pendingComeToSpeakerGroupResultRequester.store(requesterGuid, std::memory_order_release);
+    pendingComeToSpeakerGroupResultEpoch.store(epoch, std::memory_order_release);
+    pendingComeToSpeakerGroupResultCode.store(resultCode, std::memory_order_release);
+    PlayerbotInteractionWake::Arm(this);
+}
+
+bool PlayerbotAI::TakeComeToSpeakerGroupResult(uint64& requesterGuid, uint32& resultCode, uint32& epoch)
+{
+    resultCode = pendingComeToSpeakerGroupResultCode.exchange(0, std::memory_order_acq_rel);
+    if (!resultCode)
+        return false;
+
+    requesterGuid = pendingComeToSpeakerGroupResultRequester.exchange(0, std::memory_order_acq_rel);
+    epoch = pendingComeToSpeakerGroupResultEpoch.exchange(0, std::memory_order_acq_rel);
+    return requesterGuid != 0;
+}
+
+bool PlayerbotAI::RequestComeToSpeakerLeave(uint64 requesterGuid)
+{
+    if (!requesterGuid)
+        return false;
+
+    uint64 expected = 0;
+    return pendingComeToSpeakerLeaveRequester.compare_exchange_strong(
+        expected, requesterGuid, std::memory_order_acq_rel, std::memory_order_acquire);
+}
+
+void PlayerbotAI::NotifyComeToSpeakerLeaveResult(uint64 requesterGuid, uint32 resultCode)
+{
+    pendingComeToSpeakerLeaveResultRequester.store(requesterGuid, std::memory_order_release);
+    pendingComeToSpeakerLeaveResultCode.store(resultCode, std::memory_order_release);
+    PlayerbotInteractionWake::Arm(this);
+}
+
+bool PlayerbotAI::TakeComeToSpeakerLeaveResult(uint64& requesterGuid, uint32& resultCode)
+{
+    resultCode = pendingComeToSpeakerLeaveResultCode.exchange(0, std::memory_order_acq_rel);
+    if (!resultCode)
+        return false;
+
+    requesterGuid = pendingComeToSpeakerLeaveResultRequester.exchange(0, std::memory_order_acq_rel);
+    return requesterGuid != 0;
 }
 
 float PlayerbotAI::GetLevelFloat() const

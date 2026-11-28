@@ -20,6 +20,7 @@
 #include "MoveSpline.h"
 #include "WorldPacket.h"
 #include "World.h"
+#include <algorithm>
 
 namespace Movement
 {
@@ -46,7 +47,13 @@ void PacketBuilder::WriteCommonMonsterMovePart(const MoveSpline& move_spline, Wo
 {
     MoveSplineFlag splineflags = move_spline.splineflags;
 
-    data << move_spline.spline.getPoint(move_spline.spline.first());
+    // A continuation or a newly visible observer starts at the current point,
+    // with only the remaining linear route. Smooth/cyclic launches retain their
+    // native control points and initial position.
+    if (!(splineflags & MoveSplineFlag::Mask_CatmullRom) && !splineflags.cyclic)
+        data << Vector3(move_spline.ComputePosition());
+    else
+        data << move_spline.spline.getPoint(move_spline.spline.first());
     data << move_spline.GetId();
 
     switch (splineflags & MoveSplineFlag::Mask_Final_Facing)
@@ -78,26 +85,19 @@ void PacketBuilder::WriteCommonMonsterMovePart(const MoveSpline& move_spline, Wo
 int32 WriteLinearPath(const Spline<int32>& spline, ByteBuffer& data, uint32 start)
 {
     uint32 maxPointsPerPacket = sWorld.getConfig(CONFIG_UINT32_MAX_POINTS_PER_MVT_PACKET);
-    uint32 last_idx = spline.getPointCount() - 3;
-    int32 lastIdxWritten = -1;
-    if ((last_idx - start) > maxPointsPerPacket)
-    {
-        last_idx = start + maxPointsPerPacket;
-        lastIdxWritten = last_idx;
-    }
+    uint32 const last_idx = std::min<uint32>(spline.last(), start + maxPointsPerPacket - 1);
 
-    const Vector3* real_path = &spline.getPoint(1);
-    Vector3 destination = real_path[last_idx];
+    Vector3 destination = spline.getPoint(last_idx);
 
     data << (last_idx - start + 1);
     data << destination;
-    if (last_idx > 1)
+    if (last_idx > start)
     {
         Vector3 offset;
         // first and last points already appended
         for (uint32 i = start; i < last_idx; ++i)
         {
-            offset = destination - real_path[i];
+            offset = destination - spline.getPoint(i);
             // [-ZERO] The client freezes when it gets a zero offset.
             if (fabs(offset.x) < 0.25 && fabs(offset.y) < 0.25 && fabs(offset.z) < 0.25)
             {
@@ -109,7 +109,7 @@ int32 WriteLinearPath(const Spline<int32>& spline, ByteBuffer& data, uint32 star
             data.appendPackXYZ(offset.x, offset.y, offset.z);
         }
     }
-    return lastIdxWritten;
+    return last_idx;
 }
 
 void WriteCatmullRomPath(const Spline<int32>& spline, ByteBuffer& data)
@@ -127,8 +127,16 @@ void WriteCatmullRomCyclicPath(const Spline<int32>& spline, ByteBuffer& data)
     data.append<Vector3>(&spline.getPoint(1), count);
 }
 
-int PacketBuilder::WriteMonsterMove(const MoveSpline& move_spline, WorldPacket& data, int firstPoint)
+int PacketBuilder::WriteMonsterMove(const MoveSpline& move_spline, WorldPacket& data)
 {
+    if (move_spline.Finalized())
+    {
+        data << Vector3(move_spline.ComputePosition());
+        data << move_spline.GetId();
+        data << uint8(MonsterMoveStop);
+        return -1;
+    }
+
     WriteCommonMonsterMovePart(move_spline, data);
     size_t durationPos = data.wpos() - 4;
 
@@ -144,10 +152,12 @@ int PacketBuilder::WriteMonsterMove(const MoveSpline& move_spline, WorldPacket& 
     }
     else
     {
-        int32 lastNode = WriteLinearPath(spline, data, firstPoint);
-        uint32 duration = move_spline.Duration(0, lastNode >= 0 ? lastNode : move_spline.CountSplinePoints());
-        data.put<uint32>(durationPos, duration - move_spline.time_passed);
-        return lastNode;
+        int32 const lastNode = WriteLinearPath(spline, data, move_spline.point_Idx + 1);
+        // lastNode is a spline control index, including its leading virtual
+        // point. Its timestamp is the arrival time at the transmitted endpoint.
+        data.put<uint32>(durationPos, spline.length(lastNode) - move_spline.time_passed);
+        return lastNode < spline.last() ?
+            move_spline.point_Idx_offset + lastNode - spline.first() : -1;
     }
 }
 

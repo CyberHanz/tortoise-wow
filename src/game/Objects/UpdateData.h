@@ -24,8 +24,8 @@
 
 #include "ByteBuffer.h"
 #include "ObjectGuid.h"
+#include "WorldPacket.h"
 
-class WorldPacket;
 class WorldSession;
 class WorldObject;
 
@@ -79,6 +79,7 @@ class UpdateData
         void AddOutOfRangeGUID(ObjectGuidSet& guids);
         void AddOutOfRangeGUID(ObjectGuid const &guid);
         ByteBuffer& AddUpdateBlockAndGetBuffer();
+        void AddPostCreatePacket(WorldPacket packet) { m_postCreatePackets.push_back(std::move(packet)); }
         void Send(WorldSession* session, bool hasTransport = false);
         bool BuildPacket(WorldPacket *packet, bool hasTransport = false);
         bool BuildPacket(WorldPacket *packet, UpdatePacket const* updPacket, bool hasTransport = false);
@@ -90,6 +91,7 @@ class UpdateData
     protected:
         ObjectGuidSet m_outOfRangeGUIDs;
         std::list<UpdatePacket> m_datas;
+        std::vector<WorldPacket> m_postCreatePackets;
 };
 
 class MovementData

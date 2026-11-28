@@ -13,12 +13,19 @@
 #include "Objects/Player.h"
 #include "Objects/Unit.h"
 #include "World.h"
+#include "Log.h" // BOT_GROUP_TEST_CLEANUP_20261111
 #include "WorldPacket.h"
 #include "Chat/Chat.h"
 
 // The single call the core makes into the module: it registers the hook
 // objects. Nothing to register when the module is not there.
 void World::InitPlayerbotsAtStartup()         {}
+
+bool World::RunBotGroupTestCleanup(std::string const& /*mode*/)
+{
+    sLog.outError("BOT_GROUP_TEST_CLEANUP_20261111 event=abort reason=playerbots_not_built");
+    return false;
+}
 
 class Player;
 void Playerbot_OnPlayerDestroyed(Player const*) {}

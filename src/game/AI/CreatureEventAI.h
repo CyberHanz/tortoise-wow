@@ -324,6 +324,23 @@ class CreatureEventAI : public CreatureAI
 
         static int Permissible(const Creature *);
 
+        // Background-world scheduling may throttle a plain CreatureEventAI
+        // when it has no EventAI rows at all. Other script protection
+        // (script_id, zone scripts, combat, etc.) remains independent.
+        bool HasEventAIEvents() const { return !m_bEmptyList; }
+
+        // MapUpdate.ActiveCreatureSmallRadius (TD20b): which event classes the
+        // loaded (non-debug) list contains. Pure bookkeeping, set once in the
+        // constructor; event processing is unchanged.
+        //   combat-only : only processed with a victim / on combat hooks
+        //   spawn       : EVENT_T_SPAWNED (constructor and JustRespawned)
+        //   out-of-combat: anything else (OOC timers, LOS, spell hit, emote,
+        //                 quest, movement inform, script events, ...). Unknown
+        //                 or future event types count as out-of-combat.
+        bool HasOutOfCombatEvents() const { return m_bHasOutOfCombatEvents; }
+        bool HasSpawnEvents() const { return m_bHasSpawnEvents; }
+        static bool IsCombatOnlyEventType(uint32 eventType);
+
         bool ProcessEvent(CreatureEventAIHolder& pHolder, WorldObject* pActionInvoker = nullptr);
         bool ProcessAction(ScriptMap* action, uint32 EventId, WorldObject* pActionInvoker);
 
@@ -333,6 +350,8 @@ class CreatureEventAI : public CreatureAI
         uint32 m_EventUpdateTime;                           //Time between event updates
         uint32 m_EventDiff;                                 //Time between the last event call
         bool   m_bEmptyList;
+        bool   m_bHasOutOfCombatEvents = false;             // TD20b classification, see HasOutOfCombatEvents()
+        bool   m_bHasSpawnEvents = false;
 
         //Variables used by Events themselves
         typedef std::vector<CreatureEventAIHolder> CreatureEventAIList;

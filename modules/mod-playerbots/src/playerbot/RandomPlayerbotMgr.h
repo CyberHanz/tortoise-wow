@@ -90,21 +90,39 @@ public:
         bool GetNamedLocation(std::string const& name, WorldLocation& location);
 
         static bool HandlePlayerbotConsoleCommand(ChatHandler* handler, char const* args);
+        // Local console only. Dry-run unless the argument is exactly "confirm".
+        bool HandlePurgeTestbots(ChatHandler* handler, bool isRA, std::string const& cmd);
         bool IsRandomBot(Player* bot);
         bool IsRandomBot(uint32 bot);
         bool IsFreeBot(Player* bot) { return IsRandomBot(bot) || sPlayerbotAIConfig.IsFreeAltBot(bot); }
         bool IsFreeBot(uint32 bot) { return IsRandomBot(bot) || sPlayerbotAIConfig.IsFreeAltBot(bot); }
         void InstaRandomize(Player* bot);
         void Randomize(Player* bot);
+        // True once this character has had its first-time factory setup.
+        bool IsFactoryInitialized(Player* bot) const;
         void RandomizeFirst(Player* bot);
         void UpdateGearSpells(Player* bot);
         // Pinned bots: kept logged in, never relocated. See PinnedBots in the config.
         bool IsPinnedBot(uint32 guidLow);
+        // RNDBOT and TESTBOT (every random-pool account) plus PinnedBotGuids:
+        // these travel only by real movement - pathfinding, taxis and riding
+        // transports. No simulated long-distance hops, no offline travel, no
+        // stuck/corpse/follow teleports, whatever DisableActivityPriorities
+        // says. Account cache and config only, so safe from map threads.
+        bool UsesNativeMovementOnly(Player* bot)
+        {
+            return bot && (IsRandomBot(bot) || sPlayerbotAIConfig.population.IsPinnedGuid(bot->GetGUIDLow()));
+        }
         void EnsurePinnedBotsOnline();
 
         void ScheduleTeleport(uint32 bot, uint32 time = 0);
         void ScheduleChangeStrategy(uint32 bot, uint32 time = 0);
     private:
+        // RandomBotPersistentLocation: bots whose periodic relocation events
+        // were already retired this server run (one cleanup/log per bot).
+        bool RetireRelocationEvents(Player* player);
+        std::unordered_set<uint32> m_relocationRetired;
+        std::mutex m_relocationRetiredMutex;
         std::set<uint32> m_pinnedBots;
         bool m_pinnedBotsResolved = false;
         void ResolvePinnedBots();
@@ -125,9 +143,9 @@ public:
         void SetTradeDiscount(Player* bot, Player* master, uint32 value);
         uint32 GetTradeDiscount(Player* bot, Player* master);
         void Refresh(Player* bot);
-        void RandomTeleportForLevel(Player* bot, bool activeOnly);
+        void RandomTeleportForLevel(Player* bot, bool activeOnly, char const* reason = "teleport_for_level");
         void RandomTeleportForLevel(Player* bot) { return RandomTeleportForLevel(bot, true); }
-        void RandomTeleportForRpg(Player* bot, bool activeOnly);
+        void RandomTeleportForRpg(Player* bot, bool activeOnly, char const* reason = "teleport_for_rpg");
         void RandomTeleportForRpg(Player* bot) { return RandomTeleportForRpg(bot, true); }
         int GetMaxAllowedBotCount();
         bool ProcessBot(Player* player);
@@ -206,8 +224,8 @@ public:
         uint32 AddRandomBots();
         bool ProcessBot(uint32 bot);
         void ScheduleRandomize(uint32 bot, uint32 time);
-        void RandomTeleport(Player* bot);
-        void RandomTeleport(Player* bot, std::vector<WorldLocation> &locs, bool hearth = false, bool activeOnly = false);
+        void RandomTeleport(Player* bot, char const* reason = "revive_nearby");
+        void RandomTeleport(Player* bot, std::vector<WorldLocation> &locs, bool hearth = false, bool activeOnly = false, char const* reason = "random");
         struct TeleportPlan
         {
             uint32 guid = 0, map = 0, instance = 0, generation = 0;
@@ -218,6 +236,7 @@ public:
             std::vector<WorldLocation> const* source = nullptr;
             std::vector<ai::WorldPosition> candidates, friendly;
             size_t cursor = 0, attempt = 0;
+            char const* reason = "unspecified";
             IncrementalFilter filter;
             std::unique_ptr<PopulationSpatialIndex> occupancy;
         };
@@ -301,6 +320,11 @@ public:
         std::list<std::string> HandleChangeStrategy(Player* bot);
         std::list<std::string> HandleRemove(Player* bot);
 
+        // True when a login batch must not materialize this character.
+        // Closed TESTBOT waves, including offline members, stay out. Pinned
+        // characters and other populations are not subject to it.
+        bool TestbotWaveRejectsLogin(uint32 guid);
+
         void MirrorAh();
     private:
         PlayerBotMap players;
@@ -322,6 +346,25 @@ public:
         void PruneEventCacheSlice();
         BarGoLink* loginProgressBar;
         std::list<uint32> currentBots;
+        // purge-testbots sets this so OnBotDeleted keeps the empty TESTBOT
+        // account. The other delete paths leave it false.
+        bool m_retainAccountsOnCharacterDelete = false;
+        class RetainAccountsGuard
+        {
+        public:
+            explicit RetainAccountsGuard(RandomPlayerbotMgr& owner) : m_owner(owner)
+            {
+                m_owner.m_retainAccountsOnCharacterDelete = true;
+            }
+            ~RetainAccountsGuard()
+            {
+                m_owner.m_retainAccountsOnCharacterDelete = false;
+            }
+            RetainAccountsGuard(RetainAccountsGuard const&) = delete;
+            RetainAccountsGuard& operator=(RetainAccountsGuard const&) = delete;
+        private:
+            RandomPlayerbotMgr& m_owner;
+        };
         std::list<uint32> arenaTeamMembers;
         uint32 bgBotsCount;
         uint32 playersLevel = 0;
@@ -331,6 +374,41 @@ public:
         uint32 loginCursorGuid = 0;
         uint32 memoryAdmissionSampleMs = 0, memoryAdmissionMb = 0;
         bool memoryAdmissionPaused = false;
+
+        // AiPlayerbot.TestbotWave* (TestbotWaveSchedule.h). World thread only:
+        // UpdateAIInternal, AddRandomBots, the login branch of
+        // ProcessBot(uint32), and the main-thread login callback via
+        // TestbotWaveRejectsLogin. Pinned characters are never members.
+        struct TestbotWaveMember
+        {
+            uint32 account = 0;
+            uint32 wave = 0;
+            bool reached = false;
+        };
+        bool TestbotWaveActive() const { return testbotWaveLoaded && sPlayerbotAIConfig.testbotWave.enabled; }
+        bool IsTestbotWaveEligible(uint32 guid) const;
+        uint32 TestbotWaveAdmissionTarget(uint32 botCount);
+        void UpdateTestbotWaves();
+        void LoadTestbotWaves();
+        bool CommitTestbotWaveMigration(ai::TestbotWaveSchedule::Migration const& migration, bool hasReleasedRow);
+        void RefreshTestbotWaveOfflineLevels();
+        void NoteTestbotWaveLevel(uint32 guid, uint32 level);
+        void RebuildTestbotWaveEligibility();
+        bool testbotWaveLoaded = false;
+        // Layout and thresholds as loaded; a config reload only changes enabled.
+        ai::TestbotWaveConfig testbotWaveLayout;
+        std::unordered_map<uint32, TestbotWaveMember> testbotWaveMembers;
+        std::unordered_map<uint32, uint32> testbotWaveEligiblePerAccount;
+        std::vector<uint32> testbotWaveMembersPerWave, testbotWaveReached;
+        uint32 testbotWaveReleased = 1, testbotWaveCap = 0;
+        // Online plus pending logins of released members. Recounted every few
+        // seconds and raised by every login ProcessBot starts in between.
+        uint32 testbotWaveAdmitted = 0;
+        // Online TESTBOTs outside the released waves that may be logged out.
+        uint32 testbotWaveIneligibleOnline = 0;
+        uint32 testbotWaveLastAdvanceMs = 0, testbotWaveLastCountMs = 0, testbotWaveLastLogMs = 0;
+        time_t testbotWaveAddBackoffUntil = 0;
+        ai::TestbotWaveRamp testbotWaveRamp;
 
         std::unordered_map<uint32, std::vector<std::pair<int32,int32>>> playerBotMoveLog;
         typedef std::unordered_map <uint32, std::list<float>> botPerformanceMetric;

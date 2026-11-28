@@ -5,6 +5,7 @@
 
 #include "DcPullPlanner.h"
 #include "Ai/Dungeon/DungeonClear/Util/DcRun.h"
+#include "Ai/Dungeon/DungeonClear/Util/DcSameInstance.h"
 
 #include "DungeonClearUtil.h"   // DC_PULL_* macros + DcTargeting::GetPullTarget (until DcTargeting moves)
 
@@ -1365,7 +1366,7 @@ bool DcPullPlanner::IsPartySetAtCamp(Player* leader, Position const& camp, float
         Player* member = ref->GetSource();
         if (!member || member == leader)
             continue;
-        if (member->GetMapId() != leader->GetMapId())
+        if (!DcSameInstance(leader, member))
             continue;
         if (member->isDead())
             continue;  // dead members handled by the party-died trigger

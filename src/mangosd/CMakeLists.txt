@@ -164,7 +164,7 @@ target_link_libraries(${EXECUTABLE_NAME}
 if(ENABLE_SOAP)
   target_compile_definitions(${EXECUTABLE_NAME} PRIVATE ENABLE_SOAP)
   target_link_libraries(${EXECUTABLE_NAME}
-      ${CMAKE_SOURCE_DIR}/dep/lib/gsoap/libgsoap++.a
+      /home/hans/gsoap-build/local/libgsoap++.a
   )
 endif()
 

@@ -134,6 +134,21 @@ bool IsEnabledOnMap<Creature>(Map* map, uint32 guid)
     return data->instanciatedContinentInstanceId == map->GetInstanceId();
 }
 
+// Grid spawns of GAMEOBJECT_TYPE_TRANSPORT (elevators/trams) must be created
+// as ElevatorTransport; everything else is a plain T as before.
+template <class T>
+inline T* NewGridObject(uint32 /*guid*/)
+{
+    return new T;
+}
+
+template <>
+inline GameObject* NewGridObject<GameObject>(uint32 guid)
+{
+    GameObjectData const* data = sObjectMgr.GetGOData(guid);
+    return data ? GameObject::CreateGameObject(data->id) : new GameObject;
+}
+
 template <class T>
 void LoadHelper(CellGuidSet const& guid_set, CellPair &cell, GridRefManager<T> &m, uint32 &count, Map* map, GridType& grid)
 {
@@ -144,7 +159,7 @@ void LoadHelper(CellGuidSet const& guid_set, CellPair &cell, GridRefManager<T> &
         if (!IsEnabledOnMap<T>(map, guid))
             continue;
 
-        T* obj = new T;
+        T* obj = NewGridObject<T>(guid);
         //sLog.outString("DEBUG: LoadHelper from table: %s for (guid: %u) Loading",table,guid);
         if (!obj->LoadFromDB(guid, map))
         {

@@ -4,31 +4,41 @@
 #include "Queue.h"
 
 #include "playerbot/PlayerbotAIConfig.h"
+#include "playerbot/AiEngineCostDiag.h" // AI_ENGINE_COST_DIAG_20261108
 using namespace ai;
 
 
+bool Queue::Merge(const std::string& name, float relevance, const Event& event)
+{
+    // AI_ACTIONNODE_CACHE_20261108: preserve the original duplicate policy,
+    // including basket age, position and skipPrerequisites on higher relevance.
+    for (ActionBasket* basket : actions)
+    {
+        if (name == basket->getAction()->getName())
+        {
+            if (basket->getRelevance() < relevance)
+            {
+                basket->setRelevance(relevance);
+                basket->setEvent(event);
+            }
+            ai::engine_cost_diag::OnQueueMerged();
+            return true;
+        }
+    }
+    return false;
+}
+
 void Queue::Push(ActionBasket *action)
 {
-	if (action)
+    if (action)
     {
-        for (std::list<ActionBasket*>::iterator iter = actions.begin(); iter != actions.end(); iter++)
+        if (Merge(action->getAction()->getName(), action->getRelevance(), action->getEvent()))
         {
-            ActionBasket* basket = *iter;
-            if (action->getAction()->getName() == basket->getAction()->getName())
-            {
-                if (basket->getRelevance() < action->getRelevance())
-                {
-                    basket->setRelevance(action->getRelevance());
-                    basket->setEvent(action->getEvent());
-                }
-				ActionNode *actionNode = action->getAction();
-				if (actionNode)
-				    delete actionNode;
-                delete action;
-                return;
-            }
+            delete action->getAction();
+            delete action;
+            return;
         }
-		actions.push_back(action);
+        actions.push_back(action);
     }
 }
 
@@ -74,6 +84,19 @@ ActionBasket* Queue::Peek()
         }
     }
     return selection;
+}
+
+bool Queue::Find(const std::string& name, float& relevance) const
+{
+    for (ActionBasket* basket : actions)
+    {
+        if (basket && basket->getAction() && basket->getAction()->getName() == name)
+        {
+            relevance = basket->getRelevance();
+            return true;
+        }
+    }
+    return false;
 }
 
 int Queue::Size()

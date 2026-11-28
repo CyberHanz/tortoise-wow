@@ -17,6 +17,54 @@ AiPlayerbot.FailedActionCacheMaxEntries = 64
 # Existing native movement failure retry remains a separate path-level check.
 AiPlayerbot.PathFailureRetryMs = 3000
 
+# MOVEMENT_LIFECYCLE_20261001
+# MovementLifecycle: record every dispatched bot move (destination, priority,
+# bounded wait) and let a valid running non-combat spline continue instead of
+# clearing MotionMaster and relaunching it each AI tick. Ported priority moves
+# (MoveTo with MovementPriority, JumpTo) honour IsWaitingForLastMove and
+# IsDuplicateMove; waits end as soon as the spline finishes or is replaced.
+# MovementPartialFallback: when navmesh/TravelNode routing fails for a ground
+# move, try one native PathFinder request and walk at most
+# MovementPartialFallbackMaxLength yards of a NORMAL/INCOMPLETE path that makes
+# progress, instead of a straight synthetic move to the end point.
+# Set either to 0 to restore the previous behaviour of that part.
+AiPlayerbot.MovementLifecycle = 1
+AiPlayerbot.MovementPartialFallback = 1
+AiPlayerbot.MovementPartialFallbackMaxLength = 40
+
+# BOT_STEEP_SLOPES_C1_20261002
+# ExcludeSteepSlopes: bots without a client do not plan paths across navmesh
+# polygons marked NAV_STEEP_SLOPES (terrain steeper than the player climb
+# limit). A bot that already stands on such a polygon can step onto an adjacent
+# normal polygon and nowhere else. Applies on non-instanceable maps only;
+# dungeons, raids, battlegrounds, transports, players with a client and
+# creatures are not affected. Read when the bot configuration is loaded.
+#    Default: 0 (off, previous behaviour)
+AiPlayerbot.ExcludeSteepSlopes = 0
+
+# SWIM_TERRAIN_GUARD_20261026
+# OrganicSwimTerrainGuard: bot swim shortcuts sample the ADT floor.
+# Samples more than 2 yd below ADT terrain require native WMO liquid there.
+# Solid model collision, swimming via the surface and navmesh fallback still apply.
+# Terrain sampling runs only when considering a swim shortcut.
+# Diagnostics: [OrganicQuestDiag] kind=SWIM_TERRAIN (with OrganicQuestDiag=1).
+#    Default: 1 (on)
+AiPlayerbot.OrganicSwimTerrainGuard = 1
+
+# NavUnstuck: rescues random bots standing on a navmesh island (walkable
+# navmesh with no connection to its surroundings, where every move fails).
+# A bot is only moved after the island is proven by a bounded navmesh walk.
+# It is placed with a short same-map teleport on the nearest validated
+# TravelNode; homebind, group, travel target and strategies are not changed.
+# Never real players, bots of real players, or bots in any group.
+# Log lines: [NavUnstuck] in the bot diagnostics log.
+#    Enable        0 = off (default), 1 = on
+#    DryRun        1 = only log "would_teleport" (default), 0 = really move
+#    MaxPerMinute  server-wide rescues per minute (default 10)
+AiPlayerbot.NavUnstuck.Enable = 0
+AiPlayerbot.NavUnstuck.DryRun = 1
+AiPlayerbot.NavUnstuck.MaxPerMinute = 10
+
 # Enable or disable AI Playerbot
 # The bot subsystem is built into mangosd but inert
 # unless this is flipped to 1 + the user knows what they're doing. Flip when you
@@ -47,6 +95,18 @@ AiPlayerbot.ExplicitDbStoreSave = 0
 # Delete all random bot accounts (reset randombots)
 AiPlayerbot.DeleteRandomBotAccounts = 0
 
+# Protected bot guids: comma separated character guids (characters.guid) that
+# bot maintenance never deletes or resets - DeleteRandomBotAccounts and the
+# bot_delete scripts (an account holding one is kept, its other characters
+# are deleted one by one), temporary-bot cleanup, .bot delete, rndbot
+# purge-to-target / purge-overfull / purge-green, rndbot reset (their
+# ai_playerbot_random_bots rows are kept) and rndbot remove.
+# This is a maintenance safety net only: the bots keep playing normally and
+# are subject to every other setting (RandomBotFactoryOnce,
+# RandomBotPersistentLocation, refresh, ...) like any other random bot.
+# Default: empty
+AiPlayerbot.ProtectedBotGuids =
+
 # auto-login all player alts as bots on player login
 AiPlayerbot.BotAutologin = 0
 
@@ -65,15 +125,134 @@ AiPlayerbot.PreQuests = 0
 # Create random bot accounts and characters automaticallylly
 AiPlayerbot.RandomBotAutoCreate = 1
 
-# Random bot count
-AiPlayerbot.MinRandomBots = 4000
-AiPlayerbot.MaxRandomBots = 4000
+# Random bot count. 3002 leaves room for 3000 TESTBOT characters plus
+# Ravanne (970) and Malurith (2190). Pinned bots count toward this total.
+AiPlayerbot.MinRandomBots = 3002
+AiPlayerbot.MaxRandomBots = 3002
 AiPlayerbot.RandomBotMinLevel = 5
 AiPlayerbot.RandomBotMaxLevel = 60
 
 # Accounts to create for random bots
 AiPlayerbot.RandomBotAccountPrefix = RNDBOT
 AiPlayerbot.RandomBotAccountCount = 500
+
+# Population isolation. Leave these empty to keep the single prefix above.
+# Login prefixes may be logged in automatically. The create prefix is the only
+# place new accounts and characters are made. Preserved prefixes are never
+# deleted, reset, randomized or releveled, even after they are added back to
+# the login list. Nothing here moves or deletes an existing account.
+# Test: login TESTBOT, create TESTBOT, preserved RNDBOT.
+# Reunion: login TESTBOT,RNDBOT, create TESTBOT, preserved RNDBOT.
+AiPlayerbot.RandomBotLoginAccountPrefixes =
+AiPlayerbot.RandomBotCreateAccountPrefix =
+AiPlayerbot.RandomBotPreservedAccountPrefixes =
+
+# Explicit GUIDs that stay online without adding their account to the pool.
+# If this list is set, a PinnedBots name that resolves to another GUID is ignored.
+# Maintenance immunity stays on the existing ProtectedBotGuids key above.
+# Ravanne and Malurith: PinnedBotGuids = 970,2190 and ProtectedBotGuids = 970,2190.
+AiPlayerbot.PinnedBotGuids =
+
+# When 1, and a create prefix is set, those characters stay level 1, earn
+# normal XP, and do not receive free flight paths, random teleports or
+# injected quest rewards.
+AiPlayerbot.RandomBotOrganicProgression = 0
+
+# Population mode. Empty keeps the keys above exactly as they are.
+# Replacing the TESTBOT population is tools/testbot-wipe/testbot-wipe.sh.
+# That script is never run by server start. OnStartup only calls
+# CreateRandomBots, which adds missing TESTBOT characters up to
+# TestbotCharacterCount and does not delete characters or wave rows.
+# The local console command is the older online path. It does not take a
+# backup and it does not clear testbot_wave_released on bot 0
+# (an old testbot_wave_baseline row is unused and is not removed either):
+#   rndbot purge-testbots
+#   rndbot purge-testbots confirm
+# The confirm deletes only characters on accounts named TESTBOT plus digits.
+# Those accounts and ai_playerbot_testbot_names stay. Deleted names are not
+# reused. RNDBOT, player characters, Ravanne and Malurith are not targets.
+#   RNDBOT  - only RandomBotAccountPrefix (RNDBOT) logs in. Nothing is created.
+#   TESTBOT - only TestbotAccountPrefix (TESTBOT) logs in. TESTBOT is created.
+#   MIX     - both log in; PopulationRndbotPercent of the online target is
+#             RNDBOT, the rest TESTBOT. TESTBOT is created.
+# In every mode: RNDBOT accounts and characters are never created, deleted,
+# reset or purged. purge-testbots is not one of those commands: it deletes
+# only numbered TESTBOT characters. RNDBOT keeps its current gameplay rules
+# when online.
+# The login/create/preserved prefix keys above are ignored. Manual
+# random-bot creation (GetOrCreateAccount) is refused.
+# MinRandomBots/MaxRandomBots stay the online target for all bots together.
+AiPlayerbot.PopulationMode = TESTBOT
+AiPlayerbot.PopulationRndbotPercent = 25
+# Existing RNDBOT accounts (checked and logged, never created or deleted).
+AiPlayerbot.RndbotAccountCount = 900
+AiPlayerbot.TestbotAccountPrefix = TESTBOT
+# TESTBOT accounts available (9 characters each). 3000 characters need 334
+# accounts (3006 slots). Only the accounts needed are filled.
+AiPlayerbot.TestbotAccountCount = 334
+# Upper limit of TESTBOT characters ever created. Existing ones count.
+AiPlayerbot.TestbotCharacterCount = 3000
+# Most TESTBOT characters one server start creates (0 = no cap). Each start
+# resumes where the previous one stopped; nothing is created twice.
+AiPlayerbot.TestbotCreateBatch = 0
+# TESTBOT starts at level 1 and levels only through normal play: no random
+# level, teleport, injected quest, granted flight path or XP reset.
+AiPlayerbot.TestbotOrganicProgression = 1
+# TESTBOT learns flight paths at flight masters like a player.
+AiPlayerbot.TestbotNativeTaxi = 1
+# Seconds between PLAYERBOT_POPULATION_ONLINE log lines (0 = off).
+AiPlayerbot.PopulationLogInterval = 300
+# Live TESTBOT snapshot exporter. Writes one JSON file with every online
+# TESTBOT (position, level, XP, death/combat/taxi, travel target, quest,
+# last action), independent of PlayerSave.Interval. Interval in milliseconds
+# (0 = off, minimum 1000). The file is written by a background thread via
+# <path>.tmp and rename(), so readers always see a complete file. The
+# directory must exist and be writable by mangosd. Empty path = off.
+AiPlayerbot.LiveExportInterval = 0
+AiPlayerbot.LiveExportPath = ""
+# Adds per-bot AI execution and scheduler fields to the live export:
+# ai_exec_count, last_ai_exec_ms, ai_exec_age_ms, sched_class, allow_activity,
+# allow_activity_age_s, moving, grid_loaded (top level: scheduler_info,
+# world_ms_start, world_ms_end). Only active while the exporter is on.
+# 1 = on (default), 0 = off.
+AiPlayerbot.LiveExportSchedulerInfo = 1
+# TESTBOT names come from ai_playerbot_names, minus every existing character
+# name and every earlier reservation, and are reserved permanently in
+# ai_playerbot_testbot_names (sql/characters/20261017_ai_playerbot_testbot_names.sql).
+
+# Staged TESTBOT inflow (PopulationMode TESTBOT or MIX, AsyncBotLogin = 0).
+# 0 = off: login behaves exactly as without these keys.
+# TESTBOT characters are split once into fixed waves by character guid and
+# stored in ai_playerbot_random_bots (event 'testbot_wave'). Startup
+# repacks those rows when they are not already Count waves of Size, in
+# existing-wave then guid order, and stores the frontier that pack
+# justifies. Characters are not deleted or reset. Activating, and a
+# restart with no stored frontier, releases wave 1 only (1000 bots at the
+# defaults). The next wave opens when TestbotWaveReleasePercent of that
+# last wave alone has reached TestbotWaveReleaseLevel. Offline characters
+# count. Earlier waves are not added together, and one check opens at most
+# one wave. The released wave is stored on bot 0 (event
+# 'testbot_wave_released') and restored on restart. An old
+# 'testbot_wave_baseline' row is left in place and is not used.
+# New TESTBOT logins grow by at most TestbotWaveLoginsPerMinute; the ramp
+# restarts from zero on every server start. A login batch cannot start a
+# character from a closed wave and cannot run ahead of that ramp. A bot
+# that logs out at the limit (RandomBotInWorldTime rotation) is replaced
+# without waiting for the ramp. Online TESTBOTs outside the released waves
+# are logged out in batches of RandomBotsMaxLoginsPerInterval. Nothing is
+# deleted or reset.
+# MinRandomBots/MaxRandomBots still cap all bots together; for 10000 TESTBOTs
+# plus pinned characters set them to at least 10000 + pinned.
+# TestbotWaveCount/TestbotWaveSize/ReleaseLevel/ReleasePercent/LoginsPerMinute
+# are read at the first manager pass; changes need a restart. A Count or
+# Size that no longer matches the stored rows is repacked on that start.
+# ReleaseLevel and ReleasePercent do not move anyone.
+AiPlayerbot.TestbotWaveEnabled = 0
+AiPlayerbot.TestbotWaveCount = 10
+AiPlayerbot.TestbotWaveSize = 1000
+AiPlayerbot.TestbotWaveReleaseLevel = 8
+AiPlayerbot.TestbotWaveReleasePercent = 90
+AiPlayerbot.TestbotWaveLoginsPerMinute = 400
 
 # Disable core mangos map/bot optimizations which hinders bot activity
 # Works best together with AiPlayerbot.DisableActivityPriorities = 1
@@ -146,6 +325,29 @@ AiPlayerbot.RandomGearMaxDiff = 9
 
 # Regularly upgrade bots equipment for their level
 AiPlayerbot.RandomGearUpgradeEnabled = 0
+
+# Factory once: run the random bot factory only for a character's first-time
+# setup. When enabled, an existing random bot is never re-randomized by the
+# periodic "randomize" event: no RandomizeFirst re-roll (bots at or below
+# RandomBotStartingLevel) and no UpdateGearSpells incremental refresh (which
+# destroys bag and equipped items, rebuilds gear and re-rewards the special
+# quests). The event is only rescheduled; a [FactoryOnce] line goes to
+# BotDiagLogFile. "Existing" uses the same test as first-login setup:
+# played time > 0 with InstantRandomize, level > 1 without it.
+# Default: 0 (disabled, upstream behaviour)
+AiPlayerbot.RandomBotFactoryOnce = 0
+
+# Persistent location: a random bot the factory has already set up (same test
+# as RandomBotFactoryOnce) is never relocated by the periodic "change_strategy"
+# (random grind spot or inn) and "teleport" (random grind spot) events; the
+# events are only rescheduled. Repop (evacuation after repeated deaths, a long
+# fall or being stuck for long) sends such a bot to its own homebind instead of
+# its race's starting spawn. Its own travel, quest, grind, hearthstone, death,
+# taxi and transport logic decides where it goes. First-time setup
+# (InstaRandomize on first login) still places a new bot. Skips go to
+# BotDiagLogFile as [Relocate] ... skipped=persistent / target=homebind.
+# Default: 0 (disabled, upstream behaviour)
+AiPlayerbot.RandomBotPersistentLocation = 0
 
 # Enable random tabards on randomisation
 AiPlayerbot.RandomGearTabards = 0
@@ -342,6 +544,25 @@ AiPlayerbot.BroadcastToGeneralGlobalChance = 3000
 # AiPlayerbot.BroadcastToSayGlobalChance = 30000
 # AiPlayerbot.BroadcastToYellGlobalChance = 30000
 #
+# NO_BOT_YELL_20261018: yell policy for bots (send and receive side)
+# BotYellMode
+#   0 = (default) bots never yell on their own; the yell is dropped
+#   1 = bots' own yells are sent as /say instead
+#   2 = old behaviour, everything below is switched off
+# With mode 0 or 1:
+#   - replies to a yell (legacy and LLM) go out as /say;
+#   - a yell a real player orders with "speak /y <text>" is still a yell;
+#   - bots ignore yells from other bots (no parsing, no reply, no LLM call);
+#   - a real player's yell is handled by at most BotYellReplyGlobalMax bots
+#     per BotYellReplyGlobalWindow seconds, server-wide, and by each bot at
+#     most once per BotYellReplyCooldown seconds. A bot named in the yell skips
+#     the global cap, but not its own cooldown.
+#     BotYellReplyGlobalMax = 0 makes bots ignore all yells.
+# AiPlayerbot.BotYellMode = 0
+# AiPlayerbot.BotYellReplyCooldown = 60
+# AiPlayerbot.BotYellReplyGlobalMax = 3
+# AiPlayerbot.BotYellReplyGlobalWindow = 10
+#
 # individual settings
 # setting one of these to 0 will disable the particular broadcast
 # AiPlayerbot.BroadcastChanceLootingItemPoor = 30
@@ -414,6 +635,18 @@ AiPlayerbot.RandomBotSayWithoutMaster = 0
 # Minimum level at which bots will start accepting duels
 # AiPlayerbot.BotAcceptDuelMinimumLevel = 10
 
+# Duel watchdog. Nothing in the core times a duel out: a request nobody accepts
+# and a started duel nobody fights both last until someone leaves the flag.
+# A bot ends its own duel the way a client does (cancel / forfeit) when:
+#   DuelUnstartedTimeout  a request has not started after this many seconds
+#   DuelMaxDuration       a started duel has run longer than this many seconds
+# This holds whoever the opponent is, a real player included: after
+# DuelMaxDuration the bot forfeits and the opponent wins. A real player whose
+# own character runs the bot AI is left alone. 0 switches that check off.
+# Each ended duel logs one [DUEL_WATCHDOG] line.
+# AiPlayerbot.DuelUnstartedTimeout = 60
+# AiPlayerbot.DuelMaxDuration = 300
+
 # Speeds up respawn of mobs after being killed by a bot. This only affects the delays after being fully looted.
 # AiPlayerbot.RespawnModNeutral = 10.0    # Each nearby player will decrease the respawn time by 10% for neutral mobs.
 # AiPlayerbot.RespawnModHostile = 5.0     # Each nearby player will decrease the respawn time by 5% for hostile mobs.
@@ -421,6 +654,8 @@ AiPlayerbot.RandomBotSayWithoutMaster = 0
 # AiPlayerbot.RespawnModMax = 18          # After the threshold it will decrease the respawn for up to 18 nearby players max.
 # AiPlayerbot.RespawnModForPlayerBots = 0 # Bots with a player master are not affected.
 # AiPlayerbot.RespawnModForInstances = 0  # Mobs inside instances are not affected.
+# AiPlayerbot.RespawnModMinDelay = 120    # Accelerated respawn never goes below min(DB respawn, this) seconds. The corpse of an
+#                                         # unlooted mob disappears when it respawns, so this is also its minimum corpse lifetime. 0 = no floor.
 
 # Automation
 
@@ -455,6 +690,266 @@ AiPlayerbot.AutoLearnDroppedSpells = 0
 # Random Bots will pick quests on their own and try to complete
 # Default: 1 (enabled)
 # AiPlayerbot.AutoDoQuests = 1
+
+# Level guard for travel targets. Bots do not pick a quest (pick-up, objective, hand-in), grind, gather or rpg target
+# in a place that is clearly above their level: a place whose level is known and more than the margin above the bot.
+# The level of a place is the level of its area, or where the area cannot be resolved, the typical level of the
+# hostile creatures that spawn around it. A place without a known level is not rejected by this rule.
+# A rejected target is skipped and the bot takes the next suitable one. Quests a player told a bot to focus on
+# ("focus travel") are not affected.
+# Default: 1 (enabled), margin 5
+# AiPlayerbot.TravelLevelGuard = 1
+# AiPlayerbot.TravelLevelGuardMargin = 5
+
+# Start zone lock for organic bots (TESTBOT accounts with TestbotOrganicProgression = 1).
+# Below this level they do not leave their racial start area on their own: no travel destination
+# (quest giver, quest hand-in, quest objective, vendor, trainer, rpg, grind, gather, explore...),
+# rpg target, grind target or random move outside it. Destinations outside are skipped before
+# selection, and a travel target that already points outside is dropped once.
+# This holds wherever the bot is (other zone, other continent). A bot that has been outside for
+# 30 seconds is brought back: on foot through a normal travel target to its start position
+# (normal travel movement, no straight line without a path; at most 3 walks, with back-off),
+# if it is on its start map and within 3000 yards of the start position. Otherwise, or when
+# the walks failed, it is teleported once per login session to its start position
+# (playercreateinfo), see StartZoneLockReturnTeleport. Not while dead, in combat, on a transport
+# (boat, zeppelin, elevator), or as a member (not leader) of a bot group.
+# A GM relocation sticks: a bot moved by .summon, .tele name, .recall, .tele group or .groupgo
+# is neither locked nor brought back for the rest of its login session (logged once as
+# event=return_suspended reason=external_teleport). After a relog the lock applies again.
+# From this level on the normal travel rules apply, including the level guard above.
+# Not affected: combat, looting, a real player as master or in the group, "focus travel",
+# go/summon/GM commands, teleports in progress, taxis and battlegrounds.
+# Start areas (area_template ids): Human Northshire Valley, Orc/Troll Valley of Trials,
+# Dwarf/Gnome Coldridge Valley, Night Elf Shadowglen, Undead Deathknell, Tauren Red Cloud Mesa /
+# Camp Narache, Goblin Blackstone Island, High Elf Brinthilien. See StartZoneLock.h.
+# Refusals are written to the bot diagnostics log as [StartZoneLock] (at most once a minute per bot).
+# Default: 5 (levels 1-4 are locked), 0 disables
+# AiPlayerbot.StartZoneLockMaxLevel = 5
+
+# Last resort of the start zone lock: teleport a locked bot back to its start position, once per
+# login session, when walking back is impossible (other map, more than 3000 yards away) or failed
+# 3 times. At most 10 such teleports per minute on the whole server. This is an exception to the
+# rule that organic bots are never relocated artificially; with 0 the bot only walks back, and
+# when that is impossible it waits (retry every 30 minutes).
+# Default: 1
+# AiPlayerbot.StartZoneLockReturnTeleport = 1
+
+# Death loop guard (native, works without the LLM).
+# When a bot dies DeathLoop.Deaths times within DeathLoop.Radius yards, each death at most
+# DeathLoop.ClusterGapMinutes after the previous one, that spot becomes an avoided zone for
+# DeathLoop.AvoidMinutes (radius DeathLoop.AvoidRadius): travel targets inside it are skipped, a
+# route that walks into it is skipped (up to DeathLoop.RouteChecks full route checks per
+# selection, a straight-line check after that), and the travel target the bot was heading for
+# is skipped as well. Its current travel target is cleared. XP does not reset this memory.
+# Every further death inside an active zone refreshes it.
+# Death recovery stays the normal corpse run. The spirit healer (at another, level-appropriate
+# graveyard outside the zone) is only used when the corpse run is unsafe: hostile mobs at the
+# corpse after the normal 8 minute wait, or DeathLoop.EscalateDeaths deaths in the zone.
+# DeathLoop.CorpseGiveUpDeaths: autonomous open-world bots. After this many deaths at one spot
+# (within DeathLoop.Radius / the active zone, ClusterGapMinutes apart at most) the corpse run is
+# given up for the spirit healer, also before a zone exists. Other bots and bots with an active
+# player master are not affected. 0 = off.
+# 0 disables the guard; behaviour is then exactly as before.
+# Default: 1, 5 deaths, 100 yards, 30 minutes gap, 30 minutes avoid, 150 yards avoid radius,
+# escalate at 7, 3 route checks, corpse run given up after 3 deaths at one spot
+# AiPlayerbot.DeathLoop.Enable = 1
+# AiPlayerbot.DeathLoop.Deaths = 5
+# AiPlayerbot.DeathLoop.Radius = 100
+# AiPlayerbot.DeathLoop.ClusterGapMinutes = 30
+# AiPlayerbot.DeathLoop.AvoidMinutes = 30
+# AiPlayerbot.DeathLoop.AvoidRadius = 150
+# AiPlayerbot.DeathLoop.EscalateDeaths = 7
+# AiPlayerbot.DeathLoop.RouteChecks = 3
+# AiPlayerbot.DeathLoop.CorpseGiveUpDeaths = 3
+# DEATH_LOOP_GIVEUP_AVOID_20261030: when the corpse run is given up (CorpseGiveUpDeaths) the travel
+# destination the bot was heading for is avoided for DeathLoop.AvoidMinutes and dropped, also before
+# a zone exists (organic TESTBOTs only).
+# DeathLoop.WeakNoPull: organic TESTBOTs with Resurrection Sickness, or with durability-carrying gear
+# at or below DeathLoop.WeakNoPullDurability percent, start no fight themselves ("attack anything",
+# grind pulls). A mob attacking the bot is still fought. 0 = off; WeakNoPullDurability 0 = sickness only.
+# AiPlayerbot.DeathLoop.WeakNoPull = 1
+# AiPlayerbot.DeathLoop.WeakNoPullDurability = 20
+# REPAIR_CHECK_DIAG_20261030: an organic TESTBOT writes one "RepairCheck" line to bot_events.csv with
+# every value the repair path reads: every 10 minutes while it should repair, otherwise hourly
+# (logging only, no behaviour). 0 = off.
+# AiPlayerbot.RepairCheckLog = 1
+
+# FACILITY_TRAVEL_LIMIT_20261030: organic TESTBOTs up to FacilityTravel.MaxLevel (no active player master)
+# search optional facilities - class/trade/pet/mount trainer, auction house, mailbox, generic rpg -
+# only within FacilityTravel.MaxDistance yards. A search that finds nothing there is not repeated for
+# FacilityTravel.BackoffMinutes (bot_events.csv "FacilityTravelLimited"). Quest travel, repair, vendor,
+# ammo/reagent vendor, grind, gathering, city, pvp and guild trips are never limited. Enable 0 = off.
+# AiPlayerbot.FacilityTravel.Enable = 1
+# AiPlayerbot.FacilityTravel.MaxLevel = 10
+# AiPlayerbot.FacilityTravel.MaxDistance = 1500
+# AiPlayerbot.FacilityTravel.BackoffMinutes = 10
+# TESTBOT_LEVELING_V1_20261031: second tier - organic TESTBOTs above MaxLevel up to HighLevelMaxLevel
+# search those facilities (class trainer included) within HighLevelMaxDistance yards; above that: unlimited.
+# AiPlayerbot.FacilityTravel.HighLevelMaxLevel = 30
+# AiPlayerbot.FacilityTravel.HighLevelMaxDistance = 3000
+
+# TESTBOT_LEVELING_V1_20261031: leveling rules for organic TESTBOTs only (IsOrganicCreateBotAccount, no
+# real / active player master). RNDBOTs, bots of real players and players are unchanged. XP rate unchanged.
+# Events in bot_events.csv: TestbotTravel*, TestbotGrey*, TestbotPull*, TestbotRestBeforePull,
+# TestbotDeathsPerHour, TestbotFollowerLeave, TestbotRejoinDeclined (rate-limited per bot and kind).
+# Enable 0 = all off.
+# AiPlayerbot.TestbotLeveling.Enable = 1
+# Travel watchdog: a destination picked WatchdogRepeats times over WatchdogMinSeconds without progress
+# (WatchdogProgressYards closer than before or within WatchdogNearYards; XP gained does not count) is blacklisted for
+# BlacklistMinutes (doubling per repeat up to BlacklistMaxMinutes). RouteDeaths deaths on the way to one
+# destination within RouteDeathWindowMinutes blacklist it too. Forced trips and group followers exempt.
+# AiPlayerbot.TestbotLeveling.Watchdog = 1
+# AiPlayerbot.TestbotLeveling.WatchdogRepeats = 4
+# AiPlayerbot.TestbotLeveling.WatchdogMinSeconds = 300
+# AiPlayerbot.TestbotLeveling.WatchdogProgressYards = 40
+# AiPlayerbot.TestbotLeveling.WatchdogNearYards = 120
+# AiPlayerbot.TestbotLeveling.BlacklistMinutes = 30
+# AiPlayerbot.TestbotLeveling.BlacklistMaxMinutes = 240
+# AiPlayerbot.TestbotLeveling.RouteDeaths = 2
+# AiPlayerbot.TestbotLeveling.RouteDeathWindowMinutes = 60
+# Grey content: no grey quest pick-up, grey quest trips only within GreyQuestTravelMaxDistance yards,
+# grey incomplete quests below GreyQuestKeepPermille progress dropped (class quests kept), no grey
+# grind / skinning trips or grind targets unless a non-grey quest needs the creature. A quest is grey
+# when its level is at or below the grey level and GreyQuestMinDiff or more below the bot.
+# AiPlayerbot.TestbotLeveling.GreySkip = 1
+# AiPlayerbot.TestbotLeveling.GreyQuestMinDiff = 6
+# AiPlayerbot.TestbotLeveling.GreyQuestTravelMaxDistance = 600
+# AiPlayerbot.TestbotLeveling.GreyQuestKeepPermille = 500
+# V1b: a grey COMPLETE quest without a taker within GreyQuestTravelMaxDistance is dropped once the log
+# has GreyCompleteDropFreeSlots free slots or fewer (0 = never), so it cannot block pick-ups for good.
+# AiPlayerbot.TestbotLeveling.GreyCompleteDropFreeSlots = 3
+# Groups: a follower of a bot leader leaves at FollowerLeaveLevelDiff levels above the leader or with
+# FollowerLeaveCompleteQuests complete quests the leader has not; bot invitations are then declined
+# for FollowerRejoinMinutes.
+# AiPlayerbot.TestbotLeveling.FollowerLeave = 1
+# AiPlayerbot.TestbotLeveling.FollowerLeaveLevelDiff = 3
+# AiPlayerbot.TestbotLeveling.FollowerLeaveCompleteQuests = 2
+# AiPlayerbot.TestbotLeveling.FollowerRejoinMinutes = 20
+# Pull guard (voluntary pulls only, never against attackers): no target above level + MaxPullLevelDiff
+# (quest creatures allowed), at most MaxAdds hostiles within AddRadius yards (+1 per group member
+# near), rest to RestHealthPct / RestManaPct first. DeathsPerHour deaths in one hour switch to the
+# Cautious* limits for CautiousMinutes.
+# AiPlayerbot.TestbotLeveling.PullGuard = 1
+# AiPlayerbot.TestbotLeveling.MaxPullLevelDiff = 2
+# AiPlayerbot.TestbotLeveling.MaxAdds = 1
+# AiPlayerbot.TestbotLeveling.AddRadius = 15
+# AiPlayerbot.TestbotLeveling.RestHealthPct = 60
+# AiPlayerbot.TestbotLeveling.RestManaPct = 40
+# V1b: mana counts only while the current power is mana (not warriors, rogues, druids in bear/cat form).
+# One rest hold lasts at most RestMaxSeconds, then one pull is allowed (0 = no cap).
+# AiPlayerbot.TestbotLeveling.RestMaxSeconds = 120
+# AiPlayerbot.TestbotLeveling.DeathsPerHour = 4
+# AiPlayerbot.TestbotLeveling.CautiousMinutes = 30
+# AiPlayerbot.TestbotLeveling.CautiousMaxPullLevelDiff = 0
+# AiPlayerbot.TestbotLeveling.CautiousMaxAdds = 0
+# AiPlayerbot.TestbotLeveling.CautiousRestHealthPct = 80
+# AiPlayerbot.TestbotLeveling.CautiousRestManaPct = 60
+# AiPlayerbot.TestbotLeveling.LogIntervalSeconds = 60
+
+# TRAVEL_GRAPH_REPAIR_20261031: safe travel graph.
+# R2 RouteSafety applies to autonomous open-world bots across bot populations.
+# Player-led travel and explicit player orders are exempt. Autonomous groups use their lowest member level.
+#  - walk link unsafe: mob level reached by >= max(3, 25%) of its points (DensifyYards apart) > level +
+#    MobMargin (median of hostile spawns in 3x3 cells of 100 yd, >= MinSpawns spawns, triggers excluded),
+#    or a hostile CREATURE_FLAG_EXTRA_GUARD npc >= level + GuardMargin within ~150 yd of any point;
+#  - ship / zeppelin / tram / elevator hop: judged by the dock it arrives at (median of hostile spawns
+#    within ArrivalRadius, hostile guards there), never by the areas the vessel passes;
+#  - unsafe links are not used, no fallback (also the short walk fallback of TRAVEL_GRAPH_FALLBACK_M1);
+#  - R3 destination reachability includes known, affordable flights (DestinationNodeRange: node lookup / short walks);
+#  - autonomous recovery avoids graveyards with a hostile guard >= level + GuardMargin within GraveyardTrapRadius
+#    while a safe graveyard with a spirit healer exists on the map (the ghost walks there).
+# Summary line in the server log at most every LogIntervalSeconds.
+# AiPlayerbot.RouteSafety.Enable = 1
+# AiPlayerbot.RouteSafety.MobMargin = 10
+# AiPlayerbot.RouteSafety.GuardMargin = 5
+# AiPlayerbot.RouteSafety.MinSpawns = 5
+# AiPlayerbot.RouteSafety.DensifyYards = 50
+# AiPlayerbot.RouteSafety.ArrivalRadius = 600
+# AiPlayerbot.RouteSafety.GraveyardTrapRadius = 120
+# AiPlayerbot.RouteSafety.DestinationNodeRange = 1000
+# AiPlayerbot.RouteSafety.LogIntervalSeconds = 300
+# TravelGraphRepair (all bots): at startup, after loading / generating the travel graph,
+#  - unit-less graph paths are built on the navmesh (the core PathFinder has no unit-less mode);
+#  - vessel stops without a dock get one (ground within DockRadius, 20 yd below to 10 yd above);
+#  - docks without walk links and new docks are linked to their LinkCount nearest nodes (LinkRadius);
+#  - Coverage: continents areas with a flight master / innkeeper / spirit healer or >= 3 quest givers and
+#    no travel node within CoverRadius get a node (MergeRadius apart), linked the same way;
+#  - vessel stops are start nodes of last resort (all bots).
+# Persist 0: runtime only, the node store in the database is not changed.
+# AiPlayerbot.TravelGraphRepair.Enable = 1
+# AiPlayerbot.TravelGraphRepair.Coverage = 1
+# AiPlayerbot.TravelGraphRepair.Persist = 0
+# AiPlayerbot.TravelGraphRepair.DockRadius = 40
+# AiPlayerbot.TravelGraphRepair.CoverRadius = 300
+# AiPlayerbot.TravelGraphRepair.MergeRadius = 150
+# AiPlayerbot.TravelGraphRepair.LinkRadius = 1500
+# AiPlayerbot.TravelGraphRepair.LinkCount = 8
+# TRAVEL_GRAPH_CONNECT_20261101: a repair walk link exists only in the direction the navmesh supports
+# (no reversed drop/cliff paths). A coverage node that is not in the main network both ways after
+# LinkCount tries more main-network nodes, nearest first, within ConnectRadius (at most ConnectAttempts
+# node pairs); DropUnconnected = 1 removes the coverage nodes that still are not (as before the repair).
+# AiPlayerbot.TravelGraphRepair.ConnectRadius = 2500
+# AiPlayerbot.TravelGraphRepair.ConnectAttempts = 32
+# AiPlayerbot.TravelGraphRepair.DropUnconnected = 1
+
+# FACILITY_VISIT_20261030: every bot (TESTBOT and RNDBOT) that reached its own trainer, auctioneer,
+# mailbox, vendor or repair npc (travel WORK) uses it before any other rpg target, when that npc has a
+# usable action. Other npcs stay possible only for a quest hand-in, repair, healing or a quest item use.
+# Not for a real player master, a forced trip or a group copy. Focus 0 = old weighted random pick.
+# Log: one "FacilityVisit" line in bot_events.csv per facility WORK (result, trigger state, blocks).
+# AiPlayerbot.FacilityVisit.Focus = 1
+# AiPlayerbot.FacilityVisit.Log = 1
+
+# ENV_HAZARD_ENDPOINT_20261020: harmful trap aware end points.
+# When on, the end point a bot walks to for a travel destination (quest giver/taker, objective,
+# also the exact destination point beyond 100 yards), a static rpg target, or the spot it
+# revives at near its corpse is kept out of harmful trap game objects (campfires, braziers:
+# trap spell with school / environmental / periodic damage) and out of the bot's hazard memory.
+# The native stable offset is kept when it is already safe; otherwise the same offset rotated by
+# 45 degree steps, a second ring at the interaction radius, or a push out of the hazard is used,
+# always inside interaction distance (corpse: reclaim range). One small grid search per end
+# point computation, cached per bot and target; no extra AI updates, no per tick scan.
+# Margin: extra yards outside the hazard reach (trap radius + spell radius + object sizes), 0-5.
+# Log: one botdiag.log line (ENV_HAZARD_ENDPOINT) per moved end point.
+# Default: 0 (off), margin 1.0, log 0
+# AiPlayerbot.EnvHazardAvoid.Enable = 0
+# AiPlayerbot.EnvHazardAvoid.Margin = 1.0
+# AiPlayerbot.EnvHazardAvoid.Log = 0
+
+# TRAVEL_DEADLOCK_RECOVERY_20261024: travel deadlock recovery.
+# When on:
+# - A bot group member (not the leader) on follow, wander, stay or guard starts no travel search
+#   of its own. Such a target was released straight away (READY -> COOLDOWN, no step) and the
+#   dead target kept the bot from copying the leader's travel target. Not affected: pvp, guild
+#   meeting and guild order trips (forced), the class trainer, and the copy of the group's target.
+# - A destination that is not a quest giver, taker or objective (vendor, repair, grind, gather,
+#   mail, ...) and failed as a route (move retries used up, stalled trip, follower leash or
+#   free move block) is skipped by the next travel searches for 10 minutes, doubling per repeat
+#   up to 60 minutes (existing travel work memory, records dropped 2 hours after the last
+#   failure). The class trainer is never skipped.
+#   Quest destinations keep their own memory. Group copies, forced trips and bots of a real
+#   player are not recorded.
+# Diagnostics are always written to the bot diagnostics log, independent of this option:
+# [TravelDeadlock] event=summary (counts of follower_leash, free_move_blocked,
+# follower_request_skipped and route_suppressed for all bots, at most once per 5 minutes and
+# only when something happened), event lines only for focus and pinned bots.
+# Also always on (bug fix): "feed pet" fills hunter pet happiness to the maximum, so the pet no
+# longer turns unhappy again 7.5 seconds after every feed.
+# No extra AI updates, no per tick scans.
+# Default: 0 (off)
+# AiPlayerbot.TravelDeadlockRecovery = 0
+
+# ORGANIC_DIAG_M6_20261025: temporary diagnostics for organic TESTBOTs only
+# (RNDBOTs and players never log). Writes [OrganicQuestDiag] lines to the bot
+# diagnostics log (BotDiagLogFile):
+#   kind=NO_ROUTE   a long path found no node route (and whether the M1 walk
+#                   fallback was used),
+#   kind=QUEST_DROP a quest dropped by CleanQuestLog / drop rules, with reason,
+#   kind=OBJECTIVE  the quest objective a bot picked (or a pickup it refused).
+# At most one line per bot, kind and quest/entry every 10 seconds. No extra AI
+# steps, no scans; off = one boolean check at each site.
+# Default: 0 (off)
+AiPlayerbot.OrganicQuestDiag = 0
 
 # Random Bots will also move to destinations when not seen by the player
 # AiPlayerbot.EnableMinimalMove = 1
@@ -996,6 +1491,26 @@ AiPlayerbot.RepeatDelay = 5000
 
 AiPlayerbot.RpgDelay = 10000
 
+# RPG repeat guard (seconds, 0 = off).
+# RpgRevisitDelay: an rpg target the bot just left after an idle visit (stay,
+# work, emote, chat, gossip) is not chosen again for an idle visit within this
+# time. Quest steps, hand-ins, training, buying, selling, repairs and the
+# bot's own travel target are never blocked. Memory is per bot, at most 32
+# targets, entries expire on their own.
+AiPlayerbot.RpgRevisitDelay = 300
+
+# RpgMaxIdleTime: idle rpg actions (stay, work, emote) at one target end with
+# "rpg cancel" after this time, so a bot does not stand still for minutes.
+# Useful rpg actions at the target are not limited by this.
+AiPlayerbot.RpgMaxIdleTime = 30
+
+# TravelProgressMaxExtensions: a TRAVEL budget that runs out while the bot is
+# still on its way (at least 15 yd closer, or 40 yd moved along the route,
+# since the budget began; combat, death and taxi do not count) is extended
+# instead of dropping the destination, at most this many times per
+# destination (0 = off, max 20). Standstill and failed routes expire as before.
+AiPlayerbot.TravelProgressMaxExtensions = 6
+
 AiPlayerbot.SitDelay = 20000
 
 AiPlayerbot.LootDelayDelay = 1000
@@ -1121,6 +1636,21 @@ AiPlayerbot.RandomBotCountChangeMaxInterval = 7200
 # (0-1) Whether bot should check ALL auction house listings when browsing (by default only checks a small amount)
 # AiPlayerbot.BotCheckAllAuctionListings = 0
 #
+# (0-1) TESTBOT auction buys. 0: classified TESTBOT accounts cannot bid or buy
+# (including gear and guild-share buys). 1: they bid and buy as before.
+# Selling stays allowed either way. RNDBOT, real players and AHBot ignore this.
+# Applied by .rndbot reload; no restart.
+AiPlayerbot.TestbotAllowAuctionBuy = 0
+#
+# DISABLE_PROFESSIONS_20261104
+# (0-1) Temporarily switch off all profession activity for autonomous bots
+# (RNDBOT and TESTBOT without a human master): buying reagents/recipes/tools
+# (vendor, AH, guild-order reagents), crafting, enchanting, disenchanting,
+# learning recipes, profession training, mining, herbalism, skinning and fishing.
+# Food, drink, ammo, gear, quest items, class training, repairs and normal loot
+# are unchanged. Existing professions and inventory are kept. Default 0.
+AiPlayerbot.DisableProfessions = 0
+#
 #######################################
 
 #(0-1) enable or disable random teleports
@@ -1173,6 +1703,45 @@ AiPlayerbot.UseKnockback = 1
 
 AiPlayerbot.PerfMonEnabled = 0
 
+# AI_BATCH_PROFILE_20261105: exclusive wall times for background idle-AI batches
+# (path/action/trigger/value/other) plus worker CPU, queue wait, and owner join.
+# Aggregated once per minute into AI_SCHED_DIAG. Default off. No per-bot lines.
+# Requires a process restart to take effect (Initialize reads this once at load).
+AiPlayerbot.AiBatchProfileEnabled = 0
+
+# Observe possible-targets scans in profiled BG batches. Repeated keys are
+# counted only in an active EngineValueMemo window. Output: AI_BG_TARGET_SCAN.
+AiPlayerbot.PossibleTargetsScanDiag = 0
+
+# AI_ENGINE_COST_DIAG_20261108: generic engine-cost counters for every bot on
+# every map (TESTBOT / RNDBOT / other, bg / fg). Measures only, never changes
+# action choice or AI timing. Once per minute in perf.log:
+#   AI_ENGINE_COST_DIAG pop=.. mode=..  LogAction calls (and how many no consumer
+#     needed), pushes, CreateActionNode calls/strategies scanned/fallback new,
+#     queue duplicates dropped, value recalculations before the first Execute
+#     and how many recalculated the same value again, trigger checks whose best
+#     handler could not beat the action that ran; sampled time estimates (_est_us).
+#   AI_ENGINE_COST_DIAG_DUP  top duplicated values by wasted time.
+# mode=bg needs AiPlayerbot.AiBatchProfileEnabled = 1 (else everything is fg).
+# Default off. Read at load.
+AiPlayerbot.EngineCostDiag = 0
+
+# AI_ENGINE_BOOKKEEPING_20261108: the engine's last-action trace (GetLastAction:
+# LiveExporter's last action, the "action" command) keeps only the "A:" lines;
+# PUSH/T/tick/strategy lines are no longer formatted unless something reads them
+# (detail server log or EnableActionLog for a bot passing LogInGroupOnly, test
+# mode). 1 = format and keep every line as before (debugging with "action").
+# Default: 0
+AiPlayerbot.EngineFullActionTrace = 0
+
+# AI_ENGINE_VALUE_MEMO_20261108: inside one AI decision, before the first action
+# runs, "inventory items" / "inventory item ids" / "item count" are computed once
+# per qualifier instead of on every request (nothing can change the inventory in
+# that window). Qualifiers that use item usage or a random roll (usage .., use,
+# tradeskill, ah, vendor) are never reused. 0 = recompute every time as before.
+# Default: 1
+AiPlayerbot.EngineValueMemo = 1
+
 
 ##################################################################################
 #                                                                                #
@@ -1199,7 +1768,21 @@ AiPlayerbot.PerfMonEnabled = 0
 # Cheats for alts
 AiPlayerbot.BotCheats = taxi,repair,breath
 # Cheats for randombots
+# With AiPlayerbot.RandomBotNativeTaxi = 1 (below) "taxi" in this list is ignored for random bots.
 AiPlayerbot.RndBotCheats = taxi,repair,breath,item
+
+# Random bots learn and use flight paths the way players do.
+# 1: random bots get no "taxi" cheat (whatever RndBotCheats says), the factory grants no taxi
+#    nodes, ambient flights from a flight master are paid like a player's, and a bot that passes
+#    within RandomBotTaxiDiscoverDistance yards of an unknown flight master of its own faction
+#    walks over and learns it - also while travelling to a quest or a trainer.
+#    Flight paths a bot already knows are kept. Bots start with their race's starting nodes,
+#    as players do.
+# 0: previous behaviour (taxi cheat from RndBotCheats, factory taxi nodes, free ambient flights).
+# A "cheat taxi" given to one bot by chat command, and BotCheats for alt bots, are not affected.
+# Default: 1, 40 yards (0 disables the on-the-way discovery only)
+# AiPlayerbot.RandomBotNativeTaxi = 1
+# AiPlayerbot.RandomBotTaxiDiscoverDistance = 40
 
 # Self bot turns your current character into a bot with the command ".bot self"
 # !!DISCLAMER!! Selfbots will work and act like randombots based on their enabled strategies. Your epic mount will be sold to a vendor!
@@ -1246,6 +1829,63 @@ AiPlayerbot.AllowedLogFiles =
 # AiPlayerbot.LLMGenerationTimeout = 30
 # Maximum generation requests allowed at the same time. This includes waiting in queue.
 # AiPlayerbot.LLMMaxSimultaniousGenerations = 100
+
+# LLM behavior director. Machine-driven bots (random bots and free alt bots without a real player master) may ask
+# an LLM what to focus on next: quest, grind, gather, vendor, repair or rpg, optionally one quest from their log to
+# prefer and whether to give up a travel target they keep failing to reach. The answer is only a temporary preference
+# for the existing travel target selection. The bot AI keeps doing all the playing, and without a valid answer
+# (feature off, endpoint offline, timeout, invalid answer, expired) bots behave exactly as they do without this.
+# The director has its own connection, timeouts and backoff. Chat (the LLM settings above) is not affected by it.
+# A bot asks at events only (travel target ended or keeps failing, quest completed, level up, bags full,
+# durability low, died, new zone, group changed, nothing useful happened for a while), never per AI update.
+# AiPlayerbot.LlmBehavior.Enable = 0
+# Endpoint, api key and model. Left empty they use AiPlayerbot.LLMApiEndpoint, AiPlayerbot.LLMApiKey and AiPlayerbot.LLMModel.
+# There is no built-in model name: without a model in either setting the feature stays off and says so at startup.
+# AiPlayerbot.LlmBehavior.Endpoint =
+# AiPlayerbot.LlmBehavior.ApiKey =
+# AiPlayerbot.LlmBehavior.Model =
+# The request body. <model>, <system> and <state> are replaced. The default suits Ollama /api/chat. For an OpenAI
+# compatible endpoint (/v1/chat/completions) remove think, format and options, and add "response_format":{"type":"json_object"}.
+# AiPlayerbot.LlmBehavior.ApiJson = {"model":"<model>","messages":[{"role":"system","content":"<system>"},{"role":"user","content":"<state>"}],"stream":false,"think":false,"format":"json","options":{"temperature":0.2,"num_predict":80}}
+# The instructions sent as <system>. Left out, a built-in text is used.
+# AiPlayerbot.LlmBehavior.SystemPrompt =
+# Time in seconds to wait for the connection (and the TLS handshake), and in milliseconds for the answer after that.
+# AiPlayerbot.LlmBehavior.ConnectTimeout = 3
+# AiPlayerbot.LlmBehavior.TimeoutMs = 8000
+# When a request fails (connection refused, timeout, HTTP error) the endpoint counts as unavailable: no request is
+# sent for a random time between Min and Max seconds and every preference in effect is dropped. After that exactly
+# one request is let through as a probe; if it succeeds the endpoint is available again.
+# AiPlayerbot.LlmBehavior.UnavailableBackoffMin = 30
+# AiPlayerbot.LlmBehavior.UnavailableBackoffMax = 60
+# Minimum time in milliseconds between two requests of all bots together. A request inside that time is skipped,
+# not postponed: the bot stays native and waits its own MinDecisionInterval before it may ask again. 0 = no limit.
+# AiPlayerbot.LlmBehavior.GlobalMinRequestIntervalMs = 5000
+# Minimum time in seconds between two requests of the same bot. Doubles after each failed request, up to FailureBackoffMax.
+# AiPlayerbot.LlmBehavior.MinDecisionInterval = 60
+# AiPlayerbot.LlmBehavior.FailureBackoffMax = 900
+# Time in seconds a preference lasts when the answer gives no ttl_sec, and the longest an answer may ask for.
+# AiPlayerbot.LlmBehavior.DecisionTtl = 60
+# AiPlayerbot.LlmBehavior.DecisionTtlMax = 300
+# Requests sent to the endpoint at the same time (worker threads, at most 8). Lowering it needs a restart.
+# AiPlayerbot.LlmBehavior.MaxConcurrentRequests = 1
+# Requests that may wait for a free worker. When the queue is full a request is skipped and the bot stays native.
+# AiPlayerbot.LlmBehavior.MaxQueueSize = 16
+# A request that waited longer than this many seconds in the queue is dropped unsent.
+# AiPlayerbot.LlmBehavior.MaxQueueWait = 15
+# Seconds without movement, experience, quest or travel progress before a bot asks. 0 disables this event.
+# AiPlayerbot.LlmBehavior.IdleTriggerSeconds = 60
+# How often in seconds a bot checks itself for events. This is a local check, not a request.
+# AiPlayerbot.LlmBehavior.EvalInterval = 5
+# Failed-move count of the current travel target at which a bot asks (the bot AI gives up by itself above 10). 0 disables this event.
+# AiPlayerbot.LlmBehavior.TargetFailRetries = 4
+# Bag usage (percent) at or above which, and durability (percent) at or below which, a bot asks.
+# AiPlayerbot.LlmBehavior.BagFullPercent = 90
+# AiPlayerbot.LlmBehavior.DurabilityLowPercent = 25
+# Log requests and decisions as [LLM_BEHAVIOR] lines.
+# AiPlayerbot.LlmBehavior.Log = 1
+# Limit the director to one bot, for testing. 0 = every machine-driven bot may ask. A character guid (for example
+# 970) = only that bot asks, and only while it is machine-driven; every other bot stays fully native.
+# AiPlayerbot.LlmBehavior.FocusGuid = 0
 
 # MemPalace episodic/semantic conversation memory.
 # Optional: normal LLM chat continues when MemPalace is disabled or unavailable.
@@ -1297,11 +1937,16 @@ AiPlayerbot.LLMDefaultPromptsFile = llm_character_card.txt
 # Should previous conversations from all channels be mixed?
 # AiPlayerbot.LLMGlobalContext = 0
 
-# The chance (0-100) bots will use ai chat to respond to other bots 
+# Bot-to-bot LLM is no longer switched off by this value. Party and dungeon
+# replies are allowed by the scene policy (at most 4 generations in flight,
+# one bot per group per 45s in a party and per 30s in a dungeon). Open-world
+# bot-to-bot chat and combat smalltalk are not started. 0 is the default.
 # AiPlayerbot.LLMBotToBotChatChance = 0
 
-# The chance (0-100) bots will use ai chat talk to npcs during rpg
-# AiPlayerbot.LLMRpgAIChatChance = 100
+# The chance (0-100) of an LLM line while a bot is at an NPC. Default 0.
+# Even above 0 it only runs when a quest, repair, buy or sell trigger is
+# already active. It does not add a random smalltalk topic.
+# AiPlayerbot.LLMRpgAIChatChance = 0
 
 # Channels that bots are not allowed to use ai-chat to reply on. Channels: guild,world,general,trade,lfg,ldefence,wdefence,grecruitement,say,whisper,emote,temote,yell,party,raid
 # AiPlayerbot.LLMBlockedReplyChannels = 
@@ -5091,6 +5736,10 @@ AiPlayerbot.HealDistanceBg = 25
 # in the core performance log. Inactive sample slots rotate after 30 seconds.
 # Does not enable global EnableActionLog or alter bot activity/decisions.
 AiPlayerbot.BehaviorTrace = 0
+# Party bots with a real player: one TW_PARTY_STALL line after a 3s stall.
+# Default off. Does not change AI, movement, strategies, or the database,
+# and does not enable EnableActionLog.
+AiPlayerbot.PartyStallTrace = 0
 AiPlayerbot.BehaviorTraceMap = 0
 AiPlayerbot.BehaviorTraceX = -800
 AiPlayerbot.BehaviorTraceY = -530

@@ -1,35 +1,36 @@
 
 #include "playerbot/playerbot.h"
 #include "AcceptQuestAction.h"
+#include "playerbot/QuestBlock.h" // QUEST_BLOCK_20261018
+#include "playerbot/TravelMgr.h" // QUEST_ACCEPT_LEVEL_M3_20261025
 
 using namespace ai;
 
 bool AcceptAllQuestsAction::ProcessQuest(Player* requester, Quest const* quest, WorldObject* questGiver)
 {
-    // Breadcrumb quests that lead bots out of the starting zone into dangerous territory.
-    // Block until level 5 when the bot is actually ready to move on.
-    static const std::unordered_set<uint32> startingZoneBreadcrumbs = {
-        2158, // Rest and Relaxation    (Human      -> Goldshire inn)
-        1656, // A Task Unfinished      (Tauren     -> Mulgore)
-        2159, // Dolanaar Delivery      (NElf       -> Dolanaar inn)
-        8,    // A Rogue's Deal         (Undead     -> Deathknell)
-        2160, // Supplies to Tannok     (Dwarf/Gnome -> Dun Morogh)
-        2161, // A Peon's Burden        (Orc        -> Durotar)
-    };
-    if (startingZoneBreadcrumbs.count(quest->GetQuestId()) && bot->GetLevel() < 5)
+    // QUEST_BLOCK_20261018: the refusal rules (starting zone breadcrumbs below
+    // level 5, CLUCK!, Professor Malkovich/Papucho) moved unchanged to
+    // QuestBlock.h, so quest travel and the rpg trigger use the same list.
+    if (quest_block::IsQuestBlockedForBot(bot, quest->GetQuestId()))
         return false;
 
-    // CLUCK! — a novelty quest bots can't meaningfully complete; block entirely.
-    if (quest->GetQuestId() == 3861)
+    // QUEST_ACCEPT_LEVEL_M3_20261025: an organic TESTBOT (no real master) does
+    // not accept a quest whose objectives TravelMgr would reject at its level.
+    // Quests already in the log are not affected; other bots unchanged.
+    if (TravelMgr::OrganicPickupBlockedForBot(bot, quest->GetQuestId()))
+    {
+        sTravelMgr.LogOrganicDiag(bot, organic_diag::Kind::Objective, quest->GetQuestId(), "accept refused: objective level (M3)");
         return false;
+    }
 
-    // Tortoise-wow rogue-only quests with excessive walking and poor reward.
-    static const std::unordered_set<uint32> turtleOnlyBlacklist = {
-        50000, // Professor Malkovich
-        50003, // Professor Papucho
-    };
-    if (turtleOnlyBlacklist.count(quest->GetQuestId()))
+    // QUEST_SCRIPT_ITEM_SOURCE_20261108: an item objective without a proven
+    // source (loot, object, vendor, script npc, quest item, already carried) is
+    // not picked up. TESTBOTs and RNDBOTs without a real master; log untouched.
+    if (TravelMgr::ItemSourceMissingForBot(bot, quest->GetQuestId()))
+    {
+        sTravelMgr.LogOrganicDiag(bot, organic_diag::Kind::Objective, quest->GetQuestId(), "accept refused: no item source");
         return false;
+    }
 
     if (AcceptQuest(requester, quest, questGiver->GetObjectGuid()))
     {

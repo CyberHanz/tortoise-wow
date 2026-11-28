@@ -247,6 +247,48 @@ bool TileAssembler::readMapSpawns()
         current->TileEntries.insert(pair<uint32, uint32>(StaticMapTree::packTileID(tileX, tileY), spawn.ID));
     }
 
+    // Stormwind.wmo (map 0, uniqueId 10047): the client's patch-8 versions of Azeroth_29_47,
+    // 30_47, 31_47 and 31_48 no longer list this WMO in their MODF, although it has collision
+    // geometry in all four tiles. dir_bin only carries a tile reference where an ADT lists the
+    // WMO, so without the entries below these vmtiles - and the mmtiles built from them - miss
+    // Stormwind. Limited on purpose to these four verified pairs; not a generic WMO/tile repair.
+    {
+        const uint32 fixMapId = 0;
+        const uint32 fixUniqueId = 10047;
+        const char* const fixName = "Stormwind.wmo";
+        const uint32 fixTiles[4][2] = { {29, 47}, {30, 47}, {31, 47}, {31, 48} };
+
+        MapData::iterator fixMap = mapData.find(fixMapId);
+        if (fixMap == mapData.end() || fixMap->second->UniqueEntries.find(fixUniqueId) == fixMap->second->UniqueEntries.end())
+            printf("WARNING: Stormwind tile fix skipped: map %u has no spawn with uniqueId %u\n", fixMapId, fixUniqueId);
+        else if (fixMap->second->UniqueEntries.find(fixUniqueId)->second.name != fixName)
+            printf("WARNING: Stormwind tile fix skipped: uniqueId %u on map %u is '%s', expected '%s'\n", fixUniqueId, fixMapId,
+                   fixMap->second->UniqueEntries.find(fixUniqueId)->second.name.c_str(), fixName);
+        else
+        {
+            TileMap& tileEntries = fixMap->second->TileEntries;
+            for (uint32 i = 0; i < 4; ++i)
+            {
+                uint32 tileId = StaticMapTree::packTileID(fixTiles[i][0], fixTiles[i][1]);
+                bool present = false;
+                pair<TileMap::iterator, TileMap::iterator> range = tileEntries.equal_range(tileId);
+                for (TileMap::iterator itr = range.first; itr != range.second; ++itr)
+                    if (itr->second == fixUniqueId)
+                    {
+                        present = true;
+                        break;
+                    }
+
+                if (present)
+                    continue;
+
+                tileEntries.insert(pair<uint32, uint32>(tileId, fixUniqueId));
+                printf("Stormwind tile fix: added %s (uniqueId %u) to map %u tile [%u,%u]\n", fixName, fixUniqueId, fixMapId,
+                       fixTiles[i][0], fixTiles[i][1]);
+            }
+        }
+    }
+
     bool success = (ferror(dirf) == 0);
     fclose(dirf);
     return success;

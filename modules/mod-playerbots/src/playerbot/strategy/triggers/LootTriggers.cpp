@@ -5,6 +5,9 @@
 #include "playerbot/PlayerbotAIConfig.h"
 
 #include "playerbot/ServerFacade.h"
+#include "playerbot/TravelMgr.h"
+#include "playerbot/QuestGatherDiag.h"
+#include "playerbot/strategy/actions/AddLootAction.h"
 using namespace ai;
 
 bool LootAvailableTrigger::IsActive()
@@ -54,10 +57,41 @@ bool FarFromCurrentLootTrigger::IsActive()
             return !creature->IsWithinDistInMap(bot, bot->GetMaxLootDistance(creature), true, SizeFactor::None);
     }
 
+    // Same native GO interact gate as CanLootValue / OpenLootAction::DoLoot.
+    // 2D INTERACTION_DISTANCE made "open loot" win while Spell::CheckRange still
+    // failed, so the bot retried in place instead of approaching. return false
+    // from open loot keeps the target; this trigger must stay active until the
+    // bot is actually in native range.
+    if (GameObject* go = ai->GetGameObject(loot.guid))
+        return !go->IsAtInteractDistance(bot);
+
     return AI_VALUE2(float, "distance", "loot target") > INTERACTION_DISTANCE;
 }
 
 bool CanLootTrigger::IsActive()
 {
     return AI_VALUE(bool, "can loot");
+}
+
+bool NearbyQuestObjectTrigger::IsActive()
+{
+    QuestGatherDiag::CountChecked();
+
+    if (bot->IsTaxiFlying() || bot->IsBeingTeleported())
+        return false;
+
+    bool traveling = false;
+    if (TravelTarget* target = AI_VALUE(TravelTarget*, "travel target"))
+        traveling = target->IsActive();
+
+    // Standing still with no trip does not visit. A bot working a travel
+    // target often stops on the node, so the trip itself keeps the check.
+    if (!traveling && !sServerFacade.isMoving(bot))
+        return false;
+
+    if (!AddQuestObjectLootAction::HasPendingGatherObjective(ai))
+        return false;
+
+    QuestGatherDiag::CountActive();
+    return true;
 }

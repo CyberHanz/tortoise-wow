@@ -569,24 +569,15 @@ void WorldSession::SendSpiritResurrect()
     // now can spawn bones
     _player->SpawnCorpseBones();
 
-    // teleport to nearest from corpse graveyard, if different from nearest to player ghost
-    if (corpseGrave)
+    // GRAVEYARD_SAFETY_FIX_20261115: keep the native destination rule after bones.
+    if (WorldSafeLocsEntry const* destination = sObjectMgr.GetSpiritResurrectionDestination(corpseGrave,
+        _player->GetPositionX(), _player->GetPositionY(), _player->GetPositionZ(), _player->GetMapId(), _player->GetTeam()))
     {
-        WorldSafeLocsEntry const *ghostGrave = sObjectMgr.GetClosestGraveYard(_player->GetPositionX(), _player->GetPositionY(), _player->GetPositionZ(), _player->GetMapId(), _player->GetTeam());
-
         float orientation = _player->GetOrientation();
-
-        if (float facing = sObjectMgr.GetWorldSafeLocFacing(corpseGrave->ID))
+        if (float facing = sObjectMgr.GetWorldSafeLocFacing(destination->ID))
             orientation = facing;
 
-        if (corpseGrave != ghostGrave)
-            _player->TeleportTo(corpseGrave->map_id, corpseGrave->x, corpseGrave->y, corpseGrave->z, orientation);
-        // or update at original position
-        else
-        {
-            _player->GetCamera().UpdateVisibilityForOwner();
-            _player->UpdateObjectVisibility();
-        }
+        _player->TeleportTo(destination->map_id, destination->x, destination->y, destination->z, orientation);
     }
     // or update at original position
     else

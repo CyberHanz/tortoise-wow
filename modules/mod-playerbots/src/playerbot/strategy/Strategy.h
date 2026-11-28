@@ -49,8 +49,9 @@ namespace ai
         void InitMultipliers(std::list<Multiplier*> &multipliers, BotState state);
 
 		virtual NextAction** getDefaultActions(BotState state);
+        // The returned type must stay constant while attached to an Engine.
 		virtual int GetType() { return STRATEGY_TYPE_GENERIC; }
-        virtual ActionNode* GetAction(std::string name);
+        virtual ActionNode* GetAction(const std::string& name); // AI_ENGINE_BOOKKEEPING_20261108: no copy per strategy
 		virtual std::string getName() = 0;
         void Update() {} //Nonfunctional see AiObjectContext::Update() to enable.
         void Reset() {}

@@ -1,5 +1,6 @@
 
 #include "playerbot/playerbot.h"
+#include "playerbot/DisableProfessions.h" // DISABLE_PROFESSIONS_20261104
 #include "FishAction.h"
 #include "playerbot/TravelMgr.h"
 #include "TellLosAction.h"
@@ -9,6 +10,9 @@ using namespace ai;
 
 bool MoveToFishAction::isUseful()
 {
+    if (disable_professions::Active(ai)) // DISABLE_PROFESSIONS_20261104
+        return false;
+
     if (qualifier == "travel")
     {
         if (!AI_VALUE(bool, "travel target working"))
@@ -61,6 +65,9 @@ bool MoveToFishAction::Execute(Event& event)
 
 bool FishAction::isUseful()
 {
+    if (disable_professions::Active(ai)) // DISABLE_PROFESSIONS_20261104
+        return false;
+
     if (qualifier == "travel")
     {
         if (!AI_VALUE(bool, "travel target working"))

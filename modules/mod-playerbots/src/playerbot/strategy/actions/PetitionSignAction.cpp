@@ -19,7 +19,6 @@ bool PetitionSignAction::Execute(Event& event)
     p.rpos(0);
     ObjectGuid petitionGuid;
     ObjectGuid inviter;
-    uint8 unk = 0;
     bool isArena = false;
     p >> petitionGuid >> inviter;
     uint32 type = 9;
@@ -63,16 +62,6 @@ bool PetitionSignAction::Execute(Event& event)
             ai->TellError(requester, "Sorry, I am invited to a guild already");
             accept = false;
         }
-
-        // check for same acc id
-        /*QueryResult* result = CharacterDatabase.PQuery("SELECT playerguid FROM petition_sign WHERE player_account = '%u' AND petitionguid = '%u'", bot->GetSession()->GetAccountId(), petitionGuid.GetCounter());
-
-        if (result)
-        {
-            ai->TellError("Sorry, I already signed this pettition");
-            accept = false;
-        }
-        delete result;*/
     }
 
     Player* _inviter = sObjectMgr.GetPlayer(inviter);
@@ -90,14 +79,10 @@ bool PetitionSignAction::Execute(Event& event)
         sLog.outDetail("Bot #%d <%s> declines %s invite", bot->GetGUIDLow(), bot->GetName(), isArena ? "Arena" : "Guild");
         return false;
     }
-    if (accept)
-    {
-        WorldPacket data(CMSG_PETITION_SIGN, 20);
-        data << petitionGuid << unk;
-        bot->GetSession()->HandlePetitionSignOpcode(data);
-        bot->Say("Thanks for the invite!", LANG_UNIVERSAL);
-        sLog.outDetail("Bot #%d <%s> accepts %s invite", bot->GetGUIDLow(), bot->GetName(), isArena ? "Arena" : "Guild");
-        return true;
-    }
-    return false;
+    if (!bot->GetSession()->TrySignPetition(petitionGuid, inviter))
+        return false;
+
+    // DISABLE_INVITE_THANKS_20261115: Keep charter signing silent.
+    sLog.outDetail("Bot #%d <%s> accepts %s invite", bot->GetGUIDLow(), bot->GetName(), isArena ? "Arena" : "Guild");
+    return true;
 }

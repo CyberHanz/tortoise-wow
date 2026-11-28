@@ -45,12 +45,23 @@
 #define WORLD_SLEEP_CONST 50
 
 // Heartbeat for the World
-void WorldRunnable::operator()()
+void WorldRunnable::operator()(std::string const& cleanupMode, std::promise<bool>* cleanupDone)
 {
     thread_name("World");
     // Init new SQL thread for the world database
     WorldDatabase.ThreadStart();                                // let thread do safe mySQL requests (one connection call enough)
     sWorld.InitResultQueue();
+
+    // BOT_GROUP_TEST_CLEANUP_20261111: the listener and world loop wait for
+    // maintenance. Keep Disband's character DB writes synchronous until verified.
+    if (cleanupDone)
+    {
+        bool const ok = sWorld.RunBotGroupTestCleanup(cleanupMode) && !World::IsStopped();
+        CharacterDatabase.AllowAsyncTransactions();
+        if (!ok)
+            World::StopNow(ERROR_EXIT_CODE);
+        cleanupDone->set_value(ok);
+    }
 
     Master::ArmAnticrash();
     uint32 anticrashRearmTimer = 0;
@@ -62,8 +73,9 @@ void WorldRunnable::operator()()
     uint32 currTime = 0u;
 
 #ifdef ENABLE_ELUNA
-    if (Eluna* eluna = sWorld.GetEluna())
-        eluna->OnStartup();
+    if (!cleanupDone || !World::IsStopped())
+        if (Eluna* eluna = sWorld.GetEluna())
+            eluna->OnStartup();
 #endif
 
     // While we have not World::m_stopEvent, update the world

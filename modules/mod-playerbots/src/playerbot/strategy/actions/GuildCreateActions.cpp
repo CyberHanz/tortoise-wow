@@ -19,6 +19,10 @@ using namespace ai;
 
 bool BuyPetitionAction::Execute(Event& event)
 {
+    // BOT_GUILD_AUTOCREATE_GUARD_20261109: direct calls can bypass isUseful().
+    if (!sPlayerbotAIConfig.randomBotFormGuild)
+        return false;
+
     std::list<ObjectGuid> vendors = ai->GetAiObjectContext()->GetValue<std::list<ObjectGuid> >("nearest npcs")->Get();
     bool vendored = false, result = false;
     for (std::list<ObjectGuid>::iterator i = vendors.begin(); i != vendors.end(); ++i)
@@ -113,7 +117,9 @@ bool BuyPetitionAction::canBuyPetition(Player* bot)
 
 bool PetitionOfferAction::Execute(Event& event)
 {
-    uint32 petitionEntry = 5863; //GUILD_CHARTER
+    if (!sPlayerbotAIConfig.randomBotFormGuild)
+        return false;
+
     std::list<Item*> petitions = AI_VALUE2(std::list<Item*>, "inventory items", chat->formatQItem(5863));
 
     if (petitions.empty())
@@ -137,7 +143,25 @@ bool PetitionOfferAction::Execute(Event& event)
 
     Player* player = sObjectMgr.GetPlayer(guid);
 
-    if (!player)
+    if (!player || player == bot || !player->GetSession())
+        return false;
+
+    // GUILD_PETITION_DUPLICATE_FIX_20261109: the item GUID is only the wire identifier.
+    Item const* charter = petitions.front();
+    ObjectGuid const charterGuid = charter->GetObjectGuid();
+    uint32 const petitionId = charter->GetEnchantmentId(EnchantmentSlot(0));
+    auto result = CharacterDatabase.PQuery(
+        "SELECT COUNT(s.playerguid), COUNT(CASE WHEN s.player_account = %u OR s.playerguid = %u THEN 1 END) "
+        "FROM petition p LEFT JOIN petition_sign s ON s.petitionguid = p.petitionguid "
+        "WHERE p.petitionguid = %u AND p.charterguid = %u AND p.ownerguid = %u GROUP BY p.petitionguid",
+        player->GetSession()->GetAccountId(), guid.GetCounter(), petitionId,
+        charterGuid.GetCounter(), bot->GetGUIDLow());
+    if (!result)
+        return false;
+
+    Field* fields = result->Fetch();
+    context->GetValue<uint8>("petition signs")->Set(static_cast<uint8>(std::min<uint32>(fields[0].GetUInt32(), 255)));
+    if (fields[1].GetUInt32())
         return false;
 
     WorldPacket data(CMSG_OFFER_PETITION);
@@ -145,28 +169,19 @@ bool PetitionOfferAction::Execute(Event& event)
 #ifndef MANGOSBOT_ZERO
     data << uint32(0);
 #endif
-    data << petitions.front()->GetObjectGuid();
+    data << charterGuid;
     data << guid;
 
-    auto result = CharacterDatabase.PQuery("SELECT playerguid FROM petition_sign WHERE player_account = '%u' AND petitionguid = '%u'", player->GetSession()->GetAccountId(), petitions.front()->GetObjectGuid().GetCounter());
-
-    if (result)
-    {
-        return false;
-    }
-
     bot->GetSession()->HandleOfferPetitionOpcode(data);
-
-    result = CharacterDatabase.PQuery("SELECT playerguid FROM petition_sign WHERE petitionguid = '%u'", petitions.front()->GetObjectGuid().GetCounter());
-    uint8 signs = result ? (uint8)result->GetRowCount() : 0;
-
-    context->GetValue<uint8>("petition signs")->Set(signs);
 
     return true;
 };
 
 bool PetitionOfferNearbyAction::Execute(Event& event)
 {
+    if (!sPlayerbotAIConfig.randomBotFormGuild)
+        return false;
+
     uint32 found = 0;
 
     std::list<ObjectGuid> nearGuids = ai->GetAiObjectContext()->GetValue<std::list<ObjectGuid> >("nearest friendly players")->Get();
@@ -223,6 +238,14 @@ bool PetitionOfferNearbyAction::Execute(Event& event)
 
 bool PetitionTurnInAction::Execute(Event& event)
 {
+    if (!sPlayerbotAIConfig.randomBotFormGuild)
+        return false;
+
+    // Signatures can change after the strategy cached its readiness.
+    context->GetValue<uint8>("petition signs")->Reset();
+    if (!AI_VALUE(bool, "can hand in petition"))
+        return false;
+
     Player* requester = event.getOwner() ? event.getOwner() : GetMaster();
     std::list<ObjectGuid> vendors = ai->GetAiObjectContext()->GetValue<std::list<ObjectGuid> >("nearest npcs")->Get();
     bool vendored = false, result = false;
@@ -250,9 +273,11 @@ bool PetitionTurnInAction::Execute(Event& event)
 
         bot->GetSession()->HandleTurnInPetitionOpcode(data);
 
-        if (bot->GetGuildId())
+        if (!bot->GetGuildId())
+            return false;
+
+        if (Guild* guild = sGuildMgr.GetGuildById(bot->GetGuildId()))
         {
-            Guild* guild = sGuildMgr.GetGuildById(bot->GetGuildId());
             uint32 st, cl, br, bc, bg;
             bg = urand(0, 51);
             bc = urand(0, 17);
@@ -317,7 +342,7 @@ bool PetitionTurnInAction::isUseful()
             inCity = true;
     }
 
-    return inCity && !bot->GetGuildId() && AI_VALUE2(uint32, "item count", chat->formatQItem(5863)) && AI_VALUE(uint8, "petition signs") >= sWorld.getConfig(CONFIG_UINT32_MIN_PETITION_SIGNS) && !AI_VALUE(bool, "travel target traveling");
+    return inCity && !AI_VALUE(bool, "travel target traveling") && AI_VALUE(bool, "can hand in petition");
 };
 
 bool BuyTabardAction::Execute(Event& event)
@@ -357,6 +382,12 @@ bool BuyTabardAction::isUseful()
     if (bot->GetGroup() && !bot->GetGroup()->IsLeader(bot->GetObjectGuid()))
         if (ai->HasStrategy("follow", BotState::BOT_STATE_NON_COMBAT) || ai->HasStrategy("wander", BotState::BOT_STATE_NON_COMBAT) || ai->HasStrategy("stay", BotState::BOT_STATE_NON_COMBAT) || ai->HasStrategy("guard", BotState::BOT_STATE_NON_COMBAT))
             return false;
+
+    // LOOT_PENDING_MOVEMENT_GUARD_20261002
+    // Pending attempts are deliberately hidden from "has available loot".
+    // Keep voluntary movement stopped until the attempt is resolved/released.
+    if (AI_VALUE(LootObjectStack*, "available loot")->IsPendingActive())
+        return false;
 
     if (AI_VALUE(bool, "has available loot"))
     {

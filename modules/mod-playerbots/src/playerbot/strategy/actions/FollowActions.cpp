@@ -5,6 +5,8 @@
 #include "playerbot/ServerFacade.h"
 #include "playerbot/strategy/values/Formations.h"
 #include "playerbot/strategy/values/FreeMoveValues.h"
+#include "playerbot/strategy/values/DeadValues.h" // SICKNESS_GRAVEYARD_HOLD_20261121
+#include "playerbot/ResurrectionSickness.h"
 #include "playerbot/TravelMgr.h"
 #include "playerbot/LootObjectStack.h"
 
@@ -35,7 +37,21 @@ bool FollowAction::Execute(Event& event)
 
 bool FollowAction::isUseful()
 {
-    if (!ai->CanMove())
+    // SICKNESS_GRAVEYARD_HOLD_20261121: follow of a leader who is leaving the
+    // graveyard is a group trip. Flee is a different action and still runs.
+    if (ResurrectionSicknessBlocksActivity(bot))
+    {
+        if (resurrection_sickness::VoluntaryMoveSuppressed(true, bot->IsInCombat(),
+                !AI_VALUE(std::list<ObjectGuid>, "attackers targeting me").empty()))
+        {
+            MotionMaster* motion = bot->GetMotionMaster();
+            if (motion && motion->GetCurrentMovementGeneratorType() != IDLE_MOTION_TYPE)
+                ai->StopMoving();
+        }
+        return false;
+    }
+
+    if (!CanFollow() || !ai->CanMove())
         return false;
 
     float distance = 0;
@@ -52,7 +68,7 @@ bool FollowAction::isUseful()
 
     if (followTarget)
     {
-        if (followTarget->IsTaxiFlying() || !CanDeadFollow(followTarget) || followTarget->GetGUIDLow() == bot->GetGUIDLow())
+        if (followTarget->IsTaxiFlying() || followTarget->GetGUIDLow() == bot->GetGUIDLow())
         {
             return false;
         }
@@ -89,17 +105,6 @@ bool FollowAction::isUseful()
         return false;
     }
 
-    return true;
-}
-
-bool FollowAction::CanDeadFollow(Unit* target)
-{
-    //Move to corpse when dead and player is alive or not a ghost.
-    if (!sServerFacade.IsAlive(bot) && (sServerFacade.IsAlive(target) || !target->HasFlag(PLAYER_FLAGS, PLAYER_FLAGS_GHOST)))
-    {
-        return false;
-    }
-    
     return true;
 }
 
@@ -161,7 +166,7 @@ bool FleeToMasterAction::Execute(Event& event)
 
 bool FleeToMasterAction::isUseful()
 {
-    if (!ai->CanMove())
+    if (!CanFollow() || !ai->CanMove())
         return false;
 
     if (!ai->GetGroupMaster())
@@ -181,9 +186,6 @@ bool FleeToMasterAction::isUseful()
 
     Unit* fTarget = AI_VALUE(Unit*, "master target");
     
-    if (!CanDeadFollow(fTarget))
-        return false;
-
     if (fTarget && fTarget->IsPlayer())
     {
         if (AI_VALUE(GuidPosition, "rpg target") && CanFreeMoveValue::CanFreeMoveTo(ai, AI_VALUE(GuidPosition, "rpg target")))

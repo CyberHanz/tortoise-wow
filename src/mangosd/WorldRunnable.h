@@ -27,12 +27,14 @@
 #define __WORLDRUNNABLE_H
 
 #include "Common.h"
+#include <future> // BOT_GROUP_TEST_CLEANUP_20261111
+#include <string>
 
 /// Heartbeat thread for the World
 class WorldRunnable
 {
     public:
-        void operator()();
+        void operator()(std::string const& cleanupMode, std::promise<bool>* cleanupDone);
 };
 #endif
 /// @}

@@ -151,6 +151,22 @@ namespace PlayerbotChatRegistry
     // pair's window shared and symmetric, per NoteGuildAddressing's
     // contract.
     bool IsGuildAddressingPaused(uint32 guildId, uint32 counter);
+
+    // --- Human -> bot last conversational target --------------------------
+    //
+    // When a real player explicitly names exactly one guild bot, remember
+    // that pair for 45s. A later
+    // short follow-up from that player with no bot name ("wat?", "huh?")
+    // should go to that bot only. Value-only IDs, own mutex/map, same
+    // unique-lock write style as NoteGuildAddressing. One target per
+    // speaker: a new explicit bot name overwrites the old one.
+    void NoteGuildLastBotTarget(uint32 guildId, uint32 speakerCounter, uint32 botCounter);
+
+    // Returns the remembered bot GUID counter, or 0 if missing, expired,
+    // recorded under a different guild, or the bot is no longer a
+    // registered member of that guild. A valid hit refreshes the 45s
+    // window, same activity-extend as IsGuildAddressingPaused.
+    uint32 GetGuildLastBotTarget(uint32 guildId, uint32 speakerCounter);
 }
 
 #endif

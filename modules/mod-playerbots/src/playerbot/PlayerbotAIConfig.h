@@ -1,10 +1,21 @@
 #pragma once
 
+#include <shared_mutex>
+#include <set>
 #include <unordered_set>
+#include <vector>
+#include "BotPopulationPolicy.h"
+using BotPopulationPolicy = ai::BotPopulationPolicy;
+#include "TestbotWaveSchedule.h"
+#include "QuestScriptItemSource.h" // QUEST_SCRIPT_ITEM_SOURCE_20261108
 #include "Config/Config.h"
 #include "Talentspec.h"
 #include "SharedDefines.h"
 #include "SystemConfig.h"
+#include "DeathLoopGuard.h"
+#include "FacilityTravelLimit.h" // FACILITY_TRAVEL_LIMIT_20261030
+#include "TestbotLeveling.h" // TESTBOT_LEVELING_V1_20261031
+#include "RouteSafety.h" // TRAVEL_GRAPH_REPAIR_20261031
 
 class Player;
 class PlayerbotMgr;
@@ -106,8 +117,43 @@ public:
 
 public:
     bool Initialize();
-    bool IsInRandomAccountList(uint32 id);
+    bool IsInRandomAccountList(uint32 id) const;
+    bool PopulationIsolationEnabled() const { return population.IsolationEnabled(); }
+    bool ExplicitPopulationPurgeAllowed() const { return population.ExplicitPurgeAllowed(); }
+    std::string BotCreateAccountPrefix() const { return population.EffectiveCreatePrefix(); }
+    bool AllowsArtificialProgress(uint32 accountId, uint32 guid) const;
+    bool AllowsRandomizeOrRelevel(uint32 accountId, uint32 guid) const;
+    bool IsPreservedBotAccount(uint32 id) const;
+    bool IsCreateBotAccount(uint32 id) const;
+    // Organic create-prefix account (TestbotOrganicProgression): the TESTBOT
+    // population that levels by itself. False for RNDBOT, preserved and
+    // player accounts, and whenever organic progression does not apply.
+    bool IsOrganicCreateBotAccount(uint32 id) const;
+    // Population of a bot account in a PopulationMode (RNDBOT, TESTBOT, or
+    // none for players). One username lookup per unknown account.
+    ai::BotPopulation PopulationOfAccountId(uint32 accountId) const;
+    // Cache-only. Unknown accounts are not classified here, so a buy check
+    // never queries the database. Real players, RNDBOTs and AHBot are not
+    // in testbotPopulationAccountIds.
+    bool AllowsAuctionBuy(uint32 accountId) const
+    {
+        if (testbotAllowAuctionBuy || !accountId)
+            return true;
+        std::shared_lock<std::shared_mutex> lock(randomBotAccountMutex);
+        return testbotPopulationAccountIds.count(accountId) == 0;
+    }
+    // TestbotNativeTaxi / organic TESTBOT: no taxi cheat, no factory taxi nodes.
+    bool UsesNativeTaxi(uint32 accountId) const;
+    uint32 PopulationAccountCount(ai::BotPopulation value) const;
+    void NoteBotAccount(uint32 id, const std::string& username);
+    void LoadPopulationAccounts();
+    std::vector<uint32> CopyRandomBotAccountIds() const;
+    void AddRandomBotAccount(uint32 id);
     bool IsFreeAltBot(uint32 guid);
+    // ProtectedBotGuids: characters that bot maintenance (bulk deletion,
+    // purge, reset, account cleanup) must never delete or reset. Gameplay is
+    // not affected - see AiPlayerbot.ProtectedBotGuids in the config.
+    bool IsProtectedBot(uint32 guidLow) const { return protectedBotGuids.find(guidLow) != protectedBotGuids.end(); }
     bool IsFreeAltBot(Player* player) {return IsFreeAltBot(player->GetGUIDLow());}
     bool IsInRandomQuestItemList(uint32 id);
 	bool IsInPvpProhibitedZone(uint32 id);
@@ -127,8 +173,30 @@ public:
     bool allowGuildBots;
     bool allowMultiAccountAltBots;
     uint32 pathFailureRetryMs = 3000;
+    // MOVEMENT_LIFECYCLE_20261001: movement lifecycle (priority waits,
+    // duplicate-move detection, keep valid non-combat splines running) and the
+    // bounded, PathFinder-validated partial fallback that replaces the blind
+    // synthetic end point. 0 restores the previous behaviour of each part.
+    bool movementLifecycle = true;
+    bool movementPartialFallback = true;
+    float movementPartialFallbackMaxLength = 40.0f;
+    // BOT_STEEP_SLOPES_C1_20261002: bots without a client do not plan paths
+    // across NAV_STEEP_SLOPES. Handed to the core PathFinder whenever
+    // Initialize() reads the config; 0 keeps the previous behaviour.
+    bool excludeSteepSlopes = false;
+    // SWIM_TERRAIN_GUARD_20261026: bot swim shortcuts check the ADT floor and
+    // native WMO liquid in PathInfo and the module's swim steps.
+    bool organicSwimTerrainGuard = true;
+    // NAV_UNSTUCK_20261015: navmesh-island rescue for random bots (NavUnstuck.h).
+    bool navUnstuckEnabled = false;
+    bool navUnstuckDryRun = true;
+    uint32 navUnstuckMaxPerMinute = 10;
     uint32 failedActionRetryBase = 250, failedActionRetryMax = 2000;
     uint32 failedActionCacheTtl = 30000, failedActionCacheMaxEntries = 64;
+    // RPG_REPEAT_GUARD_20261122 (RpgRepeatGuard.h): seconds; 0 = off.
+    uint32 rpgRevisitDelay = 300, rpgMaxIdleTime = 30;
+    // TRAVEL_PROGRESS_20261122 (TravelProgress.h): 0 = off.
+    uint32 travelProgressMaxExtensions = 6;
     uint32 globalCoolDown, reactDelay, maxWaitForMove, expireActionTime, dispelAuraDuration, passiveDelay, repeatDelay,
         errorDelay, rpgDelay, sitDelay, returnDelay, lootDelay, valueCacheCleanupInterval, memoryTelemetryInterval;
     float sightDistance, spellDistance, reactDistance, grindDistance, lootDistance, groupMemberLootDistance, groupMemberLootDistanceWithActiveMaster,
@@ -144,8 +212,7 @@ public:
     std::string randomBotMapsAsString;
     std::vector<uint32> randomBotMaps;
     std::list<uint32> randomBotQuestItems;
-    std::list<uint32> randomBotAccounts;
-    std::unordered_set<uint32> nonRandomBotAccounts;
+    mutable std::list<uint32> randomBotAccounts;
     std::list<uint32> randomBotSpellIds;
     std::list<uint32> randomBotQuestIds;
     std::list<uint32> immuneSpellIds;
@@ -163,6 +230,8 @@ public:
     uint32 randomGearMaxLevel;
     uint32 randomGearMaxDiff;
     bool randomGearUpgradeEnabled;
+    bool randomBotFactoryOnce;
+    bool randomBotPersistentLocation;
     bool randomGearTabards;
     bool randomGearTabardsReplaceGuild;
     bool randomGearTabardsUnobtainable;
@@ -194,6 +263,27 @@ public:
     std::list<uint32> ahOverVendorItemIds;
     std::list<uint32> vendorOverAHItemIds;
     bool botCheckAllAuctionListings;
+    // AiPlayerbot.TestbotAllowAuctionBuy. Off: classified TESTBOT accounts
+    // cannot bid or buy. On: those accounts buy as before. Read again by
+    // .rndbot reload. Selling is not affected.
+    bool testbotAllowAuctionBuy = false;
+    // DISABLE_PROFESSIONS_20261104: AiPlayerbot.DisableProfessions. On: autonomous bots (no human
+    // master) do no profession activity (see DisableProfessions.h). Default off.
+    bool disableProfessions = false;
+    // QUEST_SCRIPT_ITEM_SOURCE_20261108 (QuestScriptItemSource.h):
+    // AiPlayerbot.QuestScriptItemSources = "npc:item[:option],..." (npcs whose
+    // C++ script gives a quest item through gossip) and
+    // AiPlayerbot.SkipQuestsWithoutItemSource (default on). Data, not code.
+    std::vector<ai::quest_script_item::Source> questScriptItemSources;
+    bool skipQuestsWithoutItemSource = true;
+    // Source entry for this npc and item (item 0 = any item of the npc), or nullptr.
+    ai::quest_script_item::Source const* QuestScriptItemSourceFor(uint32 npcEntry, uint32 itemId = 0) const
+    {
+        for (ai::quest_script_item::Source const& source : questScriptItemSources)
+            if (source.npcEntry == npcEntry && (!itemId || source.itemId == itemId))
+                return &source;
+        return nullptr;
+    }
     bool botsSaveEpics;
     //
     bool randomBotJoinLfg;
@@ -227,6 +317,9 @@ public:
     // Character names that stay online and are never teleported away.
     // Resolved to guids by RandomPlayerbotMgr, which has the database.
     std::list<std::string> pinnedBotNames;
+    BotPopulationPolicy population;
+    // Low guids from AiPlayerbot.ProtectedBotGuids (maintenance safety only).
+    std::set<uint32> protectedBotGuids;
 
     // Bots per team a battleground may fill while no real player is queuing for
     // that bracket, keyed by BattleGroundTypeId. Deliberately below the
@@ -247,6 +340,25 @@ public:
         return it == bgBotTeamCap.end() ? -1 : (int32)it->second;
     }
     uint32 randomBotAccountCount;
+    // PLAYERBOT_POPULATION_ONLINE interval in ms (AiPlayerbot.PopulationLogInterval, seconds). 0 = off.
+    uint32 populationLogInterval = 300000;
+    // AiPlayerbot.TestbotWave*: staged TESTBOT inflow. Off by default.
+    // Wave 1 is the only wave at activation. Each next wave waits until
+    // releasePercent of that previous wave, online and offline, is at
+    // releaseLevel. Login batches cannot start a closed wave.
+    // enabled is cleared when the values are invalid, PopulationMode is not
+    // TESTBOT/MIX, or AsyncBotLogin is on (PlayerBotLoginMgr is not gated).
+    ai::TestbotWaveConfig testbotWave;
+    // Live TESTBOT snapshot exporter (LiveExporter). Interval in ms
+    // (AiPlayerbot.LiveExportInterval); 0 = off. An empty
+    // AiPlayerbot.LiveExportPath also keeps it off.
+    uint32 liveExportInterval = 0;
+    std::string liveExportPath;
+    // AiPlayerbot.LiveExportSchedulerInfo (default 1): per-bot AI execution and
+    // scheduler fields in the live export. Active = option on AND exporter on;
+    // only liveExportSchedulerActive gates the counting in DoNextAction.
+    bool liveExportSchedulerInfo = true;
+    bool liveExportSchedulerActive = false;
     bool deleteRandomBotAccounts;
     uint32 randomBotGuildCount;
     bool deleteRandomBotGuilds;
@@ -294,6 +406,9 @@ public:
     // off so production servers don't pay disk I/O / branch overhead.
     bool enableActionLog;
     bool behaviorTrace = false;
+    // Opt-in TW_PARTY_STALL trace. Read once at config load. Default off:
+    // the hooks then do one bool test and no allocation, lock, or scan.
+    bool partyStallTrace = false;
     uint32 behaviorTraceMap = 0;
     float behaviorTraceX = -800.0f, behaviorTraceY = -530.0f, behaviorTraceRadius = 200.0f;
     // Filename (relative to LogsDir) for the bot subsystem log. When set,
@@ -319,6 +434,12 @@ public:
     uint32 broadcastToGuildRecruitmentGlobalChance;
     uint32 broadcastToSayGlobalChance;
     uint32 broadcastToYellGlobalChance;
+
+    // NO_BOT_YELL_20261018 - see BotYell.h
+    uint32 botYellMode;
+    uint32 botYellReplyCooldown;
+    uint32 botYellReplyGlobalMax;
+    uint32 botYellReplyGlobalWindow;
 
     uint32 broadcastChanceLootingItemPoor;
     uint32 broadcastChanceLootingItemNormal;
@@ -371,6 +492,8 @@ public:
     uint32 partyInterjectionChance;
 
     uint32 botAcceptDuelMinimumLevel;
+    uint32 duelUnstartedTimeout = 60;
+    uint32 duelMaxDuration = 300;
 
     bool talentsInPublicNote;
     bool nonGmFreeSummon;
@@ -388,6 +511,55 @@ public:
     bool autoLearnQuestSpells;
     bool autoLearnDroppedSpells;
     bool autoDoQuests;
+    // Native travel level guard (TravelLevelGuard.h).
+    bool travelLevelGuard = true;
+    uint32 travelLevelGuardMargin = 5;
+    // START_ZONE_LOCK_20261018 (StartZoneLock.h): organic bots below this
+    // level stay in their racial start area. 0 disables.
+    uint32 startZoneLockMaxLevel = 5;
+    // START_ZONE_LOCK_20261018 (return): last resort for a locked bot outside
+    // its start area, one teleport per session to its playercreateinfo position.
+    bool startZoneLockReturnTeleport = true;
+    // Native death loop guard (DeathLoopGuard.h), AiPlayerbot.DeathLoop.*.
+    ai::DeathLoopConfig deathLoop;
+    bool repairCheckLog = true; // REPAIR_CHECK_DIAG_20261030: organic TESTBOT repair gate line in bot_events.csv
+    // FACILITY_TRAVEL_LIMIT_20261030 (FacilityTravelLimit.h), AiPlayerbot.FacilityTravel.*.
+    ai::facility_travel::FacilityTravelConfig facilityTravel;
+
+    // TRAVEL_GRAPH_REPAIR_20261031 (RouteSafety.h, TravelNavBuilder.h, TravelDockSnap.h)
+    ai::route_safety::Config routeSafety;
+    struct GraphRepairConfig
+    {
+        bool enabled = true;        // AiPlayerbot.TravelGraphRepair.Enable
+        bool coverage = true;       // AiPlayerbot.TravelGraphRepair.Coverage
+        bool persist = false;       // AiPlayerbot.TravelGraphRepair.Persist (save repaired graph with the node store)
+        float dockRadius = 40.0f;   // AiPlayerbot.TravelGraphRepair.DockRadius
+        float coverRadius = 300.0f; // AiPlayerbot.TravelGraphRepair.CoverRadius
+        float mergeRadius = 150.0f; // AiPlayerbot.TravelGraphRepair.MergeRadius
+        float linkRadius = 1500.0f; // AiPlayerbot.TravelGraphRepair.LinkRadius
+        uint32 linkCount = 8;       // AiPlayerbot.TravelGraphRepair.LinkCount
+        // TRAVEL_GRAPH_CONNECT_20261101 (G2d): coverage nodes must join the main network both ways.
+        float connectRadius = 2500.0f;  // AiPlayerbot.TravelGraphRepair.ConnectRadius
+        uint32 connectAttempts = 32;    // AiPlayerbot.TravelGraphRepair.ConnectAttempts (node pairs per node)
+        bool dropUnconnected = true;    // AiPlayerbot.TravelGraphRepair.DropUnconnected
+    } graphRepair;
+    // TESTBOT_LEVELING_V1_20261031 (TestbotLeveling.h), AiPlayerbot.TestbotLeveling.*.
+    ai::testbot_leveling::Config testbotLeveling;
+    // FACILITY_VISIT_20261030 (FacilityVisit.h), all bots: AiPlayerbot.FacilityVisit.*.
+    bool facilityVisitFocus = true;
+    bool facilityVisitLog = true;
+    // ENV_HAZARD_ENDPOINT_20261020 (strategy/actions/EnvHazardEndpoint.h):
+    // travel / rpg / corpse end points stay out of harmful traps.
+    bool envHazardAvoidEnable = false;
+    float envHazardAvoidMargin = 1.0f;
+    bool envHazardAvoidLog = false;
+    // TRAVEL_DEADLOCK_RECOVERY_20261024 (TravelDeadlockRecovery.h): leashed
+    // group members start no own travel search, and failed non-quest routes
+    // go into the work recovery memory.
+    bool travelDeadlockRecovery = false;
+    // ORGANIC_DIAG_M6_20261025: temporary NO_ROUTE / quest drop / objective
+    // selection lines for organic TESTBOTs (OrganicQuestDiag.h). Default off.
+    bool organicQuestDiag = false;
     bool syncLevelWithPlayers;
     uint32 syncLevelMaxAbove, syncLevelNoPlayer;
     bool syncAltLevelToMaster;
@@ -395,6 +567,7 @@ public:
     float respawnModNeutral, respawnModHostile;
     uint32 respawnModThreshold, respawnModMax;
     bool respawnModForPlayerBots, respawnModForInstances;
+    uint32 respawnModMinDelay; // RESPAWN_FLOOR_20261019: seconds, floor for accelerated respawn (= max unlooted corpse lifetime)
 
     bool randomBotLoginWithPlayer;
     bool asyncBotLogin, preloadHolders;
@@ -426,6 +599,11 @@ public:
 
     uint32 botCheatMask = 0;
     uint32 rndBotCheatMask = 0;
+    // Random bots learn and use flight paths like players (AiPlayerbot.RandomBotNativeTaxi):
+    // no "taxi" cheat for random bots, no factory-granted taxi nodes, paid ambient flights,
+    // and flight masters on the way are discovered (strategy/actions/TaxiDiscoveryAction.h).
+    bool randomBotNativeTaxi = true;
+    float randomBotTaxiDiscoverDistance = 40.0f;
 
     std::vector<std::string> BotCheatMaskName = { "taxi", "gold", "health", "mana", "power", "item", "cooldown", "repair", "movespeed", "attackspeed", "breath", "glyph", "quest", "maxMask" };
 
@@ -443,6 +621,10 @@ public:
 
     int commandServerPort;
     bool perfMonEnabled;
+    bool aiBatchProfileEnabled; // AI_BATCH_PROFILE_20261105
+    bool engineCostDiag = false; // AI_ENGINE_COST_DIAG_20261108
+    bool engineFullActionTrace = false; // AI_ENGINE_BOOKKEEPING_20261108
+    bool engineValueMemo = true; // AI_ENGINE_VALUE_MEMO_20261108
     bool bExplicitDbStoreSave = false;
 
     //LM BEGIN
@@ -452,6 +634,33 @@ public:
     ParsedUrl llmEndPointUrl;
     std::set<uint32> llmBlockedReplyChannels;
     //LM END
+
+    // LLM behavior director (LlmBehaviorDirector.h). Off unless enabled.
+    bool llmBehaviorEnabled = false;
+    bool llmBehaviorLog = true;
+    std::string llmBehaviorApiKey, llmBehaviorModel, llmBehaviorApiJson, llmBehaviorSystemPrompt;
+    ParsedUrl llmBehaviorEndPointUrl;
+    uint32 llmBehaviorConnectTimeout = 3;
+    uint32 llmBehaviorTimeoutMs = 8000;
+    uint32 llmBehaviorUnavailableBackoffMin = 30;
+    uint32 llmBehaviorUnavailableBackoffMax = 60;
+    uint32 llmBehaviorGlobalMinRequestIntervalMs = 5000;
+    uint32 llmBehaviorMinDecisionInterval = 60;
+    uint32 llmBehaviorDecisionTtl = 60;
+    uint32 llmBehaviorDecisionTtlMax = 300;
+    uint32 llmBehaviorMaxConcurrentRequests = 1;
+    uint32 llmBehaviorMaxQueueSize = 16;
+    uint32 llmBehaviorMaxQueueWait = 15;
+    uint32 llmBehaviorIdleTriggerSeconds = 60;
+    uint32 llmBehaviorEvalInterval = 5;
+    uint32 llmBehaviorTargetFailRetries = 4;
+    uint32 llmBehaviorBagFullPercent = 90;
+    uint32 llmBehaviorDurabilityLowPercent = 25;
+    uint32 llmBehaviorFailureBackoffMax = 900;
+    uint32 llmBehaviorFocusGuid = 0;  // 0 = every machine-driven bot may ask; otherwise only this bot
+    // Multi-quest planning on top of the director (AiPlayerbot.LlmBehavior.QuestPlan.*), default off.
+    bool llmQuestPlanEnabled = false;
+    uint32 llmQuestPlanMaxSteps = 5;
 
     // MemPalace episodic/semantic conversation memory.
     bool memPalaceEnabled;
@@ -495,8 +704,22 @@ public:
 private:
     void LoadTalentSpecs();
     void LoadLLMDefaultPrompts(const std::string& fileName);
+    void AddRandomBotAccountLocked(uint32 id) const;
 
     Config config;
+    // Membership cache for IsInRandomAccountList(). The list above is kept for
+    // iteration order; these sets are the O(1) lookup. A const query may fill
+    // the cache once; the mutex already guards those map-thread misses.
+    mutable std::shared_mutex randomBotAccountMutex;
+    mutable std::unordered_set<uint32> randomBotAccountIds;
+    mutable std::unordered_set<uint32> nonRandomBotAccounts;
+    mutable std::unordered_set<uint32> preservedBotAccountIds;
+    mutable std::unordered_set<uint32> organicBotAccountIds;
+    mutable std::unordered_set<uint32> createBotAccountIds;
+    mutable std::unordered_set<uint32> rndbotPopulationAccountIds;
+    mutable std::unordered_set<uint32> testbotPopulationAccountIds;
+    bool populationAccountsLoaded = false;
+    void ClassifyBotAccountLocked(uint32 id, const std::string& username) const;
 };
 
 #define sPlayerbotAIConfig MaNGOS::Singleton<PlayerbotAIConfig>::Instance()

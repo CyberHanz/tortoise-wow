@@ -17,10 +17,15 @@ namespace ai
 
         std::string GetRpgActionReason(ObjectGuid target) { auto reason = rgpActionReason.find(target); if (reason != rgpActionReason.end())  return reason->second; return ""; }
     private:        
-        float getMaxRelevance(GuidPosition guidP);
+        struct CandidateDefinitions;
+        float getMaxRelevance(GuidPosition guidP, CandidateDefinitions& definitions);
         std::unordered_map<ObjectGuid, uint32> GetTargetCounts(std::list<ObjectGuid> const& nearGuids);
 
         std::unordered_map <ObjectGuid, std::string> rgpActionReason;
+        // FACILITY_VISIT_20261030: the rpg action behind the highest relevance
+        // per candidate, and the facility npc picked over the rest this round.
+        std::unordered_map <ObjectGuid, std::string> rpgActionName;
+        ObjectGuid facilityFocusGuid;
     };
 
     class ClearRpgTargetAction : public ChooseRpgTargetAction {

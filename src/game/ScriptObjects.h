@@ -22,6 +22,7 @@ class WorldPacket;
 class WorldSession;
 class WorldSocket;
 struct ItemPrototype;
+struct TaxiPathNodeEntry;
 struct Loot;
 struct LootStoreItem;
 struct LootTemplate;
@@ -151,6 +152,8 @@ enum PlayerHook
     PLAYERHOOK_CAN_USE_GROUP_CHAT,
     PLAYERHOOK_ON_AI_UPDATE,
     PLAYERHOOK_IS_AI_UPDATE_DUE,
+    PLAYERHOOK_ON_BEFORE_ACTIVATE_TAXI_EXPRESS,
+    PLAYERHOOK_ON_TAXI_PATH_JOIN,
     PLAYERHOOK_END
 };
 
@@ -200,6 +203,24 @@ class PlayerScript : public ScriptObject
         virtual void OnMapChanged(Player* /*player*/) {}
         virtual void OnBeforeTeleport(Player* /*player*/, uint32 /*mapId*/, float /*x*/, float /*y*/, float /*z*/, float /*orientation*/) {}
         virtual void OnLootItem(Player* /*player*/, Item* /*item*/, uint32 /*count*/, ObjectGuid /*lootGuid*/) {}
+
+        // A client asked for a multi-hop flight (CMSG_ACTIVATETAXIEXPRESS) with
+        // this node chain, computed by the client from its own DBC. A module may
+        // rewrite the chain before Player::ActivateTaxiPathTo() validates it
+        // (known nodes, DBC paths, cost) and flies it. Leave it untouched to keep
+        // the default behaviour.
+        virtual void OnBeforeActivateTaxiExpress(Player* /*player*/, std::vector<uint32>& /*nodes*/) {}
+
+        // Player::ActivateTaxiPathTo() is building a multi-leg flight and leaves
+        // inPath after node inNode to join outPath at node outNode (the
+        // taxi_path_transitions splice, or the DBC default). A module may append
+        // extra spline points to fly between those two nodes. The pointers must
+        // stay valid until shutdown (the flight keeps them), each point must have
+        // path == inPath and lie on the same map as both join nodes; otherwise
+        // the core ignores the whole set and flies the plain join.
+        virtual void OnTaxiPathJoin(Player* /*player*/, uint32 /*inPath*/, uint32 /*inNode*/,
+                                    uint32 /*outPath*/, uint32 /*outNode*/,
+                                    std::vector<TaxiPathNodeEntry const*>& /*waypoints*/) {}
 
         // Whether some module drives this character instead of a human at a client.
         // Asked wherever the core needs to treat a puppet differently from a player -

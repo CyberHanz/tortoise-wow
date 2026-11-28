@@ -85,6 +85,16 @@ class PerformanceMonitor
         // of every bot, for a function that had already decided to do nothing.
         std::unique_ptr<PerformanceMonitorOperation> start(PerformanceMetric metric, std::string_view name, PerformanceStack* stack = nullptr, uint32 mapId = 0, uint32 instanceId = 0);
         std::unique_ptr<PerformanceMonitorOperation> start(PerformanceMetric metric, std::string_view name, PlayerbotAI* ai);
+        // AI_ENGINE_BOOKKEEPING_20261108: same as start(), but the name is only
+        // built when the monitor is on (start() would discard it otherwise).
+        static bool IsEnabled();
+        template <class NameFn>
+        std::unique_ptr<PerformanceMonitorOperation> startLazy(PerformanceMetric metric, NameFn&& nameFn, PlayerbotAI* ai)
+        {
+            if (!IsEnabled())
+                return {};
+            return start(metric, nameFn(), ai);
+        }
         void PrintStats(bool perTick = false,  bool fullStack = false, bool showMap = false);
         void Reset();
         void Init(uint32 mapId, uint32 instanceId);

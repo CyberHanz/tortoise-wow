@@ -7,6 +7,7 @@
 #include "playerbot/ServerFacade.h"
 #include "playerbot/BotDiagnostics.h" // SC_LOG for attack-command diagnostic trace
 #include "playerbot/strategy/generic/CombatStrategy.h"
+#include "playerbot/strategy/values/DeadValues.h"
 
 using namespace ai;
 
@@ -15,7 +16,8 @@ bool AttackAction::Execute(Event& event)
     Player* requester = event.getOwner() ? event.getOwner() : GetMaster();
 
     Unit* target = GetTarget();
-    if (target && target->IsInWorld() && target->GetMapId() == bot->GetMapId())
+    if (target && target->IsInWorld() && target->GetMapId() == bot->GetMapId() &&
+        SicknessAllowsAttack(bot, target))
     {
         return Attack(requester, target);
     }
@@ -48,7 +50,7 @@ bool AttackMyTargetAction::Execute(Event& event)
                    tgt ? (int)tgt->GetMapId() : -1,
                    bot ? bot->GetMapId() : 0);
 
-            if (Attack(requester, tgt))
+            if (SicknessAllowsAttack(bot, tgt) && Attack(requester, tgt))
             {
                 SET_AI_VALUE(ObjectGuid, "attack target", guid);
                 SC_LOG("attack-cmd OK bot=%s tgt=%s",

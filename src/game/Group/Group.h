@@ -25,6 +25,7 @@
 #include "Common.h"
 #include "ObjectGuid.h"
 #include "GroupReference.h"
+#include <memory>
 #include "GroupRefManager.h"
 #include "BattleGround.h"
 #include "LootMgr.h"
@@ -173,6 +174,19 @@ struct InstanceGroupBind
 class Group
 {
     public:
+        // ALL_BOTS_GENERIC_FIX_SCOPE_20261115_A4: immutable route roster
+        // published by membership writers for asynchronous readers.
+        struct RouteRoster
+        {
+            ObjectGuid leader;
+            std::vector<ObjectGuid> members;
+        };
+        struct RouteRosterSource
+        {
+            std::shared_ptr<RouteRoster const> current;
+        };
+        std::shared_ptr<RouteRosterSource const> GetRouteRosterSource() const { return m_routeRoster; }
+
         struct MemberSlot
         {
             ObjectGuid  guid;
@@ -453,6 +467,8 @@ class Group
 
         uint32              m_Id;                           // 0 for not created or BG groups
         MemberSlotList      m_memberSlots;
+        void PublishRouteRoster();
+        std::shared_ptr<RouteRosterSource> m_routeRoster = std::make_shared<RouteRosterSource>();
         GroupRefManager     m_memberMgr;
         InvitesList         m_invitees;
         ObjectGuid          m_leaderGuid;

@@ -52,11 +52,19 @@ namespace ai
         virtual bool Calculate() override
         {
             LootObject loot = AI_VALUE(LootObject, "loot target");
+            if (loot.IsEmpty())
+                return false;
 
-            return !loot.IsEmpty() &&
-                    loot.GetWorldObject(bot) &&    
-                    loot.IsLootPossible(bot) &&
-                    sServerFacade.IsDistanceLessOrEqualThan(AI_VALUE2(float, "distance", "loot target"), INTERACTION_DISTANCE);
+            WorldObject* wo = loot.GetWorldObject(bot);
+            if (!wo || !loot.IsLootPossible(bot))
+                return false;
+
+            // GameObject gather/open uses native 3D interact range. The 2D
+            // INTERACTION_DISTANCE check below is the corpse/unit fallback.
+            if (GameObject* go = wo->ToGameObject())
+                return go->IsAtInteractDistance(bot);
+
+            return sServerFacade.IsDistanceLessOrEqualThan(AI_VALUE2(float, "distance", "loot target"), INTERACTION_DISTANCE);
         }
     };
 }

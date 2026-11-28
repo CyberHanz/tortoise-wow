@@ -11,6 +11,10 @@ namespace ai
     class DistanceValue : public FloatCalculatedValue, public Qualified
 	{
 	public:
+        // MAP_AWARE_DISTANCE_20261127: "far" for a unit on another map or
+        // instance. Finite (callers print it as an int) and above every range.
+        static constexpr float OtherMapDistance = 1000000.0f;
+
         DistanceValue(PlayerbotAI* ai, std::string name = "distance") : FloatCalculatedValue(ai, name), Qualified() {}
 
     public:
@@ -83,6 +87,13 @@ namespace ai
             else
             {
                 target = AI_VALUE(Unit*, qualifier);
+                // MAP_AWARE_DISTANCE_20261127: a unit on another map or
+                // instance has no meaningful 2D distance (the old value mixed
+                // two maps' coordinates, e.g. 1500 for a leader in another
+                // zone of the other continent). It is reported as far away.
+                if (target && target != bot && target->IsInWorld() &&
+                    (target->GetMapId() != bot->GetMapId() || target->GetInstanceId() != bot->GetInstanceId()))
+                    return OtherMapDistance;
                 if (target && target == GetMaster() && target != bot)
                 {
                     Formation* formation = AI_VALUE(Formation*, "formation");

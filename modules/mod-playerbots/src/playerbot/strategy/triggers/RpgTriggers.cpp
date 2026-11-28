@@ -1,5 +1,6 @@
 
 #include "playerbot/playerbot.h"
+#include "playerbot/DisableProfessions.h" // DISABLE_PROFESSIONS_20261104
 #include "RpgTriggers.h"
 #include "playerbot/PlayerbotAIConfig.h"
 #include "playerbot/strategy/actions/GuildCreateActions.h"
@@ -7,9 +8,37 @@
 #include "playerbot/ServerFacade.h"
 #include "playerbot/strategy/values/ItemUsageValue.h"
 #include "playerbot/TravelMgr.h"
+#include "playerbot/RandomPlayerbotMgr.h"
+#include "playerbot/QuestBlock.h" // QUEST_BLOCK_20261018
+#include "playerbot/strategy/values/QuestValues.h" // QUEST_BLOCK_20261018: DialogStatusValue
 #include "AI/ScriptDevAI/ScriptDevAIMgr.h"
+#include "playerbot/NpcLosFix.h" // NPC_LOS_FIX_20261101
+#include "playerbot/RpgRepeatGuard.h" // RPG_REPEAT_GUARD_20261122
 
 using namespace ai;
+
+bool FarFromRpgTargetTrigger::IsActive()
+{
+    if (NoRpgTargetTrigger::IsActive())
+        return false;
+
+    if (AI_VALUE2(float, "distance", "rpg target") > maxDistance)
+        return true;
+
+    // NPC_LOS_FIX_20261101: in range of a static NPC without line of sight
+    // (e.g. behind a wall) counts as far, so "move to rpg target" runs and
+    // the rpg sub-actions wait. Contact range always counts as near.
+    GuidPosition guidP = AI_VALUE(GuidPosition, "rpg target");
+    if (!guidP || !guidP.IsCreature() || !npc_los_fix::Applies(ai, bot))
+        return false;
+
+    WorldObject* wo = guidP.GetWorldObject(bot->GetInstanceId());
+    Unit* unit = dynamic_cast<Unit*>(wo);
+    if (!unit || unit->IsMoving())
+        return false;
+
+    return !npc_los_fix::BotSeesNpcCached(bot, wo);
+}
 
 bool RpgTrigger::IsActive() 
 { 
@@ -48,12 +77,19 @@ bool RpgTaxiTrigger::IsActive()
     if (!bot->m_taxi.IsTaximaskNodeKnown(node))
         return false;
 
+    // RandomBotNativeTaxi: the fare is paid (RpgTaxiAction), so a flight the
+    // bot cannot afford is no reason to walk to the flight master.
+    bool const paidFlight = sPlayerbotAIConfig.randomBotNativeTaxi && sRandomPlayerbotMgr.IsRandomBot(bot);
+
     std::vector<uint32> nodes;
     for (uint32 i = 0; i < sTaxiPathStore.GetNumRows(); ++i)
     {
         TaxiPathEntry const* entry = sTaxiPathStore.LookupEntry(i);
         if (entry && entry->from == node && (bot->m_taxi.IsTaximaskNodeKnown(entry->to) || bot->isTaxiCheater()))
         {
+            if (paidFlight && entry->price > bot->GetMoney())
+                continue;
+
             return true;
         }
     }
@@ -84,6 +120,57 @@ bool RpgDiscoverTrigger::IsActive()
     return true;
 }
 
+// QUEST_BLOCK_20261018: true unless every quest this giver offers that the bot
+// could pick up (the dialog statuses RpgStartQuestTrigger accepts) is blocked
+// by QuestBlock.h. Givers without a blocked quest return true at once.
+namespace
+{
+// QUEST_ACCEPT_LEVEL_M3_20261025: the quest block list, plus (organic
+// TESTBOTs only) the objective level rule that ProcessQuest applies.
+bool PickupRefused(Player* bot, uint32 questId)
+{
+    // QUEST_SCRIPT_ITEM_SOURCE_20261108: also a quest with an item objective
+    // without a proven source (same rule as the accept).
+    return quest_block::IsQuestBlockedForBot(bot, questId) || TravelMgr::OrganicPickupBlockedForBot(bot, questId) ||
+        TravelMgr::ItemSourceMissingForBot(bot, questId);
+}
+
+bool GiverHasUnblockedQuest(Player* bot, int32 entry)
+{
+    QuestRelationsMapBounds bounds = entry > 0 ? sObjectMgr.GetCreatureQuestRelationsMapBounds(entry)
+        : sObjectMgr.GetGOQuestRelationsMapBounds(-entry);
+
+    bool anyBlocked = false;
+    for (QuestRelationsMap::const_iterator itr = bounds.first; itr != bounds.second; ++itr)
+    {
+        if (PickupRefused(bot, itr->second))
+        {
+            anyBlocked = true;
+            break;
+        }
+    }
+
+    if (!anyBlocked)
+        return true;
+
+    for (QuestRelationsMap::const_iterator itr = bounds.first; itr != bounds.second; ++itr)
+    {
+        if (PickupRefused(bot, itr->second))
+            continue;
+
+        uint32 const status = DialogStatusValue::getDialogStatus(bot, entry, itr->second);
+#ifndef MANGOSBOT_TWO
+        if (status == DIALOG_STATUS_AVAILABLE || status == DIALOG_STATUS_CHAT)
+#else
+        if (status == DIALOG_STATUS_AVAILABLE || status == DIALOG_STATUS_LOW_LEVEL_AVAILABLE)
+#endif
+            return true;
+    }
+
+    return false;
+}
+}
+
 bool RpgStartQuestTrigger::IsActive()
 {
     GuidPosition guidP(getGuidP());
@@ -105,6 +192,13 @@ bool RpgStartQuestTrigger::IsActive()
     }
 
     int32 entry = guidP.IsCreature() ? guidP.GetEntry() : -1 * (int32)guidP.GetEntry();
+
+    // QUEST_BLOCK_20261018: the accept (AcceptAllQuestsAction::ProcessQuest)
+    // refuses blocked quests, so a giver whose only takeable quests are
+    // blocked is no start quest target. Otherwise the per-NPC dialog status
+    // below keeps the bot at e.g. Porthannius (2159) without ever accepting.
+    if (!GiverHasUnblockedQuest(bot, entry))
+        return false;
 
     if (AI_VALUE(bool, "can fight equal"))
     {
@@ -224,6 +318,11 @@ bool RpgAHBuyTrigger::IsActive()
     if (!guidP.HasNpcFlag(UNIT_NPC_FLAG_AUCTIONEER))
         return false;
 
+    // After the local flag check, before "can ah buy", so a blocked TESTBOT
+    // does not evaluate buy values or start an auction trip.
+    if (bot->GetSession() && !sPlayerbotAIConfig.AllowsAuctionBuy(bot->GetSession()->GetAccountId()))
+        return false;
+
     if (guidP.IsHostileTo(bot))
         return false;
 
@@ -324,6 +423,10 @@ bool RpgTrainTrigger::IsActive()
     if (!IsTrainerOf(cInfo, bot))
         return false;
 
+    // DISABLE_PROFESSIONS_20261104: profession spells are skipped per spell below, so a
+    // weapon master (same trainer type) still counts.
+    bool const skipProfessionSpells = cInfo->TrainerType == TRAINER_TYPE_TRADESKILLS && disable_professions::Active(ai);
+
     // check present spell in trainer spell list
     TrainerSpellData const* cSpells = sObjectMgr.GetNpcTrainerSpells(guidP.GetEntry());
 
@@ -356,6 +459,9 @@ bool RpgTrainTrigger::IsActive()
         reqLevel = tSpell->isProvidedReqLevel ? tSpell->reqLevel : std::max(reqLevel, tSpell->reqLevel);
         TrainerSpellState state = bot->GetTrainerSpellState(tSpell, reqLevel);
         if (state != TRAINER_SPELL_GREEN)
+            continue;
+
+        if (skipProfessionSpells && disable_professions::IsProfessionTrainerSpell(tSpell)) // DISABLE_PROFESSIONS_20261104
             continue;
 
         uint32 spellId = tSpell->spell;
@@ -641,6 +747,16 @@ bool RpgAIChatTrigger::IsActive()
     if (!ai->HasPlayerNearby(sWorld.getConfig(CONFIG_FLOAT_LISTEN_RANGE_SAY)))
         return false;
 
+    // BOT_CHAT_BUDGET_20261019: an rpg LLM line needs a reason the bot already
+    // has. A quest hand-in, a repair, or a buy/sell is such a reason. A bare
+    // "have a chat" topic is not, and is not invented here.
+    if (!AI_VALUE2(bool, "trigger active", "rpg start quest") &&
+        !AI_VALUE2(bool, "trigger active", "rpg end quest") &&
+        !AI_VALUE2(bool, "trigger active", "rpg repair") &&
+        !AI_VALUE2(bool, "trigger active", "rpg sell") &&
+        !AI_VALUE2(bool, "trigger active", "rpg buy"))
+        return false;
+
     GuidPosition guidP(getGuidP());
  
     if (guidP.IsPlayer())
@@ -663,6 +779,9 @@ bool RpgSpellTrigger::IsActive()
 
 bool RpgCraftTrigger::IsActive()
 {
+    if (disable_professions::Active(ai)) // DISABLE_PROFESSIONS_20261104
+        return false;
+
     GuidPosition guidP(getGuidP());
 
     if (AI_VALUE(uint8, "bag space") > 80)
@@ -761,6 +880,9 @@ bool RpgTradeUsefulTrigger::IsActive()
 
 bool RpgEnchantTrigger::IsActive()
 {
+    if (disable_professions::Active(ai)) // DISABLE_PROFESSIONS_20261104
+        return false;
+
     GuidPosition guidP(getGuidP());
 
     if (!guidP.IsPlayer())
@@ -902,8 +1024,13 @@ bool RpgGossipTalkTrigger::IsActive()
     if (!guidP.IsCreature())
         return false;
 
+    // QUEST_SCRIPT_ITEM_SOURCE_20261108: an npc without a database gossip menu
+    // only when it is a configured script item source and the bot still needs
+    // its item (QuestScriptItemSource.h); then only a defined option counts.
     GossipMenuItemsMapBounds pMenuItemBounds = sObjectMgr.GetGossipMenuItemsMapBounds(guidP.GetCreatureTemplate()->GossipMenuId);
-    if (pMenuItemBounds.first == pMenuItemBounds.second)
+    bool const dbMenu = pMenuItemBounds.first != pMenuItemBounds.second;
+    quest_script_item::Source const* scriptSource = NeededScriptItemSource(bot, guidP.GetEntry());
+    if (!quest_script_item::ScriptGossipAllowed(dbMenu, sPlayerbotAIConfig.QuestScriptItemSourceFor(guidP.GetEntry()) != nullptr, scriptSource != nullptr))
         return false;
 
     Creature* creature = guidP.GetCreature(bot->GetInstanceId());
@@ -925,7 +1052,8 @@ bool RpgGossipTalkTrigger::IsActive()
     }
 #endif
 
-    if (!sScriptDevAIMgr.OnGossipHello(bot, creature))
+    bool const scripted = sScriptDevAIMgr.OnGossipHello(bot, creature);
+    if (!scripted)
     {
         bot->PrepareGossipMenu(creature, creature->GetDefaultGossipMenuId());
     }
@@ -937,6 +1065,22 @@ bool RpgGossipTalkTrigger::IsActive()
 
     if (!menu.MenuItemCount())
         return false;
+
+    if (scriptSource)
+        return quest_script_item::OptionToSelect(scriptSource->option, menu.MenuItemCount()) >= 0;
+
+    // RPG_REPEAT_GUARD_20261122 (RpgRepeatGuard.h): a database menu with only
+    // service options (trainer, vendor, taxi, ...) is no conversation. Those
+    // services have their own triggers that check usefulness (rpg train at a
+    // riding trainer below the riding level stays off). Script menus keep
+    // their own option ids and are unchanged.
+    if (!scripted)
+    {
+        for (unsigned int i = 0; i < menu.MenuItemCount(); ++i)
+            if (rpg_repeat::IsConversationGossipOption(menu.GetItem(i).m_gOptionId))
+                return true;
+        return false;
+    }
 
     return true;
 }

@@ -11,8 +11,12 @@
 #include "playerbot/PlayerbotMemoryStore.h"
 #include "playerbot/ChatHelper.h"
 #include "playerbot/PlayerbotQuestGrounding.h"
+#include "playerbot/PlayerbotServerGrounding.h"
 #include "playerbot/ComeToSpeakerCommand.h"
+#include "playerbot/BotChatBudget.h"
 #include "Guild/Guild.h"
+#include <atomic>
+#include <sstream>
 #include "Guild/GuildMgr.h"
 
 using namespace ai;
@@ -560,8 +564,7 @@ namespace
 
 delayedPackets ChatReplyAction::GenerateResponsePackets(std::string json
     , const WorldPacket chatTemplate, const WorldPacket emoteTemplate, const WorldPacket systemTemplate, const std::string startPattern, const std::string endPattern, const std::string deletePattern, const std::string splitPattern, bool debug, const std::string& fallbackText, const std::set<std::string>& itemQualifiers, const std::set<uint32>& linkableQuestIds, uint64 memPalaceBotGuid, uint64 memPalaceSubjectGuid, const std::string& memPalaceQuery, bool memPalaceStoreExchange
-    , const std::string& memPalaceSubjectName, const std::string& memPalaceBotName
-    , const std::string& diagBotName)
+    , const std::string& memPalaceSubjectName, const std::string& memPalaceBotName)
 {
     std::vector<std::string> debugLines;
 
@@ -672,25 +675,9 @@ delayedPackets ChatReplyAction::GenerateResponsePackets(std::string json
     }
 
     auto startTime = time(nullptr);
-
-    // 2026-09-19 [CHAT TIMING] -- TEMPORARY, see the matching comment at
-    // PlayerbotAI::QueueChatResponse() (PlayerbotAI.cpp). This runs on the
-    // std::async worker thread, not the tick thread -- the gap between the
-    // stage=async-launch log (PlayerbotChatAI.cpp, right before this task
-    // was handed to std::async) and this stage=llm-start log is thread-pool
-    // scheduling delay (time for the new thread to actually start running),
-    // a possible pre-LLM bottleneck distinct from tick-scheduling/
-    // chatReplyInFlight.
-    sLog.outString("[CHAT TIMING] bot=%s stage=llm-start t=%ld", diagBotName.empty() ? "(unknown)" : diagBotName.c_str(), (long)startTime);
-
     std::string response = PlayerbotLLMInterface::Generate(json, sPlayerbotAIConfig.llmGenerationTimeout, sPlayerbotAIConfig.llmMaxSimultaniousGenerations, debugLines);
-
     auto timeAfter = time(nullptr);
     auto timeDiff = (timeAfter - startTime) * IN_MILLISECONDS;
-
-    // 2026-09-19 [CHAT TIMING] -- TEMPORARY, see above.
-    sLog.outString("[CHAT TIMING] bot=%s stage=llm-complete t=%ld durationMs=%ld",
-        diagBotName.empty() ? "(unknown)" : diagBotName.c_str(), (long)timeAfter, (long)timeDiff);
 
     std::vector<std::string> lines = PlayerbotLLMInterface::ParseResponse(response, startPattern, endPattern, deletePattern, splitPattern, debugLines);
 
@@ -1270,21 +1257,81 @@ static ThirdPartyIdentity ResolveThirdPartyIdentity(Player* bot, Player* speaker
     return result;
 }
 
-void ChatReplyAction::ChatReplyDo(Player* bot, uint32 type, uint32 guid1, uint32 guid2, std::string msg, std::string chanName, std::string name)
+namespace
 {
-    // 2026-09-19 [CHAT TIMING] -- TEMPORARY, no behavior change. See the
-    // matching comment at PlayerbotAI::QueueChatResponse() (PlayerbotAI.cpp)
-    // for the full trace this is part of. Logged unconditionally, at the
-    // very top of this function, before any of the early-return checks
-    // below -- so a gap between this line and the later [LLM CONTEXT DIAG]
-    // block (or its absence entirely, if an early return fires) shows
-    // exactly how much of the "diag appears late" symptom is pre-existing
-    // work inside ChatReplyDo() itself (HandleMemoryCommand,
-    // ComeToSpeakerCommand::TryHandle, the blocklist/LFG/WTB/toxic/
-    // thunderfury checks) rather than the dispatch delay measured at the
-    // [CHAT TIMING] stage=dispatch log (PlayerbotAI.cpp).
-    sLog.outString("[CHAT TIMING] bot=%s stage=ChatReplyDo-entry t=%ld msg=%s", bot ? bot->GetName() : "(null)", (long)time(0), msg.c_str());
+    // Facts already on the bot and its group. No pull plan, route, or ability
+    // is added: the model is told that anything absent here is unknown.
+    std::string BuildDungeonFactBlock(Player* bot, PlayerbotAI* ai)
+    {
+        Map* map = bot->GetMap();
+        if (!map || (!map->IsDungeon() && !map->IsRaid()))
+            return {};
 
+        std::string role = "dps";
+        if (PlayerbotAI::IsTank(bot))
+            role = "tank";
+        else if (PlayerbotAI::IsHeal(bot))
+            role = "healer";
+
+        std::ostringstream out;
+        out << " Dungeon facts, use these only if you mention the fight, and do not invent pulls, routes or abilities: role="
+            << role << " health=" << unsigned(ai->GetHealthPercent()) << "%";
+
+        if (bot->GetPowerType() == POWER_MANA && bot->GetMaxPower(POWER_MANA) > 0)
+            out << " mana=" << unsigned(ai->GetManaPercent()) << "%";
+
+        if (bot->IsInCombat())
+        {
+            if (Unit* target = bot->GetSelectedUnit())
+            {
+                if (target->IsAlive())
+                {
+                    out << " target=" << target->GetName() << " level=" << unsigned(target->GetLevel());
+                    if (Creature* creature = dynamic_cast<Creature*>(target))
+                    {
+                        if (creature->IsWorldBoss())
+                            out << " rank=worldboss";
+                        else if (creature->IsElite()) // BOT_CHAT_BUDGET_FIX_20261019: rank 4 (rare) is not elite
+                            out << " rank=elite";
+                    }
+                }
+            }
+        }
+
+        if (Group* group = bot->GetGroup())
+        {
+            uint32 listed = 0;
+            std::ostringstream party;
+            for (GroupReference* ref = group->GetFirstMember(); ref && listed < 8; ref = ref->next())
+            {
+                Player* member = ref->getSource();
+                if (!member || member == bot || !member->IsInWorld())
+                    continue;
+
+                uint8 const health = ai->GetHealthPercent(*member);
+                bool const manaUser = member->GetPowerType() == POWER_MANA && member->GetMaxPower(POWER_MANA) > 0;
+                uint8 const mana = manaUser ? ai->GetManaPercent(*member) : 100;
+                if (health >= 70 && (!manaUser || mana >= 40))
+                    continue;
+
+                party << " " << member->GetName() << " health=" << unsigned(health) << "%";
+                if (manaUser)
+                    party << " mana=" << unsigned(mana) << "%";
+                ++listed;
+            }
+
+            std::string const partyText = party.str();
+            if (!partyText.empty())
+                out << " party:" << partyText;
+        }
+
+        out << ".";
+        return out.str();
+    }
+}
+
+void ChatReplyAction::ChatReplyDo(Player* bot, uint32 type, uint32 guid1, uint32 guid2, std::string msg, std::string chanName, std::string name, bool playerDirected)
+{
     // if we're just commanding bots around, don't respond...
     // first one is for exact word matches
     if (noReplyMsgs.find(msg) != noReplyMsgs.end())
@@ -1469,7 +1516,20 @@ void ChatReplyAction::ChatReplyDo(Player* bot, uint32 type, uint32 guid1, uint32
         {
             std::string playerName = player->GetName();
 
-            if (player != bot && (IsRealPlayer(player) || (sPlayerbotAIConfig.llmBotToBotChatChance && urand(0, 99) < sPlayerbotAIConfig.llmBotToBotChatChance)))
+            // BOT_CHAT_BUDGET_20261019: a bot reply only reaches this queue
+            // after BotChatBudget::Decide() allowed it. LLMBotToBotChatChance
+            // is not a second off-switch here. Context-only lines never call
+            // ChatReplyDo().
+            // BOT_CHAT_BUDGET_FIX_20261019: but a bot sender is only answered
+            // with a live group claim from the scene filter. Everything else
+            // from a bot (e.g. ".bot add" alts, which reach this queue as
+            // ordinary lines) falls through to the context-only branch below,
+            // as before Cursor's change.
+            uint32 const replyGroupId = bot->GetGroup() ? bot->GetGroup()->GetId() : 0;
+            bool const replyToRealPlayer = IsRealPlayer(player);
+            bool const botLineAdmitted = player != bot && !replyToRealPlayer &&
+                ai::bot_chat::Budget::Instance().HasGroupClaim(replyGroupId, bot->GetObjectGuid().GetRawValue(), time(nullptr));
+            if (player != bot && (replyToRealPlayer || botLineAdmitted))
             {
                 std::map<std::string, std::string> placeholders;
 
@@ -1617,6 +1677,9 @@ void ChatReplyAction::ChatReplyDo(Player* bot, uint32 type, uint32 guid1, uint32
                     "Never translate, reword, or Dutchify canonical World of Warcraft proper nouns -- race, class, faction, and place names such as High Elf, Night Elf, Blood Elf, Ironforge, Stormwind, etc. always keep their exact English name, even when the rest of your reply is in Dutch. "
                     "If an item name appears in brackets in the message below but is not backed by an item data block in this prompt, you have no real information about that item -- do not describe its stats, uses, or effects. "
                     "You have no ability to browse the internet, check a website, or look anything up right now -- never say or imply that you are checking, searching, or will check Wowhead, a website, the internet, or any external source; if you don't reliably know something from this prompt, just say you don't know it.";
+
+                if (std::string const serverBlock = PlayerbotServerGrounding::BuildContextBlock(bot, msg); !serverBlock.empty())
+                    jsonFill["<pre prompt>"] += " " + serverBlock;
 
                 // Shared-transcript provenance fix (2026-09-19, Hans's
                 // live-test feedback): a guild/party/say/yell/channel
@@ -1847,7 +1910,8 @@ void ChatReplyAction::ChatReplyDo(Player* bot, uint32 type, uint32 guid1, uint32
                 Player* const itemGroundingSubject = itemGroundingIsSpeaker ? player : bot;
 
                 std::set<std::string> resolvedItemQualifiers;
-                std::string itemContextBlock = ChatHelper::BuildItemContextBlock(itemQualifiersToGround, itemGroundingSubject, &resolvedItemQualifiers);
+                std::set<std::string> linkableItemQualifiers;
+                std::string itemContextBlock = ChatHelper::BuildItemContextBlock(itemQualifiersToGround, itemGroundingSubject, &resolvedItemQualifiers, &linkableItemQualifiers);
                 if (!itemContextBlock.empty())
                 {
                     // canEquip/upgrade phrasing must match whoever the item
@@ -2185,6 +2249,9 @@ void ChatReplyAction::ChatReplyDo(Player* bot, uint32 type, uint32 guid1, uint32
                     jsonFill["<pre prompt>"] += " " + memoryDirective;
                 }
 
+                if (std::string const dungeonFacts = BuildDungeonFactBlock(bot, ai); !dungeonFacts.empty())
+                    jsonFill["<pre prompt>"] += dungeonFacts;
+
                 jsonFill["<prompt>"] = sPlayerbotAIConfig.llmPrompt;
 
                 // Grounding follow-up (2026-09-08): the pre-prompt rules
@@ -2309,7 +2376,10 @@ void ChatReplyAction::ChatReplyDo(Player* bot, uint32 type, uint32 guid1, uint32
                 }
                 case ChatChannelSource::SRC_YELL:
                 {
-                    type = CHAT_MSG_YELL;
+                    // NO_BOT_YELL_20261018: a reply to a yell (also an LLM
+                    // reply) goes out as /say unless BotYellMode = 2.
+                    type = ai::bot_yell::Decide(sPlayerbotAIConfig.botYellMode, ai::bot_yell::Origin::REPLY) == ai::bot_yell::Outcome::YELL
+                        ? CHAT_MSG_YELL : CHAT_MSG_SAY;
                     break;
                 }
                 case ChatChannelSource::SRC_PARTY:
@@ -2378,14 +2448,20 @@ void ChatReplyAction::ChatReplyDo(Player* bot, uint32 type, uint32 guid1, uint32
                 sLog.outString("[LLM CONTEXT DIAG] injected quest-grounding block: %s", questContextBlock.empty() ? "(empty)" : questContextBlock.c_str());
 
                 // Item follow-up cache fix (2026-09-19): linkification must use
-                // resolvedItemQualifiers, not the raw this-turn-only
-                // itemQualifierStrings -- otherwise a linkless follow-up reply
-                // built entirely from the item cache (itemQualifierStrings
-                // empty this turn) would mention the item's name in plain text
-                // with no way to make it clickable, same bug class
-                // linkableQuestIds already avoids for quests by being fed from
-                // questIdsToGround (fresh-or-cached) rather than the raw
-                // per-turn Hquest link set.
+                // the linkable set BuildItemContextBlock() filled, not the raw
+                // this-turn-only itemQualifierStrings -- otherwise a linkless
+                // follow-up reply built entirely from the item cache
+                // (itemQualifierStrings empty this turn) would mention the
+                // item's name in plain text with no way to make it clickable,
+                // same bug class linkableQuestIds already avoids for quests
+                // by being fed from questIdsToGround (fresh-or-cached) rather
+                // than the raw per-turn Hquest link set.
+                // Equipped-item clickability (2026-09-20): that set is
+                // linkableItemQualifiers (candidates plus each currently-
+                // equipped comparison item CurrentItemInSlot() resolved), not
+                // resolvedItemQualifiers (candidates only -- still the
+                // follow-up cache). Passing the cache set here would leave
+                // currentEquipped= names as plain text.
                 // Single-flight chat-reply pipeline (2026-09-19 fix, Hans's
                 // queue/async root-cause investigation; encapsulation fix
                 // 2026-09-19): hand the future straight to the bot's own
@@ -2407,25 +2483,50 @@ void ChatReplyAction::ChatReplyDo(Player* bot, uint32 type, uint32 guid1, uint32
                 // simply stays at its default false; the bot is never
                 // permanently skipped by UpdateAIInternal()'s single-flight
                 // gate.
-                // 2026-09-19 [CHAT TIMING] -- TEMPORARY, see the matching
-                // comment at PlayerbotAI::QueueChatResponse() (PlayerbotAI.cpp).
-                // Tick-thread timestamp right before handing the task to
-                // std::async -- compare against the stage=llm-start log
-                // (inside GenerateResponsePackets, logged on the worker
-                // thread) to see thread-pool scheduling delay separately
-                // from tick-scheduling/chatReplyInFlight delay.
-                sLog.outString("[CHAT TIMING] bot=%s stage=async-launch t=%ld", bot->GetName(), (long)time(0));
+                // BOT_CHAT_BUDGET_20261019: at most four generations in flight.
+                // Acquired here, after the prompt is built, and released by the
+                // worker when GenerateResponsePackets returns. A full budget
+                // keeps the line out of the model instead of starting a fifth.
+                uint64_t const flightKey = bot->GetObjectGuid().GetRawValue();
+                // BOT_CHAT_BUDGET_FIX_20261019: the reply queue normally took
+                // the slot already (PlayerbotAI.cpp); only acquire it here if
+                // not, with background priority for a bot sender.
+                if (!ai::bot_chat::Budget::Instance().Holds(flightKey) &&
+                    !ai::bot_chat::Budget::Instance().TryAcquire(flightKey, playerDirected && replyToRealPlayer))
+                {
+                    static std::atomic<uint32> skipped{0};
+                    uint32 const n = ++skipped;
+                    if (n == 1 || n % 100 == 0)
+                        sLog.outBasic("BOT_CHAT_BUDGET_20261019 event=inflight_full bot=%s total=%u", bot->GetName(), n);
+                    return;
+                }
 
                 try
                 {
-                    ai->StartPendingChatReply(std::async(std::launch::async, ChatReplyAction::GenerateResponsePackets, json, chatTemplate, emoteTemplate, systemTemplate, startPattern, endPattern, deletePattern, splitPattern, debug, memoryLlmFallbackText, resolvedItemQualifiers, linkableQuestIds, memPalaceBotGuid, memPalaceSubjectGuid, memPalaceQuery, memPalaceForTurn, memPalaceSubjectName, memPalaceBotName, std::string(bot->GetName())));
+                    ai->StartPendingChatReply(std::async(std::launch::async, [flightKey, json, chatTemplate, emoteTemplate, systemTemplate, startPattern, endPattern, deletePattern, splitPattern, debug, memoryLlmFallbackText, linkableItemQualifiers, linkableQuestIds, memPalaceBotGuid, memPalaceSubjectGuid, memPalaceQuery, memPalaceForTurn, memPalaceSubjectName, memPalaceBotName]()
+                    {
+                        struct Guard
+                        {
+                            uint64_t key;
+                            ~Guard() { ai::bot_chat::Budget::Instance().Release(key); }
+                        } guard{flightKey};
+                        return ChatReplyAction::GenerateResponsePackets(json, chatTemplate, emoteTemplate, systemTemplate, startPattern, endPattern, deletePattern, splitPattern, debug, memoryLlmFallbackText, linkableItemQualifiers, linkableQuestIds, memPalaceBotGuid, memPalaceSubjectGuid, memPalaceQuery, memPalaceForTurn, memPalaceSubjectName, memPalaceBotName);
+                    }), playerDirected);
+
+                    // BOT_CHAT_BUDGET_FIX_20261019: the bot-to-bot reply really
+                    // started; now it counts for the group window and the
+                    // conversation limits.
+                    if (botLineAdmitted)
+                        ai::bot_chat::Budget::Instance().CommitGroup(replyGroupId, flightKey, time(nullptr));
                 }
                 catch (const std::exception& e)
                 {
+                    ai::bot_chat::Budget::Instance().Release(flightKey);
                     sLog.outError("[PlayerbotChatAI] Failed to dispatch async chat-reply generation for bot %s: %s", bot->GetName(), e.what());
                 }
                 catch (...)
                 {
+                    ai::bot_chat::Budget::Instance().Release(flightKey);
                     sLog.outError("[PlayerbotChatAI] Failed to dispatch async chat-reply generation for bot %s: unknown exception", bot->GetName());
                 }
             }
@@ -2734,7 +2835,7 @@ bool ChatReplyAction::HandleThunderfuryReply(Player* bot, ChatChannelSource chat
         }
         case ChatChannelSource::SRC_YELL:
         {
-            GetBotAI(bot)->Yell(responseMessage);
+            GetBotAI(bot)->Yell(responseMessage, false, ai::bot_yell::Origin::REPLY); // NO_BOT_YELL_20261018: reply, goes out as /say
             break;
         }
     }
@@ -2813,7 +2914,7 @@ bool ChatReplyAction::HandleToxicLinksReply(Player* bot, ChatChannelSource chatC
         }
         case ChatChannelSource::SRC_YELL:
         {
-            GetBotAI(bot)->Yell(BOT_TEXT2("suggest_toxic_links", placeholders));
+            GetBotAI(bot)->Yell(BOT_TEXT2("suggest_toxic_links", placeholders), false, ai::bot_yell::Origin::REPLY); // NO_BOT_YELL_20261018: reply, goes out as /say
             break;
         }
         case ChatChannelSource::SRC_PARTY:
@@ -3074,7 +3175,7 @@ bool ChatReplyAction::SendGeneralResponse(Player* bot, ChatChannelSource chatCha
     }
     case ChatChannelSource::SRC_YELL:
     {
-        GetBotAI(bot)->Yell(responseMessage);
+        GetBotAI(bot)->Yell(responseMessage, false, ai::bot_yell::Origin::REPLY); // NO_BOT_YELL_20261018: reply, goes out as /say
         break;
     }
     case ChatChannelSource::SRC_GUILD:

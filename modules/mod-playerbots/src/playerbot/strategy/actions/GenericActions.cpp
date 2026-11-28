@@ -150,8 +150,11 @@ bool InitializePetAction::isUseful()
 
             return !hasTamedPet;
         }
-// Warlock pets should auto learn spells in WOTLK
-#ifndef MANGOSBOT_TWO
+// Warlock pets should auto learn spells in WOTLK.
+// WARLOCK_PET_AUTOCAST_FIX_20261120: vanilla no longer teaches warlock pet
+// ranks for free (that is grimoire content), so there is nothing to poll for
+// here; TBC keeps its path. Was: #ifndef MANGOSBOT_TWO.
+#ifdef MANGOSBOT_ONE
         else if (bot->getClass() == CLASS_WARLOCK)
         {
             // Only initialize if warlock has the pet summoned
@@ -375,7 +378,20 @@ bool SetPetAction::Execute(Event& event)
             if (!spellName.empty())
             {
                 const uint32 spellId = AI_VALUE2(uint32, "spell id", spellName);
+#ifdef MANGOSBOT_ZERO
+                // WARLOCK_PET_AUTOCAST_FIX_20261120: the compat shim's
+                // IsAutocastable() is always false, so this command could
+                // never change a warlock pet. For warlock pets use the native
+                // CMSG_PET_SPELL_AUTOCAST rule (known, not passive). Hunter
+                // pets keep the old check unchanged.
+                const bool warlockPet = bot->getClass() == CLASS_WARLOCK && pet->getPetType() == SUMMON_PET;
+                const bool canAutocast = warlockPet ?
+                    (spellId && pet->HasSpell(spellId) && !IsPassiveSpell(spellId)) :
+                    (pet->HasSpell(spellId) && IsAutocastable(spellId));
+                if (canAutocast)
+#else
                 if (pet->HasSpell(spellId) && IsAutocastable(spellId))
+#endif
                 {
                     auto IsAutocastActive = [&pet, &spellId]() -> bool
                     {
@@ -392,6 +408,16 @@ bool SetPetAction::Execute(Event& event)
 
                     const bool autocastActive = IsAutocastActive();
                     pet->ToggleAutocast(spellId, !autocastActive);
+#ifdef MANGOSBOT_ZERO
+                    if (warlockPet)
+                    {
+                        // Keep the action bar in step (as the native handler
+                        // does) and make the choice outrank the bot defaults.
+                        if (CharmInfo* charmInfo = pet->GetCharmInfo())
+                            charmInfo->SetSpellAutocast(spellId, !autocastActive);
+                        PlayerbotAI::NoteExplicitWarlockPetAutocast(bot, pet, spellId, !autocastActive);
+                    }
+#endif
 
                     std::ostringstream out;
                     out << (autocastActive ? "Disabling" : "Enabling") << " pet autocast for ";

@@ -161,17 +161,24 @@ void UpdateData::Send(WorldSession* session, bool hasTransport)
 
     for (const auto& itr : m_datas)
     {
-        BuildPacket(&data, &itr, hasTransport);
+        if (!BuildPacket(&data, &itr, hasTransport))
+            return;
         session->SendPacket(&data);
         data.clear();
         m_outOfRangeGUIDs.clear();
     }
+
+    // Every create block must precede its movement replay on this socket.
+    // Listener activation stays with the native visibility caller after Send.
+    for (WorldPacket const& packet : m_postCreatePackets)
+        session->SendPacket(&packet);
 }
 
 void UpdateData::Clear()
 {
     m_datas.clear();
     m_outOfRangeGUIDs.clear();
+    m_postCreatePackets.clear();
 }
 
 void MovementData::SetSplineOpcode(uint32 opcode, ObjectGuid const& unit)

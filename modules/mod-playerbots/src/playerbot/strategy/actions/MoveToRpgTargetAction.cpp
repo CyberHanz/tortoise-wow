@@ -10,6 +10,13 @@
 #include "playerbot/strategy/values/FreeMoveValues.h"
 #include "playerbot/TravelMgr.h"
 #include "StableTargetPosition.h"
+#include "playerbot/QuestGoTravel.h"
+#include "playerbot/strategy/values/QuestValues.h"
+#include "EnvHazardEndpoint.h" // ENV_HAZARD_ENDPOINT_20261020
+#include "RpgSubActions.h" // FOLLOWER_TURNIN_V4_20261029
+#include "playerbot/NpcLosFix.h" // NPC_LOS_FIX_20261101
+#include "playerbot/strategy/values/DeadValues.h" // SICKNESS_GRAVEYARD_HOLD_20261121
+#include "playerbot/ResurrectionSickness.h"
 
 using namespace ai;
 
@@ -71,7 +78,10 @@ bool MoveToRpgTargetAction::Execute(Event& event)
         return false;
     }
 
-    if (!CanFreeMoveValue::CanFreeMoveTo(ai, wo))
+    // FOLLOWER_TURNIN_V4_20261029: an organic follower's valid in-range quest
+    // taker is not dropped for the free move center (the leader's shifted
+    // formation spot); the taker range itself bounds the walk.
+    if (!CanFreeMoveValue::CanFreeMoveTo(ai, wo) && !FollowerTurnInActiveTarget(ai, guidP))
     {
         ai::botdiag::TraceBehavior(ai, "rpg_drop", "outside free movement range");
         AI_VALUE(std::set<ObjectGuid>&, "ignore rpg target").insert(AI_VALUE(GuidPosition, "rpg target"));
@@ -145,6 +155,9 @@ bool MoveToRpgTargetAction::Execute(Event& event)
 
     float angle;
     float distance = 1.0f;
+    int32 const signedEntry = guidP.IsGameObject() ? -int32(guidP.GetEntry()) : int32(guidP.GetEntry());
+    float const approachCap = quest_go_travel::ApproachDistance(
+        INTERACTION_DISTANCE, QuestUseRange(bot, signedEntry), 0.6f);
 
     // Static service NPCs and game objects need one stable approach point per
     // bot. Re-rolling the angle whenever movement stopped caused the visible
@@ -155,7 +168,7 @@ bool MoveToRpgTargetAction::Execute(Event& event)
         StableTargetOffset const offset = GetStableTargetOffset(
             bot->GetGUIDLow(), guidP.GetCounter(), x, y);
         angle = offset.angle;
-        distance = offset.scale;
+        distance = offset.scale * (approachCap / INTERACTION_DISTANCE);
     }
     else if (bot->IsWithinLOS(x, y, z, true))
     {
@@ -174,6 +187,37 @@ bool MoveToRpgTargetAction::Execute(Event& event)
 
     x += cos(angle) * INTERACTION_DISTANCE * distance;
     y += sin(angle) * INTERACTION_DISTANCE * distance;
+
+    // NPC_LOS_FIX_20261101: a static NPC's approach point must see it and
+    // walk to it directly (not from behind a wall); else another angle, else
+    // the NPC position.
+    bool const npcLos = !movingUnit && npc_los_fix::IsNpc(wo) && npc_los_fix::Applies(ai, bot);
+    bool npcLosAtNpc = false;
+    if (npcLos)
+    {
+        float lx, ly, lz, la;
+        npc_los_fix::ChooseApproach(bot, m_npcLosCache, guidP.GetCounter(),
+            wo->GetPositionX(), wo->GetPositionY(), wo->GetPositionZ(), angle, INTERACTION_DISTANCE * distance,
+            lx, ly, lz, la, npcLosAtNpc);
+        x = lx; y = ly; z = lz;
+        angle = la;
+    }
+
+    // ENV_HAZARD_ENDPOINT_20261020: static targets only (a moving target has
+    // no stable end point). Same stable angle/radius, out of harmful traps
+    // and hazard memory, still inside INTERACTION_DISTANCE of the target.
+    if (env_hazard::Enabled() && !movingUnit && !npcLosAtNpc) // NPC_LOS_FIX_20261101: NPC position fallback stays
+    {
+        env_hazard::Point const hzCenter = { wo->GetPositionX(), wo->GetPositionY(), wo->GetPositionZ() };
+        env_hazard::Point const hzNative = { x, y, z };
+        uint64 const hzKey = (uint64(guidP.GetCounter()) << 2) | 2u;
+        float hx, hy, hz;
+        if (env_hazard::AdjustEndPoint(bot, AI_VALUE(std::list<HazardPosition>, "hazards"), m_envHazardCache,
+            hzKey, hzCenter, hzNative, angle, INTERACTION_DISTANCE * distance, approachCap, hx, hy, hz))
+        {
+            x = hx; y = hy; z = hz;
+        }
+    }
 
     WorldPosition movePos(mapId, x, y, z);
     
@@ -206,7 +250,9 @@ bool MoveToRpgTargetAction::Execute(Event& event)
     couldMove = MoveTo(movePos.getMapId(), movePos.getX(), movePos.getY(), movePos.getZ(), false, false);
     ai::botdiag::TraceBehavior(ai, "rpg_move", couldMove ? "accepted" : "rejected");
 
-    if (!couldMove && movePos.distance(bot) > INTERACTION_DISTANCE)
+    // NPC_LOS_FIX_20261101: in range but without line of sight counts as far.
+    if (!couldMove && (movePos.distance(bot) > INTERACTION_DISTANCE ||
+        (npcLos && !npc_los_fix::BotSeesNpc(bot, wo))))
     {
         AI_VALUE(std::set<ObjectGuid>&,"ignore rpg target").insert(AI_VALUE(GuidPosition, "rpg target"));
 
@@ -243,6 +289,20 @@ bool MoveToRpgTargetAction::Execute(Event& event)
 
 bool MoveToRpgTargetAction::isUseful()
 {
+    // SICKNESS_GRAVEYARD_HOLD_20261121: once a quest target is cleared, this
+    // move is no longer suppressed by "travel target traveling".
+    if (ResurrectionSicknessBlocksActivity(bot))
+    {
+        if (resurrection_sickness::VoluntaryMoveSuppressed(true, bot->IsInCombat(),
+                !AI_VALUE(std::list<ObjectGuid>, "attackers targeting me").empty()))
+        {
+            MotionMaster* motion = bot->GetMotionMaster();
+            if (motion && motion->GetCurrentMovementGeneratorType() != IDLE_MOTION_TYPE)
+                ai->StopMoving();
+        }
+        return false;
+    }
+
     GuidPosition guidP = AI_VALUE(GuidPosition, "rpg target");
     WorldPosition oldPosition = guidP;
 
@@ -266,13 +326,28 @@ bool MoveToRpgTargetAction::isUseful()
         if (bot->IsMoving() && bot->GetMotionMaster() && bot->GetMotionMaster()->GetCurrentMovementGeneratorType() != FOLLOW_MOTION_TYPE)
             return false;
 
-    if (AI_VALUE(bool, "travel target traveling"))
+    // FOLLOWER_TURNIN_V4_20261029: only an organic follower walking to its
+    // valid in-range quest taker passes while the leader travels.
+    if (AI_VALUE(bool, "travel target traveling") && !FollowerTurnInActiveTarget(ai, guidP))
         return false;
 
+    // NPC_LOS_FIX_20261101: an NPC in range but out of line of sight still
+    // needs the move (only static NPCs; moving ones keep the native rule).
     if (AI_VALUE2(float, "distance", "rpg target") < INTERACTION_DISTANCE)
-        return false;
+    {
+        Unit* unit = dynamic_cast<Unit*>(wo);
+        if (!npc_los_fix::IsNpc(wo) || (unit && unit->IsMoving()) || !npc_los_fix::Applies(ai, bot) ||
+            npc_los_fix::BotSeesNpc(bot, wo))
+            return false;
+    }
 
     if (!AI_VALUE(bool, "can move around"))
+        return false;
+
+    // LOOT_PENDING_MOVEMENT_GUARD_20261002
+    // Pending attempts are deliberately hidden from "has available loot".
+    // Keep voluntary movement stopped until the attempt is resolved/released.
+    if (AI_VALUE(LootObjectStack*, "available loot")->IsPendingActive())
         return false;
 
     if (AI_VALUE(bool, "has available loot"))

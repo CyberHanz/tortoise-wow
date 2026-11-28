@@ -24,6 +24,7 @@ bool GoAction::Execute(Event& event)
     Player* requester = event.getOwner() ? event.getOwner() : GetMaster();
     if (!requester)
         return false;
+    playerDirectedMovement = requester->GetSession() && ai->IsRealPlayer(requester);
 
     std::string param = event.getParam();
 
@@ -254,10 +255,12 @@ inline bool TellStuck(PlayerbotAI* ai, Player* requester)
             return true;
         }
 
-        if (bot->m_duel && bot->m_duel->startTime - time(0) > 5 * MINUTE)
+        // startTime is when the duel started (0 while it is only requested).
+        // This used to read startTime - time(0), which is never positive.
+        if (bot->m_duel && bot->m_duel->startTime != 0 && time(0) - bot->m_duel->startTime > 5 * MINUTE)
         {
             out << "Stuck in a dual for ";
-            out << uint32((bot->m_duel->startTime - time(0)) / MINUTE);
+            out << uint32((time(0) - bot->m_duel->startTime) / MINUTE);
             out << " minutes";
             ai->TellPlayerNoFacing(requester, out, PlayerbotSecurityLevel::PLAYERBOT_SECURITY_TALK, false);
 
@@ -504,7 +507,8 @@ bool GoAction::TellWhereToGo(std::string& param, Player* requester) const
     TravelTarget* travelTarget = AI_VALUE(TravelTarget*, "travel target");
 
     if (!TellGrouped(ai, requester) && travelTarget->IsActive())
-        ChooseTravelTargetAction::ReportTravelTarget(bot, requester, travelTarget, nullptr);
+        ChooseTravelTargetAction::ReportTravelTarget(bot, requester, travelTarget, nullptr,
+            ChooseTravelTargetAction::ReportPurposeFor(travel_report_purpose::ReportSource::Command, travelTarget->GetDestination())); // HUNTER_AMMO_FIX_C2_20261018
 
     TellStuck(ai, requester);
 
@@ -617,6 +621,7 @@ bool GoAction::TravelTo(TravelDestination* dest, Player* requester) const
 
         target->SetTarget(dest, point);
         target->SetForced(true);
+        target->SetPlayerTravelOrder(requester->GetSession() && ai->IsRealPlayer(requester));
         target->SetConditions({ "not::manual bool::is travel refresh"});
 
         std::ostringstream out; out << "Traveling to " << dest->GetTitle();

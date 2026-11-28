@@ -1,5 +1,6 @@
 
 #include "playerbot/playerbot.h"
+#include "playerbot/DisableProfessions.h" // DISABLE_PROFESSIONS_20261104
 #include <mutex>
 #include "playerbot/PerformanceMonitor.h"
 #include "AhAction.h"
@@ -158,6 +159,15 @@ bool AhAction::PostItem(Player* requester, Item* item, uint32 price, Unit* aucti
     return true;
 }
 
+bool AhBidAction::Execute(Event& event)
+{
+    // Before nearest-npc lookup and the auction mutex. Sell stays on AhAction.
+    if (bot->GetSession() && !sPlayerbotAIConfig.AllowsAuctionBuy(bot->GetSession()->GetAccountId()))
+        return false;
+
+    return AhAction::Execute(event);
+}
+
 bool AhBidAction::ExecuteCommand(Player* requester, std::string text, Unit* auctioneer)
 {
     AuctionHouseEntry const* auctionHouseEntry = bot->GetSession()->GetCheckedAuctionHouseForAuctioneer(auctioneer->GetObjectGuid());
@@ -198,6 +208,12 @@ bool AhBidAction::ExecuteCommand(Player* requester, std::string text, Unit* auct
         freeMoney[ItemUsage::ITEM_USAGE_EQUIP] = freeMoney[ItemUsage::ITEM_USAGE_BAD_EQUIP] = (uint32)NeedMoneyFor::gear;
         freeMoney[ItemUsage::ITEM_USAGE_USE] = (uint32)NeedMoneyFor::consumables;
         freeMoney[ItemUsage::ITEM_USAGE_SKILL] = freeMoney[ItemUsage::ITEM_USAGE_DISENCHANT] =(uint32)NeedMoneyFor::tradeskill;
+        // DISABLE_PROFESSIONS_20261104: no AH bids on reagents, recipes, tools or disenchant items.
+        if (disable_professions::Active(ai))
+        {
+            freeMoney.erase(ItemUsage::ITEM_USAGE_SKILL);
+            freeMoney.erase(ItemUsage::ITEM_USAGE_DISENCHANT);
+        }
         freeMoney[ItemUsage::ITEM_USAGE_AMMO] = (uint32)NeedMoneyFor::ammo;
         freeMoney[ItemUsage::ITEM_USAGE_QUEST] = freeMoney[ItemUsage::ITEM_USAGE_AH] = freeMoney[ItemUsage::ITEM_USAGE_VENDOR] = freeMoney[ItemUsage::ITEM_USAGE_FORCE_NEED] = freeMoney[ItemUsage::ITEM_USAGE_FORCE_GREED] = (uint32)NeedMoneyFor::anything;
 
@@ -392,6 +408,9 @@ bool AhBidAction::ExecuteCommand(Player* requester, std::string text, Unit* auct
 
 bool AhBidAction::BidItem(Player* requester, AuctionEntry* auction, uint32 price, Unit* auctioneer, bool isBuyout, std::string reason)
 {
+    if (bot->GetSession() && !sPlayerbotAIConfig.AllowsAuctionBuy(bot->GetSession()->GetAccountId()))
+        return false;
+
     AuctionHouseEntry const* auctionHouseEntry = bot->GetSession()->GetCheckedAuctionHouseForAuctioneer(auctioneer->GetObjectGuid());
     if (!auctionHouseEntry)
         return false;

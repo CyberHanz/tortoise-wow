@@ -333,6 +333,9 @@ namespace ai
         {
             if (proto->Class == ITEM_CLASS_CONSUMABLE && (proto->SubClass == ITEM_SUBCLASS_POTION || proto->SubClass == ITEM_SUBCLASS_FLASK))
             {
+                if (ItemUsageValue::IsQuestItemProtectedFromUse(bot, proto->ItemId)) // QUEST_ITEM_PROTECT_20261102
+                    return false;
+
                 for (int j = 0; j < MAX_ITEM_PROTO_SPELLS; j++)
                 {
                     const SpellEntry* const spellInfo = sServerFacade.LookupSpellInfo(proto->Spells[j].SpellId);
@@ -367,7 +370,8 @@ namespace ai
             return proto->Class == ITEM_CLASS_CONSUMABLE &&
                 (proto->SubClass == ITEM_SUBCLASS_CONSUMABLE || proto->SubClass == ITEM_SUBCLASS_FOOD) &&
                 proto->Spells[0].SpellCategory == spellCategory &&
-                (!conjured || proto->IsConjuredConsumable());
+                (!conjured || proto->IsConjuredConsumable()) &&
+                !ItemUsageValue::IsQuestItemProtectedFromUse(bot, proto->ItemId); // QUEST_ITEM_PROTECT_20261102
         }
 
     private:
@@ -604,7 +608,17 @@ namespace ai
 
         virtual bool Accept(Item* item) override
         {
+            if (ItemUsageValue::IsProtectedGear(bot, item))
+                return false;
+            // GUID check, so a stale per-id usage value cannot sell the chosen future piece.
+            if (ItemUsageValue::IsFutureGearKeeper(GetBotAI(bot), item))
+                return false;
+
             ItemUsage usage = AI_VALUE2_LAZY(ItemUsage, "item usage", ItemQualifier(item).GetQualifier());
+            // Extra copies share the future-gear usage and may be sold.
+            if (usage == ItemUsage::ITEM_USAGE_FUTURE)
+                return item->GetProto()->SellPrice;
+
             if (usage == ItemUsage::ITEM_USAGE_VENDOR)
                 return true;
 

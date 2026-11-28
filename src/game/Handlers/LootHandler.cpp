@@ -29,6 +29,7 @@
 #include "ObjectGuid.h"
 #include "WorldSession.h"
 #include "LootMgr.h"
+#include "GoLootLockDiag.h"
 #include "Object.h"
 #include "Group.h"
 #include "GameObjectAI.h"
@@ -58,6 +59,16 @@ void WorldSession::HandleAutostoreLootItemOpcode(WorldPacket & recv_data)
 
             // not check distance for GO in case owned GO (fishing bobber case, for example) or Fishing hole GO
             if (!go || ((go->GetOwnerGuid() != _player->GetObjectGuid() && go->GetGoType() != GAMEOBJECT_TYPE_FISHINGHOLE) && !go->IsWithinDistInMap(_player, INTERACTION_DISTANCE)))
+            {
+                GoLootLockDiag::Write("store_native_rejected", lguid, player->GetObjectGuid(),
+                    player->GetLootContextVersion(), "slot=%u reason=%s", unsigned(lootSlot), go ? "range" : "no_object");
+                player->SendLootRelease(lguid);
+                return;
+            }
+
+            if (go->GetGoType() == GAMEOBJECT_TYPE_CHEST &&
+                (!go->isSpawned() || go->getLootState() != GO_ACTIVATED ||
+                 !go->loot.GetLootingPlayers().count(player->GetObjectGuid())))
             {
                 player->SendLootRelease(lguid);
                 return;
@@ -174,11 +185,15 @@ void WorldSession::HandleAutostoreLootItemOpcode(WorldPacket & recv_data)
 
     ItemPosCountVec dest;
     InventoryResult msg = player->CanStoreNewItem(NULL_BAG, NULL_SLOT, dest, item->itemid, item->count);
+    GoLootLockDiag::Write("store_native_inventory", lguid, player->GetObjectGuid(),
+        player->GetLootContextVersion(), "slot=%u item=%u result=%u", unsigned(lootSlot), item->itemid, unsigned(msg));
     if (msg == EQUIP_ERR_OK)
     {
         Item * newitem = player->StoreNewItem(dest, item->itemid, true, item->randomPropertyId);
         if (!newitem)
         {
+            GoLootLockDiag::Write("store_native_failed", lguid, player->GetObjectGuid(),
+                player->GetLootContextVersion(), "slot=%u item=%u reason=store_failed", unsigned(lootSlot), item->itemid);
             sLog.outInfo("Unable to store loot item #%u from %s !", item->itemid, lguid.GetString().c_str());
             return;
         }
@@ -249,6 +264,9 @@ void WorldSession::HandleAutostoreLootItemOpcode(WorldPacket & recv_data)
             item->is_looted = true;
 
         --loot->unlootedCount;
+        GoLootLockDiag::Write("store_native_success", lguid, player->GetObjectGuid(),
+            player->GetLootContextVersion(), "slot=%u item=%u unlooted=%u",
+            unsigned(lootSlot), item->itemid, unsigned(loot->unlootedCount));
 
 
         sLog.out(LOG_LOOTS, "%s loots %ux%u [loot from %s]", _player->GetShortDescription().c_str(), item->count, item->itemid, lguid.GetString().c_str());
@@ -309,6 +327,11 @@ void WorldSession::HandleLootMoneyOpcode(WorldPacket & /*recv_data*/)
         case HIGHGUID_GAMEOBJECT:
         {
             GameObject *pGameObject = GetPlayer()->GetMap()->GetGameObject(guid);
+
+            if (pGameObject && pGameObject->GetGoType() == GAMEOBJECT_TYPE_CHEST &&
+                (!pGameObject->isSpawned() || pGameObject->getLootState() != GO_ACTIVATED ||
+                 !pGameObject->loot.GetLootingPlayers().count(player->GetObjectGuid())))
+                return;
 
             // not check distance for GO in case owned GO (fishing bobber case, for example)
             if (pGameObject && (pGameObject->GetOwnerGuid() == _player->GetObjectGuid() || pGameObject->IsWithinDistInMap(_player, INTERACTION_DISTANCE)))
@@ -466,6 +489,8 @@ void WorldSession::DoLootRelease(ObjectGuid lguid)
     Player* player = GetPlayer();
     Loot* loot;
 
+    GoLootLockDiag::Write("release_enter", lguid, player->GetObjectGuid(), player->GetLootContextVersion(),
+        "current_go=%llu in_world=%u", GoLootLockDiag::Guid(player->GetLootGuid()), unsigned(player->IsInWorld()));
     player->SetLootGuid(ObjectGuid());
 
     // for disenchanted items first show loot as removed before release
@@ -485,13 +510,71 @@ void WorldSession::DoLootRelease(ObjectGuid lguid)
 
             // not check distance for GO in case owned GO (fishing bobber case, for example) or Fishing hole GO
             if (!go)
+            {
+                GoLootLockDiag::Write("release_no_object", lguid, player->GetObjectGuid(),
+                    player->GetLootContextVersion(), "reason=not_on_map");
                 return;
+            }
+
+            // GO_STALE_LOOT_RELEASE_FIX_20261108: a release from an earlier
+            // loot cycle must not close or deactivate a respawned chest.
+            if (go->GetGoType() == GAMEOBJECT_TYPE_CHEST && go->GetGOInfo())
+            {
+                uint32 goMin = go->GetGOInfo()->chest.minSuccessOpens;
+                uint32 goMax = go->GetGOInfo()->chest.maxSuccessOpens;
+                if (!(goMin != 0 && goMax > goMin))
+                {
+                    auto const& looters = go->loot.GetLootingPlayers();
+                    if (looters.find(player->GetObjectGuid()) == looters.end())
+                    {
+                        GoLootLockDiag::Write("release_unregistered", lguid, player->GetObjectGuid(),
+                            player->GetLootContextVersion(), "state=%u", unsigned(go->getLootState()));
+                        return;
+                    }
+
+                    // The update may deactivate this cycle before its release.
+                    // Finish only its close/deregister cleanup, not loot events.
+                    if (go->getLootState() != GO_ACTIVATED)
+                    {
+                        // BOT_LOOT_LIFECYCLE_FIX_20261115: inactive cycles only deregister.
+                        if (go->getLootState() == GO_JUST_DEACTIVATED)
+                            go->SetGoState(GO_STATE_READY);
+                        go->loot.RemoveLooter(player);
+                        GoLootLockDiag::Write("release_inactive", lguid, player->GetObjectGuid(),
+                            player->GetLootContextVersion(), "state=%u looters=%zu", unsigned(go->getLootState()), looters.size());
+                        return;
+                    }
+                }
+            }
+
+            if (go->UsesConsumableLootLifecycle())
+            {
+                go->loot.RemoveLooter(player);
+                bool const lastWindow = !go->loot.HasPlayersLooting();
+                GoLootLockDiag::Write("release_consumable", lguid, player->GetObjectGuid(),
+                    player->GetLootContextVersion(), "last_window=%u gold=%u unlooted=%u",
+                    unsigned(lastWindow), go->loot.gold, unsigned(go->loot.unlootedCount));
+                if (lastWindow)
+                    go->SetLootState(GO_JUST_DEACTIVATED);
+                return;
+            }
 
             // Chest closed animation
             if (go->GetGoType() == GAMEOBJECT_TYPE_CHEST)
                 go->SetGoState(GO_STATE_READY);
 
             loot = &go->loot;
+
+            // Quest counts stay raised after the owner no longer qualifies, so an
+            // empty window still sees unlootedCount > 0. Release those before the
+            // isLooted() decision. Veins keep the use-count path below untouched.
+            if (go->GetGoType() == GAMEOBJECT_TYPE_CHEST && go->GetGOInfo())
+            {
+                uint32 goMin = go->GetGOInfo()->chest.minSuccessOpens;
+                uint32 goMax = go->GetGOInfo()->chest.maxSuccessOpens;
+                if (!(goMin != 0 && goMax > goMin))
+                    loot->ReleaseUnclaimableLoot();
+            }
 
             if (go->GetGoType() == GAMEOBJECT_TYPE_DOOR)
             {
@@ -694,6 +777,9 @@ void WorldSession::DoLootRelease(ObjectGuid lguid)
 
     //Player is not looking at loot list, he doesn't need to see updates on the loot list
     loot->RemoveLooter(player);
+    GoLootLockDiag::Write("release_complete", lguid, player->GetObjectGuid(),
+        player->GetLootContextVersion(), "looters=%zu gold=%u unlooted=%u",
+        loot->GetLootingPlayers().size(), loot->gold, unsigned(loot->unlootedCount));
 }
 
 void WorldSession::HandleLootMasterGiveOpcode(WorldPacket & recv_data)

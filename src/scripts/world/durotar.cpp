@@ -419,6 +419,11 @@ CreatureAI* GetAI_npc_den_recruitAI(Creature* pCreature)
     return new npc_den_recruitAI(pCreature);
 }
 
+static bool AwakenPeonTarget(Unit* target)
+{
+    return target && target->GetEntry() == LAZY_PEON_ENTRY && target->HasAura(SPELL_BUFF_SLEEP);
+}
+
 void AddSC_durotar()
 {
     Script *newscript;
@@ -429,6 +434,8 @@ void AddSC_durotar()
     newscript->GetAI = &GetAI_LazyPeon;
 
     newscript->RegisterSelf();
+
+    sScriptMgr.RegisterSpellExtraTargetCheck(SPELL_AWAKEN_PEON, &AwakenPeonTarget);
 
     newscript = new Script;
     newscript->Name = "npc_den_commander";

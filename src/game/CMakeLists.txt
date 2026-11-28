@@ -149,6 +149,7 @@ set (game_SRCS
     Maps/GridStates.cpp
     Maps/InstanceData.cpp
     Maps/Map.cpp
+    Maps/DynamicExtraSpawn.cpp
     Maps/MapManager.cpp
     Maps/MapPersistentStateMgr.cpp
     Maps/MapReference.cpp

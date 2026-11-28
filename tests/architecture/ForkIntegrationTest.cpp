@@ -1,4 +1,5 @@
 // Native boundary fragments with deterministic dependencies, not live gameplay.
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
@@ -6,6 +7,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 using uint32 = std::uint32_t;
@@ -41,42 +43,44 @@ static int sends = 0;
     return true;
 }
 
-namespace WorldTimer {
-static uint32 now = 0;
-uint32 getMSTime() { return now; }
-uint32 getMSTimeDiff(uint32 before,uint32 after) { return after-before; }
-}
 enum { ALIVE=0, DEAD=1 };
 struct Pet { int state = ALIVE; };
 struct Bot {
     Pet* pet = nullptr;
+    uint32 summonGuid = 0;
     Pet* GetPet() { return pet; }
     uint32 GetGUIDLow() { return 34; }
-    uint32 GetPetGuid() { return pet ? 7 : 0; }
+    uint32 GetPetGuid() { return pet ? 7 : summonGuid; }
 };
-struct QueryResult {};
+struct CharacterPetCache { uint32 curhealth = 0; };
 struct {
-    int calls=0; bool exists=false;
-    QueryResult* PQuery(const char*,uint32) { ++calls; return exists ? new QueryResult : nullptr; }
-} CharacterDatabase;
+    CharacterPetCache* pet = nullptr;
+    CharacterPetCache* GetCharacterPetByOwner(uint32) { return pet; }
+} sCharacterDatabaseCache;
 struct Facade { int GetDeathState(Pet* pet) { return pet->state; } } facade;
 #define sServerFacade facade
 struct PetIsDeadValue {
     Bot* bot;
-    bool petDbCached=false, hasStoredPet=false;
-    uint32 lastPetDbCheckMs=0;
     bool Calculate();
 };
 #include "ForkPetDead.inc"
 
 using ObjectGuid = int;
-struct GameObject { int map; float distance; };
+enum { BATTLEGROUND_AB = 1 };
+namespace WorldTimer {
+uint32 getMSTime() { return 10000; }
+uint32 getMSTimeDiff(uint32 before, uint32 after) { return after - before; }
+}
+struct { void outInfo(char const*, ...) {} } sLog;
+struct GameObject { int map; float distance; uint32 entry = 0; uint32 GetEntry() const { return entry; } };
 struct BannerAI {
     std::map<int,GameObject> objects;
     GameObject* GetGameObject(int id) { auto i=objects.find(id); return i==objects.end()?nullptr:&i->second; }
 };
 struct BannerBot {
     bool IsWithinDistInMap(GameObject* go,float dist) { return go->map==1 && go->distance<=dist; }
+    uint32 GetGUIDLow() const { return 7; }
+    char const* GetName() const { return "banner-bot"; }
 };
 struct Context {
     std::list<ObjectGuid> ids;
@@ -87,6 +91,10 @@ struct Context {
 static constexpr float INTERACTION_DISTANCE=5.0f;
 static std::list<ObjectGuid> candidates(Context* context,BannerAI* ai,BannerBot* bot) {
     std::list<ObjectGuid> closeObjects;
+    // The native block classifies banners and logs AB state. Neither may
+    // change which objects inside INTERACTION_DISTANCE are kept.
+    std::vector<uint32> vFlagIds{99};
+    int bgType = BATTLEGROUND_AB;
 #include "ForkBannerCandidates.inc"
     return closeObjects;
 }
@@ -108,21 +116,24 @@ int main() {
     require(BroadcastHelper::BroadcastToChannelWithGlobalChance(nullptr,"hello",{}) && sends==1);
 
     Bot bot; Pet pet; PetIsDeadValue value{&bot};
-    require(!value.Calculate() && CharacterDatabase.calls==1);
-    WorldTimer::now=29999; require(!value.Calculate() && CharacterDatabase.calls==1);
-    CharacterDatabase.exists=true; WorldTimer::now=30000;
-    require(value.Calculate() && CharacterDatabase.calls==2);
-    bot.pet=&pet; require(!value.Calculate() && !value.petDbCached && CharacterDatabase.calls==2);
-    pet.state=DEAD; require(value.Calculate() && CharacterDatabase.calls==2);
-    pet.state=ALIVE; require(!value.Calculate() && CharacterDatabase.calls==2);
-    bot.pet=nullptr; require(value.Calculate() && CharacterDatabase.calls==3);
-    value.petDbCached=false; WorldTimer::now=0xfffffff0u;
-    require(value.Calculate() && CharacterDatabase.calls==4);
-    WorldTimer::now=10; require(value.Calculate() && CharacterDatabase.calls==4);
-    WorldTimer::now=30000; require(value.Calculate() && CharacterDatabase.calls==5);
+    CharacterPetCache stored;
+    require(!value.Calculate());
+    stored.curhealth = 323;
+    sCharacterDatabaseCache.pet = &stored;
+    require(!value.Calculate());
+    stored.curhealth = 0;
+    require(value.Calculate());
+    bot.pet=&pet; require(!value.Calculate());
+    pet.state=DEAD; require(value.Calculate());
+    pet.state=ALIVE; require(!value.Calculate());
+    bot.pet=nullptr; require(value.Calculate());
+    bot.summonGuid=9; require(!value.Calculate());
+    bot.summonGuid=0; sCharacterDatabaseCache.pet=nullptr;
+    require(!value.Calculate());
 
     Context context{{1,2,3,4,99}};
-    BannerAI ai{{{1,{1,1.5f}},{2,{1,5.0f}},{3,{1,5.1f}},{4,{2,1.0f}}}};
+    // Guid 3 is a banner entry but 0.1 yd past interaction range.
+    BannerAI ai{{{1,{1,1.5f}},{2,{1,5.0f}},{3,{1,5.1f,99}},{4,{2,1.0f}}}};
     BannerBot player;
     require(candidates(&context,&ai,&player)==std::list<int>({1,2}));
     std::cout << "Fork boundary regressions passed\n";

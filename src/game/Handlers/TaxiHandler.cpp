@@ -30,6 +30,7 @@
 #include "UpdateMask.h"
 #include "Path.h"
 #include "WaypointMovementGenerator.h"
+#include "ScriptObjects.h"
 
 void WorldSession::HandleTaxiNodeStatusQueryOpcode(WorldPacket & recv_data)
 {
@@ -155,6 +156,8 @@ bool WorldSession::SendLearnNewTaxiNode(Creature* unit)
             GetPlayer()->m_taxi.SetTaximaskNode(183); // Gilijim
         else if (curloc == 19) // Booty Bay, Alliance
             GetPlayer()->m_taxi.SetTaximaskNode(182); // Lapidis
+        else if (curloc == 20) // Grom'gol, Horde
+            GetPlayer()->m_taxi.SetTaximaskNode(88); // Stormbreaker Point, Balor
         else if (curloc == 7)  // Menethil Harbor 
             GetPlayer()->m_taxi.SetTaximaskNode(175); // Hawk's Vigi
         else if (curloc == 6)  // Ironforge 
@@ -191,6 +194,27 @@ void WorldSession::HandleActivateTaxiExpressOpcode(WorldPacket & recv_data)
         recv_data >> node;
         nodes.push_back(node);
     }
+
+    // TEMPORARY flightpath diagnostics: the exact client-computed route.
+    {
+        std::string nodeList;
+        for (uint32 node : nodes)
+        {
+            if (!nodeList.empty())
+                nodeList += ',';
+            nodeList += std::to_string(node);
+        }
+        sLog.outString("TAXI_ROUTE_DIAG player=%s guid=%u count=%u clientCost=%u nodes=%s",
+            GetPlayer()->GetName(), GetPlayer()->GetGUIDLow(), node_count, _totalcost, nodeList.c_str());
+    }
+
+    if (nodes.empty())
+        return;
+
+    ScriptRegistry<PlayerScript>::ForEachEnabledHook(PLAYERHOOK_ON_BEFORE_ACTIVATE_TAXI_EXPRESS, [&](PlayerScript* script)
+    {
+        script->OnBeforeActivateTaxiExpress(GetPlayer(), nodes);
+    });
 
     if (nodes.empty())
         return;

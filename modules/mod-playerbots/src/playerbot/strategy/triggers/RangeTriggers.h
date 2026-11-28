@@ -473,6 +473,11 @@ namespace ai
 
         virtual bool IsActive() override
         {
+            // A free bot walking to its class trainer must be allowed to leave
+            // the wander radius. Flee/runaway stay on their own triggers.
+            if (AI_VALUE(bool, "class trainer travel"))
+                return false;
+
             return !AI_VALUE(bool, "can free move");
         };
     };

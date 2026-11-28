@@ -4,6 +4,15 @@
 
 namespace ai
 {
+    // LOOT_PENDING_LIFECYCLE_20261002: what one OpenLootAction::DoLoot() call did.
+    enum class LootOpenResult : uint8
+    {
+        NotStarted,         // nothing sent or cast: keep "loot target" and the stack entry
+        Drop,               // target can never be looted by this bot: remove it
+        Pending,            // CMSG_LOOT sent or gather/chest cast started: wait for the loot response
+        StartedNoResponse   // opening started on an object that sends no loot response: remove at start
+    };
+
     class LootAction : public MovementAction
     {
     public:
@@ -19,7 +28,7 @@ namespace ai
         virtual bool isUseful() override;
 
     private:
-        bool DoLoot(LootObject& lootObject);
+        LootOpenResult DoLoot(LootObject& lootObject, uint32& pendingSpellId);
         uint32 GetOpeningSpell(LootObject& lootObject);
         uint32 GetOpeningSpell(LootObject& lootObject, GameObject* go);
         bool CanOpenLock(LootObject& lootObject, const SpellEntry* pSpellInfo, GameObject* go);
@@ -32,6 +41,9 @@ namespace ai
         StoreLootAction(PlayerbotAI* ai) : Action(ai, "store loot") {}
         virtual bool Execute(Event& event) override;
         static bool IsLootAllowed(ItemQualifier& itemQualifier, PlayerbotAI *ai);
+
+    private:
+        bool StoreResponse(Event& event);
     };
 
     class ReleaseLootAction : public MovementAction

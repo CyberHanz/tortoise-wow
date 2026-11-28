@@ -469,9 +469,9 @@ bool AhBot::Publish(uint32 itemId, uint32 count, uint32 unitValue)
     std::unique_ptr<Item> item(Item::CreateItem(itemId, count));
     if (!item)
         return false;
-    item->SetOwnerGuid(ObjectGuid(HIGHGUID_PLAYER, owner.guid));
     if (int32 property = Item::GenerateItemRandomPropertyId(itemId))
         item->SetItemRandomProperties(property);
+    item->SetOwnerGuid(ObjectGuid(HIGHGUID_PLAYER, owner.guid));
     item->ClearUpdateMask(false);
     std::unique_ptr<AuctionEntry> auction(new AuctionEntry{});
     auction->Id = sObjectMgr.GenerateAuctionID();

@@ -3,6 +3,7 @@
 #include "playerbot/ServerFacade.h"
 #include "playerbot/PlayerbotAIConfig.h"
 #include "playerbot/AiFactory.h"
+#include "playerbot/strategy/values/ItemUsageValue.h"
 
 using namespace ai;
 
@@ -242,6 +243,10 @@ bool UseConsumableAction::ClassifyConsumable(const ItemPrototype* proto, Consuma
         return false;
 
     if (proto->SubClass == ITEM_SUBCLASS_POTION)
+        return false;
+
+    // QUEST_ITEM_PROTECT_20261102: covers food, drink and buff candidates.
+    if (ItemUsageValue::IsQuestItemProtectedFromUse(bot, proto->ItemId))
         return false;
 
     for (uint32 id : excludedItemIds)

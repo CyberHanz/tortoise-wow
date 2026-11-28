@@ -20,6 +20,7 @@
 #include "wdtfile.h"
 #include "adtfile.h"
 #include <cstdio>
+#include <vector>
 
 char* wdtGetPlainName(char* FileName)
 {
@@ -81,10 +82,13 @@ bool WDTFile::init(char* map_id, unsigned int mapID)
                 while (p < buf + size)
                 {
                     string path(p);
-                    char* s = wdtGetPlainName(p);
-                    fixnamen(s, strlen(s));
+                    // WMO_NAME_COLLISION_FIX_20261105: same raw name as ExtractSingleWmo.
+                    std::string local = GetWmoLocalName(path);
+                    std::vector<char> s(local.begin(), local.end());
+                    s.push_back(0);
+                    fixnamen(&s[0], strlen(&s[0]));
                     p = p + strlen(p) + 1;
-                    gWmoInstansName[q++] = s;
+                    gWmoInstansName[q++] = &s[0];
                 }
                 delete[] buf;
             }

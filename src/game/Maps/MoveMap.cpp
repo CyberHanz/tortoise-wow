@@ -368,7 +368,7 @@ dtNavMeshQuery const* MMapManager::GetNavMeshQuery(uint32 mapId)
         // allocate mesh query
         navMeshQuery = dtAllocNavMeshQuery();
         MANGOS_ASSERT(navMeshQuery);
-        dtStatus dtResult = navMeshQuery->init(mmap->navMesh, 2048);
+        dtStatus dtResult = navMeshQuery->init(mmap->navMesh, 3072);
         if (dtStatusFailed(dtResult))
         {
             ulock.unlock();

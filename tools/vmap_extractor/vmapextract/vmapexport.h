@@ -58,6 +58,21 @@ void strToLower(char* str);
 
 bool ExtractSingleWmo(std::string& fname);
 
+// WMO_NAME_COLLISION_FIX_20261105
+// Raw WMO files are stored in Buildings/ under their plain file name. Two
+// different WMOs with the same plain name (e.g. World\wmo\Azeroth\Buildings\
+// Magetower\magetower.wmo = Tower of Azora and World\custom\Dalaran\magetower\
+// magetower.wmo) used to share one raw file: the first one extracted won and
+// every spawn of the other got its geometry. ScanWmoNameCollisions() collects
+// all root WMO paths of the opened archives once; GetWmoLocalName() returns
+// the plain name for a unique name and, for a shared name, the plain name
+// for the lexicographically smallest normalized path and
+// "<name>_c<fnv1a32 of the normalized path>.wmo" for every other path. The
+// result does not depend on archive or listfile order. Callers apply their
+// usual fixnamen()/fixname2() to the returned name.
+void ScanWmoNameCollisions();
+std::string GetWmoLocalName(std::string const& mpqPath);
+
 /* @param origPath = original path of the model, cleaned with fixnamen and fixname2
  * @param fixedName = will store the translated name (if changed)
  * @param failedPaths = Set to collect errors

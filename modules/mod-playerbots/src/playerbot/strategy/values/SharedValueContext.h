@@ -23,11 +23,18 @@ namespace ai
             creators["item drop list"] = [](PlayerbotAI* ai) { return new ItemDropListValue(ai); };
             creators["entry loot list"] = [](PlayerbotAI* ai) { return new EntryLootListValue(ai); };
             creators["loot chance"] = [](PlayerbotAI* ai) { return new LootChanceValue(ai); };
+            // TEMPLATE_RANGE_C1_20261025: templates above the legacy RNDBOT range (organic TESTBOTs only).
+            creators["drop map extension"] = [](PlayerbotAI* ai) { return new DropMapExtensionValue(ai); };
+            creators["item drop list full"] = [](PlayerbotAI* ai) { return new ItemDropListFullValue(ai); };
+            creators["entry loot list full"] = [](PlayerbotAI* ai) { return new EntryLootListFullValue(ai); };
 
             creators["vendor map"] = [](PlayerbotAI* ai) { return new VendorMapValue(ai); };
             creators["item vendor list"] = [](PlayerbotAI* ai) { return new ItemVendorListValue(ai); };
+            creators["vendor map extension"] = [](PlayerbotAI* ai) { return new VendorMapExtensionValue(ai); }; // TEMPLATE_RANGE_C1_20261025
+            creators["item vendor list full"] = [](PlayerbotAI* ai) { return new ItemVendorListFullValue(ai); };
 
             creators["entry quest relation"] = [](PlayerbotAI* ai) { return new EntryQuestRelationMapValue(ai); };
+            creators["entry quest relation full"] = [](PlayerbotAI* ai) { return new EntryQuestRelationMapValue(ai, true); }; // TEMPLATE_RANGE_C1_20261025
 
             creators["quest guidp map"] = [](PlayerbotAI* ai) { return new QuestGuidpMapValue(ai); };
             creators["quest givers"] = [](PlayerbotAI* ai) { return new QuestGiversValue(ai); };
@@ -37,6 +44,7 @@ namespace ai
           
 
             creators["entry travel purpose"] = [](PlayerbotAI* ai) { return new EntryTravelPurposeMapValue(ai); };
+            creators["entry travel purpose extension"] = [](PlayerbotAI* ai) { return new EntryTravelPurposeMapValue(ai, "entry travel purpose extension", true); }; // TEMPLATE_RANGE_C1_20261025
             creators["entry guidps"] = [](PlayerbotAI* ai) { return new EntryGuidpsValue(ai); };
 
             creators["full mount list"] = [](PlayerbotAI* ai) { return new FullMountListValue(ai); };

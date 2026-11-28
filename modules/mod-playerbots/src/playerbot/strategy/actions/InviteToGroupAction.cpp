@@ -20,6 +20,11 @@ namespace ai
 
         if (Group* group = inviter->GetGroup())
         {
+            PlayerbotAI* inviterAi = GetBotAI(inviter);
+            if (inviterAi && !inviterAi->IsRealPlayer() && inviter->GetLevel() < 60 &&
+                (group->IsRaidGroup() || group->GetMembersCount() >= MAX_GROUP_SIZE))
+                return false;
+
             if(GetBotAI(player) && !GetBotAI(player)->IsRealPlayer())
                 if (!group->IsRaidGroup() && group->GetMembersCount() > 4)
                     group->ConvertToRaid();
@@ -53,7 +58,7 @@ namespace ai
                 if(group->IsRaidGroup())
                     return false;
 
-                if(event.getSource() == "create group")
+                if(event.getSource() == "create group" && (IsRealPlayer(master) || master->GetLevel() >= 60))
                     group->ConvertToRaid();
                 else 
                     return false;
@@ -204,13 +209,20 @@ namespace ai
         if (!ai->IsSafe(requester))
             return false;
 
-        if (requester->GetLevel() == DEFAULT_MAX_LEVEL && bot->GetLevel() != DEFAULT_MAX_LEVEL)
+        Group* const requestedGroup = requester->GetGroup();
+        std::string const requestedSize = event.getParam();
+        bool const playerLedRaid = IsRealPlayer(requester) &&
+            (!requestedGroup || requestedGroup->IsLeader(requester->GetObjectGuid())) &&
+            ((requestedGroup && requestedGroup->IsRaidGroup()) || requestedSize == "40" ||
+                requestedSize == "25" || requestedSize == "20" || requestedSize == "10");
+
+        if (!playerLedRaid && requester->GetLevel() == DEFAULT_MAX_LEVEL && bot->GetLevel() != DEFAULT_MAX_LEVEL)
             return false;
 
-        if (requester->GetLevel() > bot->GetLevel() + 4 || bot->GetLevel() > requester->GetLevel() + 4)
+        if (!playerLedRaid && (requester->GetLevel() > bot->GetLevel() + 4 || bot->GetLevel() > requester->GetLevel() + 4))
             return false;
 
-        std::string param = event.getParam();
+        std::string param = requestedSize;
 
         if (!param.empty() && param != "40" && param != "25" && param != "20" && param != "10" && param != "5")
         {
@@ -219,6 +231,10 @@ namespace ai
         }
 
         Group* group = requester->GetGroup();
+
+        if (!IsRealPlayer(requester) && requester->GetLevel() < 60 &&
+            ((group && group->IsRaidGroup()) || (!param.empty() && std::stoi(param) > MAX_GROUP_SIZE)))
+            return false;
 
         std::unordered_map<uint8, std::unordered_map<BotRoles, uint32>> allowedClassNr = AllowedClassRoleNr(5);
 
@@ -406,6 +422,9 @@ namespace ai
 
         if (group)
         {
+            if (group->IsRaidGroup() && !ai->IsRealPlayer() && bot->GetLevel() < 60)
+                return false;
+
             if (group->IsRaidGroup() && group->IsFull())
                 return false;
 
@@ -424,26 +443,28 @@ namespace ai
         return true;
     }
 
-    std::vector<Player*> InviteGuildToGroupAction::getGuildMembers()
+    std::vector<ObjectGuid> InviteGuildToGroupAction::getGuildMembers()
     {
-        Guild* guild = sGuildMgr.GetGuildById(bot->GetGuildId());
-
-        FindGuildMembers worker;
-        guild->BroadcastWorker(worker);
-
-        return worker.GetResult();
+        std::vector<ObjectGuid> memberGuids;
+        sGuildMgr.GetGuildMemberGuidsSnapshot(
+            bot->GetGuildId(), memberGuids);
+        return memberGuids;
     }
 
     bool InviteGuildToGroupAction::Execute(Event& event)
     {
-        Guild* guild = sGuildMgr.GetGuildById(bot->GetGuildId());
-
-        for (auto& member : getGuildMembers())
+        for (ObjectGuid const& memberGuid : getGuildMembers())
         {
-            Player* player = member;
+            HashMapHolder<Player>::ReadGuard playerGuard(
+                HashMapHolder<Player>::GetLock());
 
-            if (!player)
+            auto& players = HashMapHolder<Player>::GetContainer();
+            auto playerItr = players.find(memberGuid);
+
+            if (playerItr == players.end() || !playerItr->second)
                 continue;
+
+            Player* player = playerItr->second;
 
             if (player == bot)
                 continue;
@@ -501,15 +522,23 @@ namespace ai
                 group->ConvertToRaid();
             }
 
-            if (sPlayerbotAIConfig.inviteChat && (sRandomPlayerbotMgr.IsFreeBot(bot) || !ai->HasActivePlayerMaster()))
+            if (sPlayerbotAIConfig.inviteChat &&
+                (sRandomPlayerbotMgr.IsFreeBot(bot) ||
+                 !ai->HasActivePlayerMaster()))
             {
-                BroadcastHelper::BroadcastGuildGroupOrRaidInvite(
-                    ai,
-                    bot,
-                    player,
-                    group,
-                    guild
-                );
+                // Keep the remaining raw Guild* window as narrow as possible.
+                // BroadcastHelper itself is the next guild-lifetime audit.
+                if (Guild* guild =
+                        sGuildMgr.GetGuildById(bot->GetGuildId()))
+                {
+                    BroadcastHelper::BroadcastGuildGroupOrRaidInvite(
+                        ai,
+                        bot,
+                        player,
+                        group,
+                        guild
+                    );
+                }
             }
 
             return Invite(bot, player);

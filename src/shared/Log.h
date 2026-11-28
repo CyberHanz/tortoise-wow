@@ -120,6 +120,8 @@ enum LogFile
 #ifdef ENABLE_ELUNA
     LOG_ELUNA,
 #endif
+    LOG_BOT_DIAG,       // temporary playerbot diagnostics, file only (BotDiagLogFile)
+    LOG_GO_LOOT_LOCK_DIAG, // GO_LOOT_LOCK_DIAG_20261115
     LOG_MAX_FILES
 };
 
@@ -284,7 +286,8 @@ class Log : public MaNGOS::Singleton<Log, MaNGOS::ClassLevelLockable<Log, std::m
         std::list<uint32> m_smartlogExtraGuids;
 
     private:
-        FILE* openLogFile(char const* configFileName,char const* configTimeStampFlag, char const* mode);
+        FILE* openLogFile(char const* configFileName, char const* configTimeStampFlag, char const* mode,
+            char const* defaultName = "");
         FILE* openGmlogPerAccount(uint32 account);
 
         FILE* logfile;

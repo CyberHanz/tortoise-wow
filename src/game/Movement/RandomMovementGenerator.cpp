@@ -84,6 +84,8 @@ void RandomMovementGenerator::_setRandomLocation(Creature &creature)
 
 void RandomMovementGenerator::Initialize(Creature &creature)
 {
+    InvalidatePauseTime();
+    creature.ClearSplineArrivalIdle();
     if (!creature.IsAlive())
         return;
 
@@ -98,12 +100,15 @@ void RandomMovementGenerator::Reset(Creature &creature)
 
 void RandomMovementGenerator::Interrupt(Creature &creature)
 {
+    InvalidatePauseTime();
+    creature.ClearSplineArrivalIdle();
     creature.ClearUnitState(UNIT_STAT_ROAMING | UNIT_STAT_ROAMING_MOVE);
     creature.SetWalk(!creature.HasUnitState(UNIT_STAT_RUNNING), false);
 }
 
 void RandomMovementGenerator::Finalize(Creature &creature)
 {
+    creature.ClearSplineArrivalIdle();
     creature.ClearUnitState(UNIT_STAT_ROAMING | UNIT_STAT_ROAMING_MOVE);
     creature.SetWalk(!creature.HasUnitState(UNIT_STAT_RUNNING), false);
 }
@@ -117,6 +122,11 @@ bool RandomMovementGenerator::Update(Creature &creature, const uint32 &diff)
         else
             i_expireTime -= diff;
     }
+
+    // Resets and explicit pauses retain native per-tick accounting on their
+    // first update; true elapsed before that mutation belongs to the old state.
+    bool const pauseTimeChanged = i_pauseTimeChanged;
+    i_pauseTimeChanged = false;
 
     // Most random movers spend their time either following an active spline or
     // waiting for the next wander timer.  Scheduling the asynchronous half on
@@ -142,7 +152,11 @@ bool RandomMovementGenerator::Update(Creature &creature, const uint32 &diff)
 
     if (creature.movespline->Finalized())
     {
-        i_nextMoveTime.Update(diff);
+        int32 const arrivalIdle = creature.GetSplineArrivalIdleMs();
+        uint32 const credit = pauseTimeChanged || !creature.HasMotionRealDiff() ? diff :
+            arrivalIdle >= 0 ? uint32(arrivalIdle) : creature.GetMotionRealDiff();
+        int32 const remaining = std::max<int32>(i_nextMoveTime.GetExpiry(), 0);
+        i_nextMoveTime.Update(int32(std::min<uint32>(credit, uint32(remaining))));
         if (i_nextMoveTime.Passed())
             creature.GetMotionMaster()->SetNeedAsyncUpdate();
     }

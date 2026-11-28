@@ -1,6 +1,7 @@
 #pragma once
 #include "playerbot/strategy/Value.h"
 #include "playerbot/strategy/NamedObjectContext.h"
+#include "playerbot/GearPipeline.h"
 
 namespace ai
 {
@@ -63,7 +64,8 @@ namespace ai
         ITEM_USAGE_VENDOR = 12,
         ITEM_USAGE_AMMO = 13,
         ITEM_USAGE_FORCE_NEED = 14,
-        ITEM_USAGE_FORCE_GREED = 15
+        ITEM_USAGE_FORCE_GREED = 15,
+        ITEM_USAGE_FUTURE = 16 // Armor or weapon kept until it can be worn. Not force-keep.
     };
 
     enum class ForceItemUsage : uint8
@@ -76,6 +78,18 @@ namespace ai
         FORCE_USAGE_BAG = 5     //Keep in bags, never equip.
     };
 
+    // Read-only result. Pointers belong to the bot's owner thread and must be
+    // re-evaluated before execution; this is never persisted or shared.
+    struct GearEquipPlan
+    {
+        ItemUsage usage = ItemUsage::ITEM_USAGE_NONE;
+        uint8 slot = NULL_SLOT;
+        Item* partner = nullptr; // other hand when a paired replacement wins
+        uint8 priority = 0; // existing mandatory quest / explicit force policy
+        gear_pipeline::Score before;
+        gear_pipeline::Score after;
+    };
+
     class ItemUsageValue : public CalculatedValue<ItemUsage>, public Qualified
     {
     public:
@@ -83,6 +97,12 @@ namespace ai
         virtual ItemUsage Calculate() override;
 
         static ItemUsage QueryItemUsageForEquip(ItemQualifier& itemQualifier, Player* bot);
+        // Physical candidates retain their suffix, enchant, binding and creator.
+        // handItems is the event-driven equip pass's existing inventory snapshot.
+        static GearEquipPlan GetEquipPlan(ItemQualifier& qualifier, Player* bot, Item* item = nullptr,
+            std::list<Item*> const* handItems = nullptr);
+        static bool IsProtectedGear(Player* bot, Item* item);
+        static void GearInventoryChanged(PlayerbotAI* ai);
         static uint32 GetSmallestBagSize(Player* bot);
         static std::string ReasonForNeed(ItemUsage usage, ItemQualifier qualifier = ItemQualifier(), uint32 count = 1, Player* bot = nullptr);
         static uint32 GetAhDepositCost(ItemPrototype const* proto, uint32 count = 1);
@@ -90,6 +110,22 @@ namespace ai
         static Item* CurrentItemInSlot(ItemPrototype const* proto, Player* bot);
         static uint32 ItemCreatedFrom(uint32 wantItemId);
         static bool IsNeededForQuest(Player* player, uint32 itemId, bool ignoreInventory = false);
+        // QUEST_ITEM_PROTECT_20261024: true while any quest in the log that is INCOMPLETE, or
+        // COMPLETE and not yet rewarded, still needs this item (required, made-from, source or
+        // provided item). Automatic sell, destroy and disenchant must leave such items alone.
+        static bool IsQuestItemReserved(Player* player, uint32 itemId);
+        // QUEST_ITEM_PROTECT_20261102: bots without a real master must not consume (eat, drink,
+        // buff, use) an item an open quest objective or open auto-complete chain step needs
+        // while they hold no more than the required count.
+        static bool IsQuestItemProtectedFromUse(Player* player, uint32 itemId);
+        // Drops the in-memory future-gear selection. The next decision rebuilds it from the bags.
+        static void ClearFutureGearCache(uint32 botGuid);
+        // Marks the selection stale without walking the bags. Used when the inventory or level changes.
+        static void InvalidateFutureGearCache(uint32 botGuid);
+        // True only for the one future-gear GUID chosen for an equipment slot.
+        static bool IsFutureGearKeeper(PlayerbotAI* ai, Item* item);
+        // False when every slot this item can fill already has an equal or better future piece.
+        static bool FutureGearWantsAnother(PlayerbotAI* ai, uint32 itemId);
     private:        
         bool IsItemNeededForSkill(ItemPrototype const* proto);
         bool IsItemUsefulForSkill(ItemPrototype const* proto);

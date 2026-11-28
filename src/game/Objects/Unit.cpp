@@ -53,6 +53,7 @@
 #include "DBCStores.h"
 #include "VMapFactory.h"
 #include "MovementGenerator.h"
+#include "RandomMovementGenerator.h"
 #include "Transport.h"
 #include "ZoneScript.h"
 #include "Nostalrius.h"
@@ -61,6 +62,7 @@
 #include "MoveSplineInit.h"
 #include "MoveSpline.h"
 #include "packet_builder.h"
+#include "UpdateData.h"
 #include "Chat.h"
 #include "Anticheat.h"
 #include "Anticheat/Movement/Movement.hpp"
@@ -254,11 +256,38 @@ Unit::~Unit()
     --PerfStats::g_totalUnits;
 }
 
+void Unit::BeginMotionUpdate(uint32 update_diff, uint32 logicalDiff)
+{
+    // Events/spells may remove a block during this update. In that case keep
+    // the old per-tick credit rather than counting the entire blocked gap.
+    bool const blocked = HasUnitState(UNIT_STAT_CAN_NOT_MOVE | UNIT_STAT_DISTRACTED) ||
+        IsNoMovementSpellCasted();
+    m_motionRealDiff = blocked ? logicalDiff : update_diff;
+    m_splineArrivalIdleMs = -1;
+    m_hasMotionRealDiff = true;
+}
+
+void Unit::EndMotionUpdate()
+{
+    m_hasMotionRealDiff = false;
+    m_motionRealDiff = 0;
+    m_splineArrivalIdleMs = -1;
+}
+
+void Unit::InvalidateMotionTime()
+{
+    m_motionRealDiff = 0;
+    m_splineArrivalIdleMs = -1;
+    if (IsCreature() && GetMotionMaster()->GetCurrentMovementGeneratorType() == RANDOM_MOTION_TYPE)
+        static_cast<RandomMovementGenerator*>(GetMotionMaster()->top())->InvalidatePauseTime();
+}
+
 void Unit::Update(uint32 update_diff, uint32 p_time)
 {
     if (!IsInWorld())
         return;
 
+    BeginMotionUpdate(update_diff, p_time);
     TurtleDiagnostics::CreatureProbe::Stage(this, TurtleDiagnostics::UnitHooks);
     ScriptRegistry<UnitScript>::ForEachEnabledHook(UNITHOOK_ON_UNIT_UPDATE, [&](UnitScript* script)
     {
@@ -383,9 +412,11 @@ void Unit::Update(uint32 update_diff, uint32 p_time)
     TurtleDiagnostics::CreatureProbe::Stage(this, TurtleDiagnostics::UnitMovementChecks);
     CheckPendingMovementChanges();
     TurtleDiagnostics::CreatureProbe::Stage(this, TurtleDiagnostics::UnitSpline);
-    UpdateSplineMovement(p_time);
+    m_splineArrivalIdleMs = -1;
+    UpdateSplineMovement();
     TurtleDiagnostics::CreatureProbe::Stage(this, TurtleDiagnostics::UnitMotion);
     GetMotionMaster()->UpdateMotion(p_time);
+    EndMotionUpdate();
     TurtleDiagnostics::CreatureProbe::Stage(this, TurtleDiagnostics::UnitDeferredMotion);
     if (GetMotionMaster()->NeedsAsyncUpdate() && IsInWorld())
     {
@@ -9813,6 +9844,7 @@ void Unit::StopMoving(bool force)
     if (!force && movespline->IsUninterruptible())
         return;
 
+    InvalidateMotionTime();
     if (!IsMovedByPlayer() || !IsInWorld() || force)
     {
         ClearUnitState(UNIT_STAT_MOVING);
@@ -11588,22 +11620,75 @@ Aura* Unit::GetMostImportantAuraAfter(Aura const* like, Aura const* except) cons
     return currMostImportant;
 }
 
-void Unit::UpdateSplineMovement(uint32 t_diff)
+void Unit::BuildSplineMovementUpdate(UpdateData* data) const
+{
+    if (!movespline->Initialized() || movespline->Finalized())
+        return;
+
+    Movement::MoveSplineFlag const flags = movespline->GetFlags();
+    // A linear suffix preserves the original route and remaining timestamps.
+    // Smooth tangents, cyclic phase and an in-flight fall cannot be restarted
+    // exactly by Classic's ordinary monster-move packet; retain their native path.
+    if (flags.isSmooth() || flags.cyclic || flags.falling)
+        return;
+
+    Transport* transport = GetTransport();
+    uint32 const splineTransport = movespline->GetTransportGuid();
+    if (splineTransport && (!transport || transport->GetGUIDLow() != splineTransport))
+        return;
+
+    WorldPacket movement(splineTransport ? SMSG_MONSTER_MOVE_TRANSPORT : SMSG_MONSTER_MOVE, 64);
+    movement << GetPackGUID();
+    if (splineTransport)
+        movement << transport->GetPackGUID();
+    // Visibility can precede the creature's next scheduled update. Advance a
+    // private snapshot to the send time, including a stop if it has arrived.
+    // Neither its clock nor its continuation index may mutate the shared spline.
+    Movement::MoveSpline snapshot(*movespline);
+    snapshot.UpdateFromTime(WorldTimer::getMSTime(), IsCreature() ? sWorld.GetTimeRate() : 1.f);
+    Movement::PacketBuilder::WriteMonsterMove(snapshot, movement);
+
+    float const runSpeed = GetSpeed(MOVE_RUN);
+    float const velocity = movespline->GetVelocity();
+    bool const raiseSpeed = !snapshot.Finalized() && velocity > 4.f * runSpeed;
+    auto addRunSpeed = [this, data](float speed)
+    {
+        WorldPacket packet(SMSG_SPLINE_SET_RUN_SPEED, 13);
+        packet << GetPackGUID() << speed;
+        data->AddPostCreatePacket(std::move(packet));
+    };
+    // Preserve the same Classic speed-limit handling used by spline Launch.
+    if (raiseSpeed)
+        addRunSpeed(velocity);
+    data->AddPostCreatePacket(std::move(movement));
+    if (raiseSpeed)
+        addRunSpeed(runSpeed);
+}
+
+void Unit::UpdateSplineMovement()
 {
     if (movespline->Finalized())
         return;
 
-    movespline->updateState(t_diff);
+    int32 const arrivalIdle = movespline->UpdateFromTime(WorldTimer::getMSTime(), IsCreature() ? sWorld.GetTimeRate() : 1.f);
     bool arrived = movespline->Finalized();
 
-    if (arrived)
-        DisableSpline();
-    else if (!movespline->isCyclic() && movespline->getLastPointSent() >= 0 && movespline->getLastPointSent() < (movespline->currentPathIdx() + 3))
+    if (!movespline->isCyclic() && movespline->getLastPointSent() >= 0 &&
+        movespline->getLastPointSent() < (movespline->currentPathIdx() + 3))
     {
-        WorldPacket data(SMSG_MONSTER_MOVE, 64);
+        Transport* transport = GetTransport();
+        WorldPacket data(transport ? SMSG_MONSTER_MOVE_TRANSPORT : SMSG_MONSTER_MOVE, 64);
         data << GetPackGUID();
-        movespline->setLastPointSent(Movement::PacketBuilder::WriteMonsterMove(*movespline, data, movespline->getLastPointSent() + 1));
+        if (transport)
+            data << transport->GetPackGUID();
+        movespline->setLastPointSent(Movement::PacketBuilder::WriteMonsterMove(*movespline, data));
         SendMovementMessageToSet(std::move(data), true);
+    }
+    if (arrived)
+    {
+        DisableSpline();
+        if (arrivalIdle >= 0)
+            m_splineArrivalIdleMs = int32(std::min<uint32>(uint32(arrivalIdle), m_motionRealDiff));
     }
 
     Movement::Location loc = movespline->ComputePosition();
@@ -11659,6 +11744,11 @@ void Unit::SetWalk(bool enable, bool asDefault)
 
 void Unit::DisableSpline()
 {
+    if (!movespline->Finalized())
+        InvalidateMotionTime();
+    else
+        ClearSplineArrivalIdle();
+
     if (Player* me = ToPlayer())
         me->SetFallInformation(0);
 

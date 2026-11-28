@@ -4,6 +4,7 @@
 
 #include "playerbot/ServerFacade.h"
 #include "AI/ScriptDevAI/ScriptDevAIMgr.h"
+#include "playerbot/strategy/values/QuestValues.h" // QUEST_SCRIPT_ITEM_SOURCE_20261108
 
 
 using namespace ai;
@@ -35,8 +36,12 @@ bool GossipHelloAction::Execute(Event& event)
 		return false;
 	}
 
+	// QUEST_SCRIPT_ITEM_SOURCE_20261108: without a database gossip menu only a
+	// configured script item source whose item the bot needs (QuestScriptItemSource.h).
 	GossipMenuItemsMapBounds pMenuItemBounds = sObjectMgr.GetGossipMenuItemsMapBounds(pCreature->GetCreatureInfo()->GossipMenuId);
-	if (pMenuItemBounds.first == pMenuItemBounds.second)
+	bool const dbMenu = pMenuItemBounds.first != pMenuItemBounds.second;
+	quest_script_item::Source const* scriptSource = NeededScriptItemSource(bot, pCreature->GetEntry());
+	if (!quest_script_item::ScriptGossipAllowed(dbMenu, sPlayerbotAIConfig.QuestScriptItemSourceFor(pCreature->GetEntry()) != nullptr, scriptSource != nullptr))
 		return false;
 
     std::string text = event.getParam();
@@ -53,7 +58,19 @@ bool GossipHelloAction::Execute(Event& event)
             }
         }
 
-        ProcessGossip(requester, guid, -1);
+        // QUEST_SCRIPT_ITEM_SOURCE_20261108: at a script item source the
+        // configured (or only) option, never a random one; none -> nothing.
+        if (scriptSource)
+        {
+            if (!bot->GetPlayerMenu())
+                return false;
+            int const option = quest_script_item::OptionToSelect(scriptSource->option, bot->GetPlayerMenu()->GetGossipMenu().MenuItemCount());
+            if (option < 0)
+                return false;
+            ProcessGossip(requester, guid, option, false);
+        }
+        else
+            ProcessGossip(requester, guid, -1);
     }
 	else if (text.empty())
 	{
@@ -127,11 +144,11 @@ void GossipHelloAction::TellGossipMenus(Player* requester)
     }
 }
 
-bool GossipHelloAction::ProcessGossip(Player* requester, ObjectGuid creatureGuid, int menuToSelect)
+bool GossipHelloAction::ProcessGossip(Player* requester, ObjectGuid creatureGuid, int menuToSelect, bool feedback)
 {
     GossipMenu& menu = bot->GetPlayerMenu()->GetGossipMenu();
 
-    bool noFeedback = (menuToSelect == -1);
+    bool noFeedback = (menuToSelect == -1) || !feedback; // QUEST_SCRIPT_ITEM_SOURCE_20261108: silent scripted pick
 
     int actualMenuToSelect = menuToSelect;
 

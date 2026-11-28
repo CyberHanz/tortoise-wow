@@ -1,4 +1,7 @@
 #pragma once
+#include "BgAiMeasure.h" // AI_BATCH_PROFILE_20261105
+#include "playerbot/AiEngineCostDiag.h" // AI_ENGINE_COST_DIAG_20261108
+#include "playerbot/AiValueMemo.h" // AI_ENGINE_VALUE_MEMO_20261108
 #include "Action.h"
 #include "Event.h"
 #include "playerbot/PlayerbotAIAware.h"
@@ -61,22 +64,37 @@ namespace ai
             time_t now = time(0);
             if (!lastCheckTime || (checkInterval < 2 && (now - lastCheckTime > 0.1)) || now - lastCheckTime >= checkInterval / 2)
             {
+                // AI_ENGINE_VALUE_MEMO_20261108: an opted-in pure value already
+                // calculated in this decision window returns that result (see AiValueMemo.h).
+                if (lastCheckTime && checkInterval < 2 && ai::value_memo::Hit(this))
+                {
+                    lastCheckTime = now;
+                    return value;
+                }
                 lastCheckTime = now;
 
-                auto pmo = sPerformanceMonitor.start(PERF_MON_VALUE, AiNamedObject::getName(), this->ai);
+                // AI_ENGINE_BOOKKEEPING_20261108: the name is copied only for an active monitor/profiler.
+                auto pmo = sPerformanceMonitor.startLazy(PERF_MON_VALUE, [this] { return AiNamedObject::getName(); }, this->ai);
+                BgAi::ValueScope bgValue(BgAi::Current() ? AiNamedObject::getName() : std::string()); // AI_BATCH_PROFILE_20261105
+                ai::engine_cost_diag::ValueCalc<CalculatedValue<T>> diagValue(this); // AI_ENGINE_COST_DIAG_20261108
                 value = Calculate();
+                if (checkInterval < 2 && ai::value_memo::Active() && MemoizeWithinExecution()) // AI_ENGINE_VALUE_MEMO_20261108
+                    ai::value_memo::Mark(this);
             }
             return value;
         }
+        // AI_ENGINE_VALUE_MEMO_20261108: true only for values audited as a pure
+        // function of game state (no random, no side effects, no Set of others).
+        virtual bool MemoizeWithinExecution() { return false; }
         virtual T LazyGet() override
         {
             if (!lastCheckTime)
                 return Get();
             return value;
         }
-        virtual void Set(T value) override { this->value = value; }
+        virtual void Set(T value) override { this->value = value; ai::value_memo::Forget(this); } // AI_ENGINE_VALUE_MEMO_20261108
         virtual void Update() { }
-        virtual void Reset() override { lastCheckTime = 0; }
+        virtual void Reset() override { lastCheckTime = 0; ai::value_memo::Forget(this); } // AI_ENGINE_VALUE_MEMO_20261108
         virtual bool Expired() override { return Expired(checkInterval / 2); }
         virtual bool Expired(uint32 interval) override { return time(0) - lastCheckTime >= interval; }
     protected:
@@ -100,8 +118,9 @@ namespace ai
             {
                 this->lastCheckTime = now;
 
-                auto pmo = sPerformanceMonitor.start(PERF_MON_VALUE, AiNamedObject::getName(), this->ai);
-                this->value = this->Calculate();
+                auto pmo = sPerformanceMonitor.startLazy(PERF_MON_VALUE, [this] { return AiNamedObject::getName(); }, this->ai); // AI_ENGINE_BOOKKEEPING_20261108
+                { BgAi::ValueScope bgValue(BgAi::Current() ? AiNamedObject::getName() : std::string()); // AI_BATCH_PROFILE_20261105
+                  this->value = this->Calculate(); }
             }
             return this->value;
         }

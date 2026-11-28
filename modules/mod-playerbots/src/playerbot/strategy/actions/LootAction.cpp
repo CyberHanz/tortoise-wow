@@ -1,6 +1,7 @@
 
 #include "playerbot/playerbot.h"
 #include "LootAction.h"
+#include "GoLootLockDiag.h"
 
 #include "playerbot/LootObjectStack.h"
 #include "playerbot/PlayerbotAIConfig.h"
@@ -9,7 +10,12 @@
 #include "playerbot/strategy/values/LootStrategyValue.h"
 #include "playerbot/strategy/values/ItemUsageValue.h"
 #include "playerbot/ServerFacade.h"
+#include "playerbot/QuestGatherDiag.h"
 #include "playerbot/strategy/values/SharedValueContext.h"
+#include "playerbot/TemplateRangeGate.h" // TEMPLATE_RANGE_C1_20261025
+#include "playerbot/LootSourceDiag.h" // LOOT_SOURCE_DIAG_20261108
+#include <algorithm>
+#include <cstdio> // LOOT_SOURCE_DIAG_20261108: snprintf
 
 
 using namespace ai;
@@ -20,6 +26,7 @@ bool LootAction::Execute(Event& event)
         return false;
 
     LootObject prevLoot = AI_VALUE(LootObject, "loot target");
+    uint32 const previousLootVersion = bot->GetLootContextVersion();
 
     LootObject lootObject;
     Player* master = ai->GetMaster();
@@ -33,7 +40,10 @@ bool LootAction::Execute(Event& event)
             {
                 float safeRange = sPlayerbotAIConfig.followDistance + bot->GetMaxLootDistance(c);
                 if (sServerFacade.GetDistance2d(master, c) > safeRange)
+                {
+                    loot_source_diag::LogSelect(bot, candidate.guid, "skipped_master_range"); // LOOT_SOURCE_DIAG_20261108
                     continue;
+                }
             }
         }
         lootObject = candidate;
@@ -44,14 +54,15 @@ bool LootAction::Execute(Event& event)
         return false;
 
     bool released = false;
-    if (!prevLoot.IsEmpty() && prevLoot.guid != lootObject.guid)
+    if (!prevLoot.IsEmpty() && prevLoot.guid != lootObject.guid &&
+        bot->GetLootGuid() == prevLoot.guid && bot->GetLootContextVersion() == previousLootVersion &&
+        !ai->IsRealPlayer())
     {
-        WorldPacket packet(CMSG_LOOT_RELEASE, 8);
-        packet << prevLoot.guid;
-        bot->GetSession()->HandleLootReleaseOpcode(packet);
+        bot->GetSession()->DoLootRelease(prevLoot.guid);
         released = true;
     }
 
+    loot_source_diag::LogSelect(bot, lootObject.guid, "selected"); // LOOT_SOURCE_DIAG_20261108
     sLog.outDebug("[BOT LOOT] %s: select target=%lu (prev=%lu released=%d)",
         bot->GetName(), lootObject.guid.GetRawValue(), prevLoot.guid.GetRawValue(), released ? 1 : 0);
 
@@ -96,22 +107,75 @@ bool OpenLootAction::isUseful()
     return AI_VALUE(bool, "can loot");
 }
 
+// LOOT_PENDING_LIFECYCLE_20261002
+// DoLoot() used to return true as soon as CMSG_LOOT was sent or a gather cast
+// had *started*, and Execute() removed the guid on every true. A cast that
+// failed or was interrupted afterwards (the orange-skill roll is only made at
+// cast completion in this core) left nothing to retry. The guid now stays in
+// "available loot" while the attempt is pending and is removed only by a
+// completed loot (StoreLootAction) or an explicit drop.
 bool OpenLootAction::Execute(Event& event)
 {
+    LootObjectStack* lootStack = AI_VALUE(LootObjectStack*, "available loot");
+
+    // One attempt in flight at a time. The stack already offers nothing while
+    // an attempt is pending, but "loot target" can also be set directly (the
+    // "use" command on a chest). Do not send or cast anything until the
+    // current attempt is resolved; the target is kept and tried afterwards.
+    if (lootStack->IsPendingActive())
+        return false;
+
     LootObject lootObject = AI_VALUE(LootObject, "loot target");
-    bool result = DoLoot(lootObject);
-    if (result)
+    uint32 pendingSpellId = 0;
+    LootOpenResult result = DoLoot(lootObject, pendingSpellId);
+    if (result == LootOpenResult::Pending || result == LootOpenResult::StartedNoResponse)
+        GoLootLockDiag::Write("bot_open_started", lootObject.guid, bot->GetObjectGuid(), bot->GetLootContextVersion(),
+            "spell=%u awaits_response=%u", pendingSpellId, unsigned(result == LootOpenResult::Pending));
+
+    // LOOT_SOURCE_DIAG_20261108: log only (source corpses, throttled).
+    loot_source_diag::LogOpen(bot, lootObject.guid,
+        result == LootOpenResult::NotStarted ? "not_started" :
+        result == LootOpenResult::Pending ? "pending_loot_sent" :
+        result == LootOpenResult::Drop ? "drop" :
+        result == LootOpenResult::StartedNoResponse ? "started_no_response" : "other");
+
+    if (result == LootOpenResult::NotStarted)
+        return false;
+
+    // GO_DRY_VISIT_G1_20261024: a gameobject open / use was really started
+    // (cast or loot request sent, goober used). Its credit can come a cast
+    // later, so the travel WORK ending now is no dry visit. O(1); no-op
+    // unless it is an organic bot's own quest gameobject work.
+    if ((result == LootOpenResult::Pending || result == LootOpenResult::StartedNoResponse) && lootObject.guid.IsGameObject())
+        if (TravelTarget* travelTarget = AI_VALUE(TravelTarget*, "travel target"))
+            travelTarget->NoteQuestGoInteraction();
+
+    if (result == LootOpenResult::Pending)
     {
-        AI_VALUE(LootObjectStack*, "available loot")->Remove(lootObject.guid);
-        context->GetValue<LootObject>("loot target")->Set(LootObject());
+        // Keep the guid in the stack; the stack offers no loot until the
+        // attempt and its grace period are over. Clearing "loot target" stops
+        // "can loot" / "open loot" from firing again meanwhile.
+        if (lootStack->SetPending(lootObject.guid, pendingSpellId))
+        {
+            context->GetValue<LootObject>("loot target")->Set(LootObject());
+            return true;
+        }
+
+        // Out of attempts: fall through and drop it.
     }
-    return result;
+
+    // Drop, StartedNoResponse, or Pending that ran out of attempts.
+    lootStack->Remove(lootObject.guid);
+    context->GetValue<LootObject>("loot target")->Set(LootObject());
+    return true;
 }
 
-bool OpenLootAction::DoLoot(LootObject& lootObject)
+LootOpenResult OpenLootAction::DoLoot(LootObject& lootObject, uint32& pendingSpellId)
 {
+    pendingSpellId = 0;
+
     if (lootObject.IsEmpty())
-        return false;
+        return LootOpenResult::NotStarted;
 
     sLog.outDebug("[BOT LOOT] %s: DoLoot target=%lu", bot->GetName(), lootObject.guid.GetRawValue());
 
@@ -125,7 +189,7 @@ bool OpenLootAction::DoLoot(LootObject& lootObject)
     // the bot is truly standing on the corpse, then it loots.
     if (creature && !creature->IsWithinDistInMap(bot, bot->GetMaxLootDistance(creature), true, SizeFactor::None))
     {
-        return false;
+        return LootOpenResult::NotStarted;
     }
 
     // Re-confirm the creature is still a fresh, lootable corpse before sending CMSG_LOOT.
@@ -135,9 +199,9 @@ bool OpenLootAction::DoLoot(LootObject& lootObject)
     // bot kneel/abort on a non-corpse. Same predicate LootObjectStack::Refresh uses.
     if (creature && sServerFacade.GetDeathState(creature) != CORPSE)
     {
-        AI_VALUE(LootObjectStack*, "available loot")->Remove(lootObject.guid);
-        RESET_AI_VALUE(LootObject, "loot target");
-        return false;
+        // No longer a corpse: this guid cannot be looted any more. Execute()
+        // removes it from "available loot" and clears "loot target".
+        return LootOpenResult::Drop;
     }
 
     // Send CMSG_LOOT whenever the corpse is still lootable, regardless of the
@@ -155,7 +219,7 @@ bool OpenLootAction::DoLoot(LootObject& lootObject)
     {
         if (!lootObject.IsLootPossible(bot)) //Clear loot if bot can't loot it.
         {
-            return true;
+            return LootOpenResult::Drop;
         }
 
         sLog.outDebug("[BOT LOOT] %s: loot ctx guid=%lu alive=%d tapped=%d dist2d=%.1f maxLoot=%.1f",
@@ -176,7 +240,10 @@ bool OpenLootAction::DoLoot(LootObject& lootObject)
             bot->GetSession()->SendPacket(data);
         }
 
-        return true;
+        // The answer (SMSG_LOOT_RESPONSE, loot or error) is handled by
+        // StoreLootAction, which removes the guid. If none arrives, the
+        // attempt is released after the grace period and may be retried.
+        return LootOpenResult::Pending;
     }
 
     if (creature)
@@ -191,42 +258,45 @@ bool OpenLootAction::DoLoot(LootObject& lootObject)
         // and let LootObjectStack::Refresh() qualify it again properly.
         if (uint32(lootObject.skillId) != uint32(skill))
         {
-            // Returning true here would make OpenLootAction::Execute() remove this guid
-            // from "available loot" (it removes on ANY true, no matter which branch),
-            // and nothing would ever add it back -- the corpse's skinning target would
-            // be lost for good. Clear only the stale "loot target" cache ourselves and
-            // return false instead: Execute() leaves "available loot" untouched on
-            // false, so the guid stays in the stack, and the next
-            // LootObjectStack::OrderByDistance()/GetLoot() call builds a fresh
-            // LootObject for it via Refresh(), which reclassifies it under the
+            // Dropping here would make OpenLootAction::Execute() remove this guid
+            // from "available loot", and nothing would ever add it back -- the
+            // corpse's skinning target would be lost for good. Clear only the stale
+            // "loot target" cache ourselves and report NotStarted instead: Execute()
+            // leaves "available loot" untouched, so the guid stays in the stack, and
+            // the next LootObjectStack::OrderByDistance()/GetLoot() call builds a
+            // fresh LootObject for it via Refresh(), which reclassifies it under the
             // creature's *current* required skill (skinning, once
             // UNIT_DYNFLAG_LOOTABLE is gone) instead of the stale one.
             RESET_AI_VALUE(LootObject, "loot target");
-            return false;
+            return LootOpenResult::NotStarted;
         }
 
         // Defensive re-check: the bot may have lost an item/skill requirement
         // since this target was added to the loot stack.
         if (!lootObject.IsLootPossible(bot))
         {
-            return true;
+            return LootOpenResult::Drop;
         }
 
         if (!CanOpenLock(skill, lootObject.reqSkillValue))
         {
-            return false;
+            return LootOpenResult::NotStarted;
         }
 
         bool casted = false;
+        uint32 gatherSpellId = SKINNING;
         switch (skill)
         {
         case SKILL_ENGINEERING:
+            gatherSpellId = ENGINEERING;
             casted = ai->HasSkill(SKILL_ENGINEERING) ? ai->CastSpell(ENGINEERING, creature) : false;
             break;
         case SKILL_HERBALISM:
+            gatherSpellId = 32605;
             casted = ai->HasSkill(SKILL_HERBALISM) ? ai->CastSpell(32605, creature) : false;
             break;
         case SKILL_MINING:
+            gatherSpellId = 32606;
             casted = ai->HasSkill(SKILL_MINING) ? ai->CastSpell(32606, creature) : false;
             break;
         default:
@@ -250,26 +320,38 @@ bool OpenLootAction::DoLoot(LootObject& lootObject)
         }
         }
 
-        return casted;
+        // The cast has only started. Whether it succeeds is decided when it
+        // completes; success arrives as SMSG_LOOT_RESPONSE -> StoreLootAction.
+        if (!casted)
+            return LootOpenResult::NotStarted;
+
+        pendingSpellId = gatherSpellId;
+        return LootOpenResult::Pending;
     }
 
     GameObject* go = ai->GetGameObject(lootObject.guid);
 
-    if (go && sServerFacade.GetDistance2d(bot, go) > INTERACTION_DISTANCE)
+    // Native GO interact range (3D AABB), not 2D INTERACTION_DISTANCE.
+    // NotStarted keeps the loot target so move-to-loot can finish the approach.
+    if (go && !go->IsAtInteractDistance(bot))
     {
-        return false;
+        return LootOpenResult::NotStarted;
     }
 
     if (go && (go->IsInUse() || go->GetGoState() == GO_STATE_ACTIVE))
     {
-        return false;
+        return LootOpenResult::NotStarted;
     }
 
     if (lootObject.skillId == SKILL_MINING)
     {
         bool hasMining = ai->HasSkill(SKILL_MINING);
         bool casted = hasMining ? ai->CastSpell(MINING, bot) : false;
-        return casted;
+        if (!casted)
+            return LootOpenResult::NotStarted;
+
+        pendingSpellId = MINING;
+        return LootOpenResult::Pending;
     }
 
     if (lootObject.skillId == SKILL_HERBALISM)
@@ -280,7 +362,7 @@ bool OpenLootAction::DoLoot(LootObject& lootObject)
         {
             if (go->ActivateToQuest(bot))
             {
-                std::list<uint32> lootItems = GAI_VALUE2(std::list<uint32>, "entry loot list", -1*int32(go->GetEntry()));
+                std::list<uint32> lootItems = template_range::EntryLootItems(bot, -1*int32(go->GetEntry())); // TEMPLATE_RANGE_C1_20261025
                 isForQuest = !lootItems.empty() || go->GetLootState() != GO_READY;
             }
         }
@@ -289,21 +371,60 @@ bool OpenLootAction::DoLoot(LootObject& lootObject)
         {
             bool hasHerbalism = ai->HasSkill(SKILL_HERBALISM);
             bool casted = hasHerbalism ? ai->CastSpell(HERB_GATHERING, bot) : false;
-            return casted;
+            if (!casted)
+                return LootOpenResult::NotStarted;
+
+            pendingSpellId = HERB_GATHERING;
+            return LootOpenResult::Pending;
         }
+    }
+
+    // A quest goober grants its item or credit from GameObject::Use (the
+    // goober spell), not from the opening-lock spell used for chests.
+    // Skill nodes keep the herbalism/mining path above.
+    if (go && go->GetGoType() == GAMEOBJECT_TYPE_GOOBER && lootObject.skillId == SKILL_NONE
+        && LootObject::IsQuestGatherTarget(bot, go))
+    {
+        if (!go->PlayerCanUse(bot))
+        {
+            sLog.outDebug("[BOT LOOT] %s: quest goober %u PlayerCanUse=false, clearing", bot->GetName(), go->GetEntry());
+            QuestGatherDiag::CountReject(QuestGatherDiag::CantUse);
+            return LootOpenResult::Drop;
+        }
+
+        ai->StopMoving();
+        TravelTarget* gatherTarget = AI_VALUE(TravelTarget*, "travel target");
+        // Negative entry: this trip is a quest gameobject. Other trips do not scan.
+        bool const watchGather = gatherTarget && gatherTarget->GetEntry() < 0;
+        uint32 const gatherBefore = watchGather ? gatherTarget->QuestGatherProgress() : 0;
+        WorldPacket data(CMSG_GAMEOBJ_USE);
+        data << go->GetObjectGuid();
+        bot->GetSession()->HandleGameObjectUseOpcode(data);
+        if (watchGather && gatherTarget->QuestGatherProgress() > gatherBefore)
+            gatherTarget->NoteQuestGatherLoot();
+
+        // GameObject::Use casts goober.spellId from the object, not as the
+        // player's current spell, and it never sends SMSG_LOOT_RESPONSE.
+        // Pending would wait for that packet, release as "no response", and
+        // retry the guid. The use is already finished: drop it like any other
+        // open that has no loot window. lootDelay only keeps the bot from
+        // walking off before a short cast on the object resolves.
+        SetDuration(sPlayerbotAIConfig.lootDelay);
+        QuestGatherDiag::CountCollected();
+        return LootOpenResult::StartedNoResponse;
     }
 
     uint32 spellId = GetOpeningSpell(lootObject);
     if (!spellId)
     {
         sLog.outDebug("[BOT LOOT] %s: GO no opening spell, abort", bot->GetName());
-        return false;
+        return LootOpenResult::NotStarted;
     }
 
     if (!lootObject.IsLootPossible(bot)) //Clear loot if bot can't loot it.
     {
         sLog.outDebug("[BOT LOOT] %s: GO IsLootPossible=false, clearing", bot->GetName());
-        return true;
+        return LootOpenResult::Drop;
     }
 
     sLog.outDebug("[BOT LOOT] %s: GO opening with spell=%u guid=%lu", bot->GetName(), spellId, lootObject.guid.GetRawValue());
@@ -311,10 +432,26 @@ bool OpenLootAction::DoLoot(LootObject& lootObject)
     //Keys need to use the key 
     if (spellId == sPlayerbotAIConfig.openGoSpell && go && lootObject.reqItem && bot->HasItemCount(lootObject.reqItem,1,false))
     {
-        return ai->DoSpecificAction("use", Event("do loot", chat->formatQItem(lootObject.reqItem) + " " + chat->formatGameobject(go)));
+        // Key use goes through the "use" action; kept on the old
+        // remove-at-start behaviour.
+        return ai->DoSpecificAction("use", Event("do loot", chat->formatQItem(lootObject.reqItem) + " " + chat->formatGameobject(go)))
+            ? LootOpenResult::StartedNoResponse
+            : LootOpenResult::NotStarted;
     }
 
-    return ai->CastSpell(spellId, bot);
+    if (!ai->CastSpell(spellId, bot))
+        return LootOpenResult::NotStarted;
+
+    // Only chest-type objects (chests, veins, herbs) answer a successful open
+    // with a loot window. Doors, buttons, goobers and the like send no loot
+    // response, so there is nothing to wait for: remove them at start as before.
+    if (go && go->GetGoType() == GAMEOBJECT_TYPE_CHEST)
+    {
+        pendingSpellId = spellId;
+        return LootOpenResult::Pending;
+    }
+
+    return LootOpenResult::StartedNoResponse;
 }
 
 uint32 OpenLootAction::GetOpeningSpell(LootObject& lootObject)
@@ -414,6 +551,29 @@ bool OpenLootAction::CanOpenLock(uint32 skillId, uint32 reqSkillValue)
 
 bool StoreLootAction::Execute(Event& event)
 {
+    if (ai->IsRealPlayer())
+        return false;
+
+    auto const& packet = event.getPacket();
+    if (!packet.ShouldFinishConsumableLoot())
+        return StoreResponse(event);
+
+    // The packet is a successful native response tagged before sending. Close
+    // this context after processing, including failures that took no items.
+    ObjectGuid const guid(packet.read<uint64>(0));
+    uint32 const version = packet.GetLootContextVersion();
+    bool const stored = StoreResponse(event);
+    if (version && bot->IsInWorld() && bot->GetLootGuid() == guid && bot->GetLootContextVersion() == version)
+    {
+        GoLootLockDiag::Write("store_release_owner", guid, bot->GetObjectGuid(), version,
+            "processed=%u", unsigned(stored));
+        bot->GetSession()->DoLootRelease(guid);
+    }
+    return stored;
+}
+
+bool StoreLootAction::StoreResponse(Event& event)
+{
     Player* requester = event.getOwner() ? event.getOwner() : GetMaster();
     WorldPacket p(event.getPacket()); // (8+1+4+1+1+4+4+4+4+4+1)
     ObjectGuid guid;
@@ -425,13 +585,57 @@ bool StoreLootAction::Execute(Event& event)
     p >> guid;      // 8 corpse guid
     p >> loot_type; // 1 loot type
 
+    // BOT_LOOT_LIFECYCLE_FIX_20261115: the same GUID can be opened again while
+    // an earlier response is still queued. Use the version stamped at send time.
+    uint32 const version = p.GetLootContextVersion();
+    bool const traceLoot = GoLootLockDiag::Matches(guid);
+    auto traceStore = [&](char const* phase, char const* reason)
+    {
+        if (traceLoot && GoLootLockDiag::Reserve())
+            GoLootLockDiag::Emit(phase, guid, bot->GetObjectGuid(), version,
+                "reason=%s current_go=%llu current_version=%u in_world=%u", reason,
+                GoLootLockDiag::Guid(bot->GetLootGuid()), bot->GetLootContextVersion(), unsigned(bot->IsInWorld()));
+    };
+    traceStore("store_begin", "response");
+    if (!version || bot->GetLootContextVersion() != version)
+    {
+        traceStore("store_abort", "version_mismatch");
+        return false;
+    }
+
+    auto isCurrentLoot = [&]()
+    {
+        return bot->IsInWorld() && bot->GetLootGuid() == guid && bot->GetLootContextVersion() == version;
+    };
+
     if (p.size() > 10)
     {
+        if (!isCurrentLoot())
+        {
+            traceStore("store_abort", "context_mismatch");
+            return false;
+        }
         p >> gold;      // 4 money on corpse
         p >> items;     // 1 number of items on corpse
     }
     else
     {
+        traceStore("store_abort", "loot_error_response");
+        // LOOT_SOURCE_DIAG_20261108: log only. Error code read from a copy.
+        if (guid.IsCreature())
+        {
+            WorldPacket errorCopy(event.getPacket());
+            uint8 errorCode = 0;
+            if (errorCopy.size() >= 10)
+            {
+                errorCopy.rpos(9);
+                errorCopy >> errorCode;
+            }
+            char errorText[32];
+            snprintf(errorText, sizeof(errorText), "loot_error_%u", uint32(errorCode));
+            loot_source_diag::LogResponse(bot, guid, errorText, 0, 0, -1);
+        }
+
         // Not a loot response but a loot ERROR packet from Player::SendLootError:
         // [guid][uint8 loot_type=0][uint8 errorCode]. A real loot response (even an empty
         // one) always carries the gold + item-count block, so size <= 10 means the server
@@ -446,23 +650,59 @@ bool StoreLootAction::Execute(Event& event)
     sLog.outDebug("[BOT LOOT] %s: StoreLoot guid=%lu type=%u gold=%u items=%u",
         bot->GetName(), guid.GetRawValue(), loot_type, gold, items);
 
-    bot->SetLootGuid(guid);
+    // LOOT_SOURCE_DIAG_20261108: log only. Looks for the source item in a copy
+    // of the response (same layout as the loop below); p is not touched.
+    if (guid.IsCreature())
+    {
+        if (uint32 const sourceItem = loot_source_diag::SourceItemOf(bot, guid))
+        {
+            WorldPacket copy(event.getPacket());
+            copy.rpos(p.rpos());
+            int sourceSlot = -1;
+            for (uint8 i = 0; i < items && copy.rpos() + 22 <= copy.size(); ++i)
+            {
+                uint8 slotIndex, slotType;
+                uint32 itemId;
+                copy >> slotIndex >> itemId;
+                copy.read_skip<uint32>(); // count
+                copy.read_skip<uint32>(); // display id
+                copy.read_skip<uint32>(); // randomSuffix
+                copy.read_skip<uint32>(); // randomPropertyId
+                copy >> slotType;
+                if (itemId == sourceItem && sourceSlot < 0)
+                    sourceSlot = slotType;
+            }
+            loot_source_diag::LogResponse(bot, guid, sourceSlot >= 0 ? "response_with_source" : "response_without_source",
+                gold, items, sourceSlot);
+        }
+    }
 
-    Loot* loot = sLootMgr.GetLoot(bot);
+    Loot* loot = sLootMgr.GetLoot(bot, guid);
 
     if (!loot)
     {
+        traceStore("store_abort", "no_loot_object");
         // Release the corpse so the bot stops the loot (kneel) animation instead of staying
         // crouched forever, and drop it from the loot stack so it isn't retried next tick.
-        WorldPacket release(CMSG_LOOT_RELEASE, 8);
-        release << guid;
-        bot->GetSession()->HandleLootReleaseOpcode(release);
+        if (!p.ShouldFinishConsumableLoot() && isCurrentLoot())
+            bot->GetSession()->DoLootRelease(guid);
         AI_VALUE(LootObjectStack*, "available loot")->Remove(guid);
         RESET_AI_VALUE(LootObject, "loot target");
         return false;
     }
 
+    if (!loot->GetLootingPlayers().count(bot->GetObjectGuid()))
+    {
+        traceStore("store_abort", "not_registered");
+        return false;
+    }
+
     uint32 itemsTaken = 0;
+    // Only a quest-gameobject trip. The compare after the takes is what marks
+    // a gather, so a failed store and ordinary loot do not wake travel.
+    TravelTarget* gatherTarget = AI_VALUE(TravelTarget*, "travel target");
+    bool const watchGather = gatherTarget && gatherTarget->GetEntry() < 0;
+    uint32 const gatherBefore = watchGather ? gatherTarget->QuestGatherProgress() : 0;
 
     if (gold > 0)
     {
@@ -472,6 +712,12 @@ bool StoreLootAction::Execute(Event& event)
 
     for (uint8 i = 0; i < items; ++i)
     {
+        if (!isCurrentLoot())
+        {
+            traceStore("store_abort", "context_changed_during_store");
+            return false;
+        }
+
         uint32 itemid;
         uint32 randomPropertyId;
         uint32 itemcount;
@@ -575,10 +821,22 @@ bool StoreLootAction::Execute(Event& event)
                             if (candidateProto->Quality > ITEM_QUALITY_NORMAL)
                                 return;
 
+                            // The chosen future GUID stays, even when a cached usage value is stale.
+                            if (ItemUsageValue::IsProtectedGear(bot, candidate) || ItemUsageValue::IsFutureGearKeeper(ai, candidate))
+                                return;
+
+                            // QUEST_ITEM_PROTECT_20261024: never sacrifice an item a quest in
+                            // the log (INCOMPLETE or COMPLETE, not rewarded) still needs.
+                            if (ItemUsageValue::IsQuestItemReserved(bot, candidateProto->ItemId))
+                                return;
+
                             ItemUsage usage = AI_VALUE2_LAZY(
                                 ItemUsage,
                                 "item usage",
                                 ItemQualifier(candidate).GetQualifier());
+
+                            // A duplicate future piece may be dropped.
+                            bool const futureExtra = usage == ItemUsage::ITEM_USAGE_FUTURE;
 
                             uint32 rank = 999;
 
@@ -586,7 +844,8 @@ bool StoreLootAction::Execute(Event& event)
                             // considers useless/vendor material.
                             if (candidateProto->Quality == ITEM_QUALITY_POOR &&
                                 (usage == ItemUsage::ITEM_USAGE_NONE ||
-                                 usage == ItemUsage::ITEM_USAGE_VENDOR))
+                                 usage == ItemUsage::ITEM_USAGE_VENDOR ||
+                                 futureExtra))
                             {
                                 rank = 0;
                             }
@@ -594,7 +853,7 @@ bool StoreLootAction::Execute(Event& event)
                             // as vendor material. This excludes QUEST, KEEP,
                             // EQUIP, USE, SKILL, AH, DISENCHANT, etc.
                             else if (candidateProto->Quality <= ITEM_QUALITY_NORMAL &&
-                                     usage == ItemUsage::ITEM_USAGE_VENDOR)
+                                     (usage == ItemUsage::ITEM_USAGE_VENDOR || futureExtra))
                             {
                                 rank = 1;
                             }
@@ -646,6 +905,7 @@ bool StoreLootAction::Execute(Event& event)
                         uint8 trashSlot = bestTrash->GetSlot();
 
                         bot->DestroyItem(trashBag, trashSlot, true);
+                        ItemUsageValue::InvalidateFutureGearCache(bot->GetGUIDLow());
 
                         recoveredBagSpace =
                             canStoreIncoming() == EQUIP_ERR_OK;
@@ -659,7 +919,11 @@ bool StoreLootAction::Execute(Event& event)
             }
 
             if (!recoveredBagSpace)
+            {
+                GoLootLockDiag::Write("store_skip", guid, bot->GetObjectGuid(), version,
+                    "reason=inventory item=%u slot=%u", itemid, unsigned(itemindex));
                 continue;
+            }
         }
 
         ItemPrototype const *proto = sItemStorage.LookupEntry<ItemPrototype>(itemid);
@@ -671,6 +935,13 @@ bool StoreLootAction::Execute(Event& event)
         // Resolve the wire loot slot exactly like the core's
         // HandleAutostoreLootItemOpcode(). Unlike GetLootItemInSlot(), this
         // understands per-player quest, FFA and conditional loot mappings.
+        loot = sLootMgr.GetLoot(bot, guid);
+        if (!isCurrentLoot() || !loot || !loot->GetLootingPlayers().count(bot->GetObjectGuid()))
+        {
+            traceStore("store_abort", "loot_changed_before_slot");
+            return false;
+        }
+
         QuestItem* qitem = nullptr;
         QuestItem* ffaitem = nullptr;
         QuestItem* conditem = nullptr;
@@ -684,6 +955,8 @@ bool StoreLootAction::Execute(Event& event)
 
         if (!lootItem)
         {
+            GoLootLockDiag::Write("store_skip", guid, bot->GetObjectGuid(), version,
+                "reason=missing_slot item=%u slot=%u", itemid, unsigned(itemindex));
             continue;
         }
 
@@ -699,6 +972,8 @@ bool StoreLootAction::Execute(Event& event)
 
         if (noRight)
         {
+            GoLootLockDiag::Write("store_skip", guid, bot->GetObjectGuid(), version,
+                "reason=permission item=%u slot=%u", itemid, unsigned(itemindex));
             continue;
         }
 
@@ -731,24 +1006,58 @@ bool StoreLootAction::Execute(Event& event)
         BroadcastHelper::BroadcastLootingItem(ai, bot, proto, itemQualifier);
     }
 
+    if (watchGather && gatherTarget->QuestGatherProgress() > gatherBefore)
+        gatherTarget->NoteQuestGatherLoot();
+
+    if (itemsTaken > 0 && guid.IsGameObject())
+    {
+        if (GameObject* go = ai->GetGameObject(guid))
+        {
+            if (go->GetGoType() == GAMEOBJECT_TYPE_CHEST && sObjectMgr.IsGameObjectForQuests(go->GetEntry()))
+                QuestGatherDiag::CountCollected();
+        }
+    }
+
+    if (!isCurrentLoot())
+    {
+        traceStore("store_abort", "context_changed_before_release");
+        return false;
+    }
+
+    loot = sLootMgr.GetLoot(bot, guid);
+    if (!loot || !loot->GetLootingPlayers().count(bot->GetObjectGuid()))
+    {
+        traceStore("store_abort", "registration_lost_before_release");
+        return false;
+    }
+
     AI_VALUE(LootObjectStack*, "available loot")->Remove(guid);
     RESET_AI_VALUE(LootObject, "loot target");
     RESET_AI_VALUE2(bool, "should loot object", std::to_string(guid.GetRawValue()));
 
     // release loot
-    WorldPacket packet(CMSG_LOOT_RELEASE, 8);
-    packet << guid;
-    bot->GetSession()->HandleLootReleaseOpcode(packet);
+    if (!p.ShouldFinishConsumableLoot())
+    {
+        if (isCurrentLoot())
+        {
+            traceStore("store_release", "processing_finished");
+            bot->GetSession()->DoLootRelease(guid);
+        }
+        else
+            traceStore("store_release_skipped", "context_changed");
 
-    ai->AccelerateRespawn(guid);
+        ai->AccelerateRespawn(guid);
+    }
 
+    GoLootLockDiag::Write("store_end", guid, bot->GetObjectGuid(), version,
+        "slots=%u store_requests=%u", unsigned(items), itemsTaken);
     return true;
 }
 
 bool StoreLootAction::IsLootAllowed(ItemQualifier& itemQualifier, PlayerbotAI *ai)
 {
     AiObjectContext *context = ai->GetAiObjectContext();
-    
+
     ItemPrototype const* proto = sObjectMgr.GetItemPrototype(itemQualifier.GetId());
     if (!proto)
         return false;
@@ -778,24 +1087,16 @@ bool StoreLootAction::IsLootAllowed(ItemQualifier& itemQualifier, PlayerbotAI *a
             return true;
     }
 
-    for (uint8 slot = 0; slot < MAX_QUEST_LOG_SIZE; ++slot)
+    // ReqItemId and ReqSourceId, matched by item id. Needed so a chest the bot
+    // opened is actually emptied. Name search is not used: "Trash" also matches
+    // other items and left unlootedCount at 1.
+    if (ai->GetBot()->HasQuestForItem(itemQualifier.GetId()))
     {
-        uint32 entry = ai->GetBot()->GetQuestSlotQuestId(slot);
-        Quest const* quest = sObjectMgr.GetQuestTemplate(entry);
-        if (!quest)
-            continue;
+        Player* master = ai->GetMaster();
+        if (master && sPlayerbotAIConfig.syncQuestWithPlayer && master->HasQuestForItem(itemQualifier.GetId()))
+            return false; // Master still needs this quest item.
 
-        for (int i = 0; i < 4; i++)
-        {
-            if (quest->ReqItemId[i] == itemQualifier.GetId())
-            {
-                if (ai->GetMaster() && sPlayerbotAIConfig.syncQuestWithPlayer)
-                    return false; //Quest is autocomplete for the bot so no item needed.
-
-                if (AI_VALUE2(uint32, "item count", proto->Name1) >= quest->ReqItemCount[i])
-                    return false;
-            }
-        }
+        return true;
     }
 
     //if (proto->Bonding == BIND_QUEST_ITEM ||  //Still testing if it works ok without these lines.
@@ -813,20 +1114,18 @@ bool StoreLootAction::IsLootAllowed(ItemQualifier& itemQualifier, PlayerbotAI *a
 
 bool ReleaseLootAction::Execute(Event& event)
 {
-    std::list<ObjectGuid> gos = context->GetValue<std::list<ObjectGuid> >("nearest game objects no los")->Get();
-    for (std::list<ObjectGuid>::iterator i = gos.begin(); i != gos.end(); i++)
-    {
-        WorldPacket packet(CMSG_LOOT_RELEASE, 8);
-        packet << *i;
-        bot->GetSession()->HandleLootReleaseOpcode(packet);
-    }
+    if (ai->IsRealPlayer())
+        return false;
 
-    std::list<ObjectGuid> corpses = context->GetValue<std::list<ObjectGuid> >("nearest corpses")->Get();
-    for (std::list<ObjectGuid>::iterator i = corpses.begin(); i != corpses.end(); i++)
+    ObjectGuid const guid = bot->GetLootGuid();
+    if (guid)
     {
-        WorldPacket packet(CMSG_LOOT_RELEASE, 8);
-        packet << *i;
-        bot->GetSession()->HandleLootReleaseOpcode(packet);
+        uint32 const version = bot->GetLootContextVersion();
+        auto const& targets = context->GetValue<std::list<ObjectGuid>>(
+            guid.IsGameObject() ? "nearest game objects no los" : "nearest corpses")->Get();
+        if (std::find(targets.begin(), targets.end(), guid) != targets.end() &&
+            bot->GetLootGuid() == guid && bot->GetLootContextVersion() == version)
+            bot->GetSession()->DoLootRelease(guid);
     }
 
     return true;

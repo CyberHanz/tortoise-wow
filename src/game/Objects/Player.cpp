@@ -33,6 +33,7 @@
 #include "SpellMgr.h"
 #include "World.h"
 #include "WorldPacket.h"
+#include "GoLootLockDiag.h"
 #include "WorldSession.h"
 #include "UpdateMask.h"
 #include "QuestDef.h"
@@ -363,6 +364,7 @@ void PlayerTaxi::LoadTaxiMask(const char* data)
     // Temporary (we all know it's a lie) hack to open joined nodes for new players:
     if (IsTaximaskNodeKnown(18) && !IsTaximaskNodeKnown(183)) SetTaximaskNode(183); // Gilijim
     if (IsTaximaskNodeKnown(19) && !IsTaximaskNodeKnown(182)) SetTaximaskNode(182); // Lapidis
+    if (IsTaximaskNodeKnown(20) && !IsTaximaskNodeKnown(88))  SetTaximaskNode(88);  // Stormbreaker Point, Balor
     if (IsTaximaskNodeKnown(7)  && !IsTaximaskNodeKnown(175)) SetTaximaskNode(175); // Hawk's Vigil
     if (IsTaximaskNodeKnown(6)  && !IsTaximaskNodeKnown(176)) SetTaximaskNode(176); // Ironforge Airfields
     if (IsTaximaskNodeKnown(39) && !IsTaximaskNodeKnown(185)) SetTaximaskNode(185); // Tel'Abim, Alliance
@@ -3720,6 +3722,24 @@ void Player::SendLogXPGain(uint32 GivenXP, Unit* victim, uint32 RestXP) const
     GetSession()->SendPacket(&data);
 }
 
+static void LogFocusXpRefuse(Player const* player, char const* reason)
+{
+    uint32 const guid = player->GetGUIDLow();
+    if (guid != 970 && guid != 2190)
+        return;
+    static time_t last[2] = {};
+    static char const* lastReason[2] = {};
+    int const slot = guid == 970 ? 0 : 1;
+    time_t const now = time(nullptr);
+    if (lastReason[slot] == reason && now >= last[slot] && now - last[slot] < 30)
+        return;
+    last[slot] = now;
+    lastReason[slot] = reason;
+    sLog.out(LOG_BOT_DIAG, "[XpGate] bot=%s guid=%u level=%u xp=%u xpOn=%u hardcore=%u reason=%s",
+        player->GetName(), guid, player->GetLevel(), player->GetUInt32Value(PLAYER_XP),
+        uint32(player->HasXPGainEnabled()), uint32(player->IsHardcore()), reason);
+}
+
 void Player::GiveXP(uint32 xp, Unit* victim)
 {
     if (xp < 1)
@@ -3731,7 +3751,10 @@ void Player::GiveXP(uint32 xp, Unit* victim)
     });
 
     if (xp < 1)
+    {
+        LogFocusXpRefuse(this, "hook_zeroed");
         return;
+    }
 
     if (xp > 100000)
     {
@@ -3740,16 +3763,25 @@ void Player::GiveXP(uint32 xp, Unit* victim)
     }
 
     if (!IsAlive())
+    {
+        LogFocusXpRefuse(this, "dead");
         return;
+    }
 
     if (HasChallenge(CHALLENGE_BREWMASTER) &&
         GetDrunkenstateByValue(GetDrunkValue()) != DRUNKEN_SMASHED)
+    {
+        LogFocusXpRefuse(this, "brewmaster");
         return;
+    }
 
     uint32 level = GetLevel();
 
     if (IsHardcore() && InBattleGround())
+    {
+        LogFocusXpRefuse(this, "hardcore_bg");
         return;
+    }
 
     if (HasChallenge(CHALLENGE_HEROIC))
     {
@@ -3757,26 +3789,36 @@ void Player::GiveXP(uint32 xp, Unit* victim)
         {
             AwardTitle(TITLE_HERO_OF_AZEROTH);
             RemoveSpell(SPELL_HEROIC, false, false);
+            LogFocusXpRefuse(this, "heroic_cap");
             return;
         }
 
         if (victim)
         {
             if (victim->GetLevel() < level + 3)
+            {
+                LogFocusXpRefuse(this, "heroic_low_victim");
                 return;
+            }
         }
     }
 
     if (HasChallenge(CHALLENGE_BOARING_MODE))
     {
         if (victim && victim->ToCreature()->GetCreatureInfo()->beast_family != CREATURE_FAMILY_BOAR)
+        {
+            LogFocusXpRefuse(this, "boaring");
             return;
+        }
     }
 
     // XP to money conversion processed in Player::RewardQuest
     // if (level >= sWorld.getConfig(CONFIG_UINT32_MAX_PLAYER_LEVEL))
     if ((level >= sWorld.getConfig(CONFIG_UINT32_MAX_PLAYER_LEVEL)) || !HasXPGainEnabled())
+    {
+        LogFocusXpRefuse(this, level >= sWorld.getConfig(CONFIG_UINT32_MAX_PLAYER_LEVEL) ? "max_level" : "xp_disabled");
         return;
+    }
 
     // XP resting bonus for kill
     uint32 rested_bonus_xp = victim ? GetXPRestBonus(xp) : 0;
@@ -6552,7 +6594,11 @@ void Player::RemoveTransmogsToItem(uint32 itemId)
 
 void Player::ScheduleRepopAtGraveyard()
 {
-    if (IsInWorld() && GetSession()->IsConnected())
+    // A connected client must apply the ghost speed and water-walk changes
+    // before the graveyard teleport, or it rejects the teleport. Machine-driven
+    // bots have no client that ACKs those changes. Waiting leaves the ghost
+    // standing on the corpse. GHOST_GRAVEYARD_SPAWN_20261121
+    if (IsInWorld() && GetSession()->IsConnected() && !Script_IsMachineDriven(this))
         m_repopAtGraveyardPending = true;
     else
         RepopAtGraveyard();
@@ -6580,11 +6626,8 @@ void Player::RepopAtGraveyard()
     // Deliberately solo only - with a group present someone can resurrect, and
     // this would be a free pass. Map::IsDungeon() covers raids and excludes
     // battlegrounds, which are their own map type.
-    // Bots get this regardless of the config and regardless of a group: they
-    // cannot walk back in through an instance portal (LfgTeleportAction is
-    // MANGOSBOT_TWO only), so a wipe would strand them as ghosts at the outdoor
-    // graveyard for good and the group would be over. Not a perk - the only way
-    // back to the party.
+    // Machine-driven non-Hardcore bots use native ghost release and entrance
+    // recovery. Preserve the existing human and Hardcore repop behavior.
     // "Solo" means nobody who could resurrect you: no group, or a group whose
     // only other members are bots. After a wipe a bot party is no more help
     // than an empty one, and releasing the spirit already means you chose not
@@ -6606,7 +6649,7 @@ void Player::RepopAtGraveyard()
 
     bool const repopAtEntrance =
         (sWorld.getConfig(CONFIG_BOOL_SOLO_DUNGEON_REPOP_ALIVE) && noHumanHelp) ||
-        Script_IsAIControlled(this);
+        (Script_IsAIControlled(this) && (!Script_IsMachineDriven(this) || IsHardcore()));
 
     if (!IsAlive() && repopAtEntrance && GetMap() && GetMap()->IsDungeon())
     {
@@ -6655,6 +6698,15 @@ void Player::RepopAtGraveyard()
                 TeleportTo(1, 1788.58, 1335.74, 144.35, 4.0, TeleOptions);
             else
                 TeleportTo(ClosestGrave->map_id, ClosestGrave->x, ClosestGrave->y, ClosestGrave->z, orientation, TeleOptions);
+
+            // Same-map graveyard teleport waits for MSG_MOVE_TELEPORT_ACK.
+            // Finish it now for a machine-driven bot so the ghost is at the
+            // linked graveyard before the AI plans a corpse run. A real
+            // client still ACKs the teleport itself. A delayed spell teleport
+            // and a cross-map port keep their existing completion path.
+            // GHOST_GRAVEYARD_SPAWN_20261121
+            if (Script_IsMachineDriven(this) && IsBeingTeleportedNear() && !IsHasDelayedTeleport())
+                ExecuteTeleportNear();
         }
 
         // Fix invisible spirit healer if you die close to graveyard.
@@ -9456,9 +9508,11 @@ void Player::SendLootRelease(ObjectGuid guid) const
 void Player::SendLootError(ObjectGuid guid, LootError error) const
 {
     WorldPacket data(SMSG_LOOT_RESPONSE, 10);
+    data.SetLootContextVersion(GetLootContextVersion());
     data << uint64(guid);
     data << uint8(0);
     data << uint8(error);
+    GoLootLockDiag::Packet("response_error", GetObjectGuid(), data);
     SendDirectMessage(&data);
 }
 
@@ -9484,6 +9538,7 @@ void Player::SendLoot(ObjectGuid guid, LootType loot_type, Player* pVictim)
 
     Loot    *loot = 0;
     PermissionTypes permission = ALL_PERMISSION;
+    bool finishConsumableLoot = false;
 
     DEBUG_LOG("Player::SendLoot");
 
@@ -9499,7 +9554,7 @@ void Player::SendLoot(ObjectGuid guid, LootType loot_type, Player* pVictim)
 
             // not check distance for GO in case owned GO (fishing bobber case, for example)
             // And permit out of range GO with no owner in case fishing hole
-            if (!go || (loot_type != LOOT_FISHINGHOLE && ((loot_type != LOOT_FISHING && loot_type != LOOT_FISHING_FAIL) || go->GetOwnerGuid() != GetObjectGuid()) && !go->IsAtInteractDistance(this)))
+            if (!go || !go->isSpawned() || (loot_type != LOOT_FISHINGHOLE && ((loot_type != LOOT_FISHING && loot_type != LOOT_FISHING_FAIL) || go->GetOwnerGuid() != GetObjectGuid()) && !go->IsAtInteractDistance(this)))
             {
                 SendLootRelease(guid);
                 return;
@@ -9515,10 +9570,18 @@ void Player::SendLoot(ObjectGuid guid, LootType loot_type, Player* pVictim)
                     return;
                 }
             */
-            loot = &go->loot;
+            LootState const state = go->getLootState();
+            if (go->GetGoType() == GAMEOBJECT_TYPE_CHEST && state != GO_READY && state != GO_ACTIVATED)
+            {
+                SendLootRelease(guid);
+                return;
+            }
 
-            // generate loot only if ready for open and spawned in world
-            if (go->getLootState() == GO_READY && go->isSpawned())
+            loot = &go->loot;
+            finishConsumableLoot = go->UsesConsumableLootLifecycle();
+
+            // Generate once per ready cycle, even when the template rolls no loot.
+            if (state == GO_READY)
             {
                 uint32 lootid =  go->GetGOInfo()->GetLootId();
                 // Entry 0 in fishing loot template used for store junk fish loot at fishing fail it junk allowed by config option
@@ -9554,6 +9617,16 @@ void Player::SendLoot(ObjectGuid guid, LootType loot_type, Player* pVictim)
             }
             else if (go->getLootState() == GO_ACTIVATED)
                 loot->FillNotNormalLootFor(this);
+
+            // Same release as DoLootRelease: a quest slot the owner can no longer
+            // receive must not be sent as loot. Veins are left to their use-count.
+            if (go->GetGoType() == GAMEOBJECT_TYPE_CHEST && go->GetGOInfo())
+            {
+                uint32 goMin = go->GetGOInfo()->chest.minSuccessOpens;
+                uint32 goMax = go->GetGOInfo()->chest.maxSuccessOpens;
+                if (!(goMin != 0 && goMax > goMin))
+                    loot->ReleaseUnclaimableLoot();
+            }
 
             // Chest open animation
             if (go->GetGoType() == GAMEOBJECT_TYPE_CHEST)
@@ -9829,6 +9902,7 @@ void Player::SendLoot(ObjectGuid guid, LootType loot_type, Player* pVictim)
     }
 
     SetLootGuid(guid);
+    uint32 const lootContextVersion = GetLootContextVersion();
     ALL_SESSION_SCRIPTS(GetSession(), OnLoot(guid, loot_type));
 
     // need know for proper finish item loots (internal pre-switch loot type set in different from 3.x code version)
@@ -9855,14 +9929,20 @@ void Player::SendLoot(ObjectGuid guid, LootType loot_type, Player* pVictim)
     }
 
     WorldPacket data(SMSG_LOOT_RESPONSE, (9 + 50));         // we guess size
+    data.SetLootContextVersion(lootContextVersion);
+    data.SetFinishConsumableLoot(finishConsumableLoot && permission != NONE_PERMISSION);
     data << ObjectGuid(guid);
     data << uint8(loot_type);
     data << LootView(*loot, this, permission);
+    GoLootLockDiag::Packet("response", GetObjectGuid(), data);
     SendDirectMessage(&data);
 
     // add 'this' player as one of the players that are looting 'loot'
     if (permission != NONE_PERMISSION)
+    {
         loot->AddLooter(this);
+        GoLootLockDiag::Packet("registered", GetObjectGuid(), data, 1);
+    }
 
     if (loot_type == LOOT_CORPSE && !guid.IsItem())
         SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_LOOTING);
@@ -11851,16 +11931,16 @@ InventoryResult Player::CanEquipNewItem(uint8 slot, uint16 &dest, uint32 item, b
     return EQUIP_ERR_ITEM_NOT_FOUND;
 }
 
-InventoryResult Player::CanEquipItem(uint8 slot, uint16& dest, Item* pItem, bool swap, bool not_loading) const
+InventoryResult Player::CanEquipItem(uint8 slot, uint16& dest, Item* pItem, bool swap, bool not_loading, bool planning) const
 {
     dest = 0;
     if (pItem)
-        return CanEquipItem(slot, dest, pItem->GetProto(), pItem, swap, not_loading);
+        return CanEquipItem(slot, dest, pItem->GetProto(), pItem, swap, not_loading, planning);
 
     return !swap ? EQUIP_ERR_ITEM_NOT_FOUND : EQUIP_ERR_ITEMS_CANT_BE_SWAPPED;
 }
 
-InventoryResult Player::CanEquipItem(uint8 slot, uint16 &dest, ItemPrototype const* pProto, Item *pItem, bool swap, bool not_loading) const
+InventoryResult Player::CanEquipItem(uint8 slot, uint16 &dest, ItemPrototype const* pProto, Item *pItem, bool swap, bool not_loading, bool planning) const
 {
     dest = 0;
     if (pItem)
@@ -11869,7 +11949,7 @@ InventoryResult Player::CanEquipItem(uint8 slot, uint16 &dest, ItemPrototype con
         MANGOS_ASSERT(pProto == pItem->GetProto());
 
         // item used
-        if (pItem->HasTemporaryLoot())
+        if (!planning && pItem->HasTemporaryLoot())
             return EQUIP_ERR_ALREADY_LOOTED;
 
         if (pItem->IsBindedNotWith(this))
@@ -11888,29 +11968,30 @@ InventoryResult Player::CanEquipItem(uint8 slot, uint16 &dest, ItemPrototype con
         {
             // May be here should be more stronger checks; STUNNED checked
             // ROOT, CONFUSED, DISTRACTED, FLEEING this needs to be checked.
-            if (HasUnitState(UNIT_STAT_STUNNED | UNIT_STAT_PENDING_STUNNED))
+            if (!planning && HasUnitState(UNIT_STAT_STUNNED | UNIT_STAT_PENDING_STUNNED))
                 return EQUIP_ERR_YOU_ARE_STUNNED;
 
             // do not allow equipping gear except weapons, offhands, projectiles, relics in
             // - combat
             if (!pProto->CanChangeEquipStateInCombat())
             {
-                if (IsInCombat())
+                if (!planning && IsInCombat())
                     return EQUIP_ERR_NOT_IN_COMBAT;
             }
 
             // prevent equip item in process logout
-            if (GetSession()->isLogingOut())
+            if (!planning && GetSession()->isLogingOut())
                 return EQUIP_ERR_YOU_ARE_STUNNED;
 
-            if (IsInCombat() && pProto->Class == ITEM_CLASS_WEAPON && m_weaponChangeTimer != 0)
+            if (!planning && IsInCombat() && pProto->Class == ITEM_CLASS_WEAPON && m_weaponChangeTimer != 0)
                 return EQUIP_ERR_CANT_DO_RIGHT_NOW;         // maybe exist better err
 
             if (HasChallenge(CHALLENGE_CRAFTMASTER) && GetLevel() < PLAYER_MAX_LEVEL &&
                 pProto->InventoryType != INVTYPE_TABARD &&
                 (!pItem || pItem->GetGuidValue(ITEM_FIELD_CREATOR) != GetObjectGuid()))
             {
-                GetSession()->SendNotification("You can only equip items you crafted yourself in the Traveling Craftmaster challenge.");
+                if (!planning)
+                    GetSession()->SendNotification("You can only equip items you crafted yourself in the Traveling Craftmaster challenge.");
                 return EQUIP_ERR_CANT_DO_RIGHT_NOW;
             }
 
@@ -11918,13 +11999,15 @@ InventoryResult Player::CanEquipItem(uint8 slot, uint16 &dest, ItemPrototype con
             {
                 if (pProto->Quality > ITEM_QUALITY_NORMAL)
                 {
-                    this->GetSession()->SendNotification("You can only equip items of poor and common quality in the Vagrant's Endeavor challenge.");
+                    if (!planning)
+                        this->GetSession()->SendNotification("You can only equip items of poor and common quality in the Vagrant's Endeavor challenge.");
                     return EQUIP_ERR_CANT_DO_RIGHT_NOW;
                 }
 
                 if (pItem && (pItem->GetEnchantmentId(PERM_ENCHANTMENT_SLOT) > 0))
                 {
-                    this->GetSession()->SendNotification("You cannot equip enchanted items while participating in a Vagrant's Endeavor challenge.");
+                    if (!planning)
+                        this->GetSession()->SendNotification("You cannot equip enchanted items while participating in a Vagrant's Endeavor challenge.");
                     return EQUIP_ERR_CANT_DO_RIGHT_NOW;
                 }
             }
@@ -11934,9 +12017,16 @@ InventoryResult Player::CanEquipItem(uint8 slot, uint16 &dest, ItemPrototype con
         if (eslot == NULL_SLOT)
             return EQUIP_ERR_ITEM_CANT_BE_EQUIPPED;
 
-        InventoryResult msg = pItem ? CanUseItem(pItem , not_loading) : CanUseItem(pProto, not_loading);
+        // Planning still checks honor, level, skills, spells and reputation.
+        // Only the instance overload's alive check is transient.
+        InventoryResult msg = pItem ? CanUseItem(pItem, not_loading && !planning) : CanUseItem(pProto, not_loading);
+        if (msg == EQUIP_ERR_OK && planning && pItem)
+            msg = CanUseItem(pProto, not_loading);
         if (msg != EQUIP_ERR_OK)
             return msg;
+        if (planning && pProto->RequiredReputationFaction &&
+            uint32(GetReputationRank(pProto->RequiredReputationFaction)) < pProto->RequiredReputationRank)
+            return EQUIP_ERR_CANT_EQUIP_REPUTATION;
         if (!swap && GetItemByPos(INVENTORY_SLOT_BAG_0, eslot))
             return EQUIP_ERR_NO_EQUIPMENT_SLOT_AVAILABLE;
 
@@ -11977,7 +12067,7 @@ InventoryResult Player::CanEquipItem(uint8 slot, uint16 &dest, ItemPrototype con
             else if (type == INVTYPE_2HWEAPON)
                 return EQUIP_ERR_CANT_DUAL_WIELD;
 
-            if (IsTwoHandUsed())
+            if (!planning && IsTwoHandUsed())
                 return EQUIP_ERR_CANT_EQUIP_WITH_TWOHANDED;
         }
 
@@ -11990,7 +12080,7 @@ InventoryResult Player::CanEquipItem(uint8 slot, uint16 &dest, ItemPrototype con
             // offhand item must can be stored in inventory for offhand item and it also must be unequipped
             Item *offItem = GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_OFFHAND);
             ItemPosCountVec off_dest;
-            if (offItem && (!not_loading ||
+            if (!planning && offItem && (!not_loading ||
                             CanUnequipItem(uint16(INVENTORY_SLOT_BAG_0) << 8 | EQUIPMENT_SLOT_OFFHAND, false) !=  EQUIP_ERR_OK ||
                             CanStoreItem(NULL_BAG, NULL_SLOT, off_dest, offItem, false) !=  EQUIP_ERR_OK))
                 return swap ? EQUIP_ERR_ITEMS_CANT_BE_SWAPPED : EQUIP_ERR_INVENTORY_FULL;
@@ -17858,6 +17948,8 @@ void Player::_LoadInventory(QueryResult *result, uint32 timediff, bool &has_epic
                 // dont le PNJ de Bienvenue ajoute le stuff ...
                 //sLog.outError("Player::_LoadInventory: Player %s has item (GUID: %u Entry: %u) can't be loaded to inventory (Bag GUID: %u Slot: %u) by some reason, will send by mail.", GetName(),item_lowguid, item_id, bag_guid, slot);
                 CharacterDatabase.PExecute("DELETE FROM character_inventory WHERE item = '%u'", item_lowguid);
+                if (item_id == 80155)
+                    sLog.outError("[Item80155] load_unplaced player=%u itemGuid=%u entry=%u count=%u", GetGUIDLow(), item_lowguid, item_id, item->GetCount());
                 problematicItems.push_back(item);
                 std::stringstream oss;
                 oss << "Broken item " << item->GetEntry() << " GUID:" << item->GetGUIDLow() << " count:" << item->GetCount() << " bag:" << bag_guid << " slot:" << uint32(slot);
@@ -18542,7 +18634,10 @@ bool Player::SaveToDB(bool online, bool force, bool direct)
     uberInsert.addFloat(finiteAlways(m_movementInfo.GetTransportPos().y));
     uberInsert.addFloat(finiteAlways(m_movementInfo.GetTransportPos().z));
     uberInsert.addFloat(MapManager::NormalizeOrientation(finiteAlways(m_movementInfo.GetTransportPos().o)));
-    if (m_transport)
+    // Only ships can be restored at login (LoadFromDB resolves the guid as a
+    // MO transport and otherwise sends the character home). An elevator rider
+    // is saved at its world position instead.
+    if (m_transport && m_transport->GetObjectGuid().IsMOTransport())
         uberInsert.addUInt32(m_transport->GetGUIDLow());
     else
         uberInsert.addUInt32(0);
@@ -18875,6 +18970,8 @@ void Player::_SaveInventory()
                 stmt.Execute();
                 // also THIS item should be somewhere else, cheat attempt
                 GetSession()->ProcessAnticheatAction("PassiveAnticheat", "_SaveInventory: item not found", CHEAT_ACTION_INFO_LOG);
+                if (item->GetEntry() == 80155)
+                    sLog.outError("[Item80155] save_missing player=%u itemGuid=%u entry=%u count=%u", GetGUIDLow(), item->GetGUIDLow(), item->GetEntry(), item->GetCount());
                 item->FSetState(ITEM_REMOVED); // we are IN updateQueue right now, can't use SetState which modifies the queue
                 // don't skip, let the switch delete it
             }
@@ -20229,6 +20326,42 @@ bool Player::ActivateTaxiPathTo(std::vector<uint32> const& nodes, Creature* npc 
                 const TaxiPathNodeEntry& NodeEntry = NodeList[i];
                 m_taxi.AddTaxiPathNode(NodeEntry);
             }
+
+            // Optional extra spline points between the two join nodes, supplied
+            // by modules (PlayerScript::OnTaxiPathJoin). Without a module answer
+            // nothing is added and the join stays one straight segment.
+            {
+                std::vector<TaxiPathNodeEntry const*> joinWaypoints;
+                ScriptRegistry<PlayerScript>::ForEachEnabledHook(PLAYERHOOK_ON_TAXI_PATH_JOIN, [&](PlayerScript* script)
+                {
+                    script->OnTaxiPathJoin(this, lastPath, inNode, nextPath, outNode, joinWaypoints);
+                });
+
+                if (!joinWaypoints.empty())
+                {
+                    // Same map only: GetPathAtMapEnd()/SetCurrentNodeAfterTeleport()
+                    // treat a map change inside the node list as a teleport, and the
+                    // generator advances the destination where node.path changes.
+                    bool valid = lastPath < sTaxiPathNodesByPath.size() && inNode < sTaxiPathNodesByPath[lastPath].size()
+                        && nextPath < sTaxiPathNodesByPath.size() && outNode < sTaxiPathNodesByPath[nextPath].size();
+                    uint32 const joinMap = valid ? sTaxiPathNodesByPath[lastPath][inNode].mapid : 0;
+                    if (valid && sTaxiPathNodesByPath[nextPath][outNode].mapid != joinMap)
+                        valid = false;
+                    for (TaxiPathNodeEntry const* waypoint : joinWaypoints)
+                        if (!waypoint || waypoint->path != lastPath || waypoint->mapid != joinMap)
+                            valid = false;
+
+                    if (valid)
+                    {
+                        for (TaxiPathNodeEntry const* waypoint : joinWaypoints)
+                            m_taxi.AddTaxiPathNode(*waypoint);
+                    }
+                    else
+                        sLog.outError("Player \"%s\": %zu taxi join waypoints for path %u node %u -> path %u node %u are invalid (null, wrong path or map); flying the plain join.",
+                            GetName(), joinWaypoints.size(), lastPath, inNode, nextPath, outNode);
+                }
+            }
+
             m_taxi.AddTaxiDestination(lastNode);
 
             lastNode = nextNode;
@@ -21150,6 +21283,27 @@ inline void UpdateVisibilityOf_helper(ObjectGuidSet& s64, GameObject* target)
     }
 }
 
+// DRT_FALL_FIX (2026-10-17): Map::UpdateActiveObjectVisibility() passes active
+// objects as WorldObject*, which used the generic helper above and put an
+// ACTIVE transport (e.g. the Deeprun Tram cars, spawn_flags & 1) into the
+// visible set after all. A later visibility pass then found the car beyond
+// visibility + grey distance of the rider's last known server position (a
+// client standing still on a tram sends no movement and is not a server-side
+// passenger) and destroyed the car the player was standing on: the client
+// dropped off and fell (proven by [DRTFALL] kind=out_of_range path=destroy
+// ~100 ms before ev=leave). Route game objects through the GameObject rule.
+template<>
+inline void UpdateVisibilityOf_helper(ObjectGuidSet& s64, WorldObject* target)
+{
+    if (target->IsGameObject())
+    {
+        UpdateVisibilityOf_helper(s64, static_cast<GameObject*>(target));
+        return;
+    }
+
+    s64.insert(target->GetObjectGuid());
+}
+
 template<class T>
 void RemoveBroadcastListener(T* target, Player* me)
 {
@@ -21360,6 +21514,7 @@ void Player::SetGroup(Group *group, int8 subgroup)
         m_group.link(group, this);
         m_group.setSubGroup((uint8)subgroup);
     }
+    std::atomic_store(&m_routeRosterSource, group ? group->GetRouteRosterSource() : nullptr);
 }
 
 void Player::SendInitialPacketsBeforeAddToMap()
@@ -22659,6 +22814,7 @@ void Player::SetBattleGroundRaid(Group* group, int8 subgroup)
 
     m_group.unlink();
     m_group.link(group, this);
+    std::atomic_store(&m_routeRosterSource, group->GetRouteRosterSource());
     m_group.setSubGroup((uint8)subgroup);
 }
 
@@ -22666,9 +22822,11 @@ void Player::RemoveFromBattleGroundRaid()
 {
     //remove existing reference
     m_group.unlink();
+    std::atomic_store(&m_routeRosterSource, std::shared_ptr<Group::RouteRosterSource const>());
     if (Group* group = GetOriginalGroup())
     {
         m_group.link(group, this);
+        std::atomic_store(&m_routeRosterSource, group->GetRouteRosterSource());
         m_group.setSubGroup(GetOriginalSubGroup());
     }
     SetOriginalGroup(nullptr);

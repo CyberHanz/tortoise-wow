@@ -10,20 +10,59 @@
 
 namespace ai
 {
+    // TURNIN_RELIABLE_N1_20261025 (TurnInReliable.h): organic TESTBOT without a
+    // real player master. Call only after a cheap name/roll check.
+    bool IsOrganicRpgBot(PlayerbotAI* ai);
+
+    // QUEST_TURNIN_PRIO_20261027 (TurnInReliable.h): the rpg target is the
+    // own active quest giver/taker trip target (TRAVEL or WORK). Call only for
+    // an organic bot (IsOrganicRpgBot). questStepValid: the hand-in (taker
+    // trip) or an accept (giver trip) is possible at that npc now.
+    bool OrganicOwnQuestRpgTarget(PlayerbotAI* ai, bool& questStepValid);
+
+    // FOLLOWER_TURNIN_V4_20261029 (FollowerTurnIn.h): organic TESTBOT follower
+    // (in a group, not the leader, no real player master).
+    bool FollowerTurnInApplies(PlayerbotAI* ai);
+    // A quest taker this follower can hand a quest in to now, within range of
+    // the follower, leader near. Call only when FollowerTurnInApplies.
+    bool FollowerTurnInTargetValid(PlayerbotAI* ai, GuidPosition target);
+    // FollowerTurnInApplies, keep counter not exhausted, target valid.
+    bool FollowerTurnInActiveTarget(PlayerbotAI* ai, GuidPosition target);
+    // The nearest valid taker among "possible rpg targets" when a direct pick
+    // is allowed now (applies, keep counter, pick cooldown); empty otherwise.
+    GuidPosition FollowerTurnInPick(PlayerbotAI* ai);
+    // Stamps the pick cooldown after a direct pick.
+    void FollowerTurnInNotePick(PlayerbotAI* ai);
+
     class RpgHelper : public AiObject
     {
     public:
         RpgHelper(PlayerbotAI* ai) : AiObject(ai) {}
 
         void BeforeExecute();
+        // QUEST_TURNIN_DIAG_20261027: the rpg sub action this helper belongs to.
+        void SetOwner(Action* action) { owner = action; }
         void AfterExecute(bool doDelay = true,  bool waitForGroup = false, std::string nextAction = "rpg");
+        // RPG_REPEAT_GUARD_20261122: AfterExecute for idle actions (stay, work,
+        // emote): ends the visit after RpgMaxIdleTime seconds of idling.
+        void AfterIdleExecute();
         void OnCancel() { resetFacing(guidP()); if (bot->GetTradeData()) bot->TradeCancel(true); };
 
         virtual GuidPosition guidP() { return AI_VALUE(GuidPosition, "rpg target"); }
         virtual ObjectGuid guid() { return (ObjectGuid)guidP(); }        
         virtual bool InRange() { return AI_VALUE2(float, "distance", "rpg target") <= INTERACTION_DISTANCE * 1.5; }
         void setDelay(bool waitForGroup);
+        // QUEST_RPG_FOCUS_R6_20261024: shorter pause after a quest accept/hand-in (organic solo bot).
+        void setQuestDelay();
+        // TURNIN_RELIABLE_N1_20261025: a quest can be handed in at the rpg target now.
+        bool HasValidTurnIn();
+        // TURNIN_RELIABLE_N1_20261025: failed hand-ins in a row ("manual int" "turnin keep").
+        int32 TurnInFailures();
     private:
+        // QUEST_TURNIN_DIAG_20261027: one line per bot per minute when an
+        // organic bot runs an rpg sub action at its own quest giver/taker.
+        void QuestTurnInDiag();
+        Action* owner = nullptr;
         void setFacingTo(GuidPosition guidPosition);
         void setFacing(GuidPosition guidPosition);
         void resetFacing(GuidPosition guidPosition);
@@ -37,17 +76,22 @@ namespace ai
         std::unique_ptr<RpgHelper> rpg;
     };
 
+    // FACILITY_VISIT_20261030 (FacilityVisit.h): a facility action ("trainer",
+    // "ah", "mail", "sell", "buy", "repair") run at the npc of the bot's own
+    // facility WORK is counted for the FacilityVisit line. Nothing else.
+    void NoteFacilityRpgAction(PlayerbotAI* ai, std::string const& actionName, bool success);
+
     class RpgSubAction : public Action, public RpgEnabled
     {
     public:
-        RpgSubAction(PlayerbotAI* ai, std::string name = "rpg sub") : Action(ai, name), RpgEnabled(ai) {}
+        RpgSubAction(PlayerbotAI* ai, std::string name = "rpg sub") : Action(ai, name), RpgEnabled(ai) { rpg->SetOwner(this); } // QUEST_TURNIN_DIAG_20261027
 
         //Long range is possible?
         virtual bool isPossible() override { return rpg->guidP() && rpg->guidP().GetWorldObject(bot->GetInstanceId());}
         //Short range can we do the action now?
         virtual bool isUseful() override { return rpg->InRange(); }
 
-        virtual bool Execute(Event& event) override { rpg->BeforeExecute();  bool doAction = ai->DoSpecificAction(ActionName(), ActionEvent(event), true); rpg->AfterExecute(doAction, true); DoDelay(); return doAction; }
+        virtual bool Execute(Event& event) override { rpg->BeforeExecute();  bool doAction = ai->DoSpecificAction(ActionName(), ActionEvent(event), true); NoteFacilityRpgAction(ai, ActionName(), doAction); rpg->AfterExecute(doAction, true); DoDelay(); return doAction; }
 
         virtual std::string GetRpgActionName() const { return "generic rpg action"; };
     protected:
@@ -65,7 +109,7 @@ namespace ai
 
         virtual std::string GetRpgActionName() const override { return "idling near"; };
 
-        virtual bool Execute(Event& event) override { rpg->BeforeExecute(); if (bot->GetPlayerMenu()) bot->GetPlayerMenu()->CloseGossip(); rpg->AfterExecute(); DoDelay(); return true; };
+        virtual bool Execute(Event& event) override { rpg->BeforeExecute(); if (bot->GetPlayerMenu()) bot->GetPlayerMenu()->CloseGossip(); rpg->AfterIdleExecute(); DoDelay(); return true; };
     };   
 
     class RpgWorkAction : public RpgSubAction
@@ -77,7 +121,7 @@ namespace ai
 
         virtual std::string GetRpgActionName() const override { return "working next to"; };
 
-        virtual bool Execute(Event& event) override { rpg->BeforeExecute(); bot->HandleEmoteCommand(EMOTE_STATE_USESTANDING); rpg->AfterExecute(); DoDelay(); return true; };
+        virtual bool Execute(Event& event) override { rpg->BeforeExecute(); bot->HandleEmoteCommand(EMOTE_STATE_USESTANDING); rpg->AfterIdleExecute(); DoDelay(); return true; };
     };
 
     class RpgEmoteAction : public RpgSubAction
@@ -135,9 +179,13 @@ namespace ai
     {
     public:
         RpgStartQuestAction(PlayerbotAI* ai, std::string name = "rpg start quest") : RpgSubAction(ai, name) {}
-        virtual bool Execute(Event& event) override { rpg->BeforeExecute();  bool doAction = ai->DoSpecificAction(ActionName(), ActionEvent(event), true); rpg->AfterExecute(doAction, true, ""); DoDelay(); return doAction; }
+        // QUEST_RPG_FOCUS_R6_20261024: setQuestDelay after AfterExecute (also used by RpgEndQuestAction).
+        virtual bool Execute(Event& event) override { rpg->BeforeExecute();  bool doAction = ai->DoSpecificAction(ActionName(), ActionEvent(event), true); rpg->AfterExecute(doAction, true, ""); if (doAction) rpg->setQuestDelay(); DoDelay(); OnQuestAction(doAction); return doAction; }
 
         virtual std::string GetRpgActionName() const override { return "starting a quest at"; };
+    protected:
+        // TURNIN_RELIABLE_N1_20261025: called once after the quest action (no-op here).
+        virtual void OnQuestAction(bool /*done*/) {}
     private:
         virtual std::string ActionName() override { return "accept all quests"; }
         virtual Event ActionEvent(Event event) override {WorldPacket p(CMSG_QUESTGIVER_ACCEPT_QUEST); p << rpg->guid(); p.rpos(0);  return  Event("rpg action", p); }
@@ -149,6 +197,12 @@ namespace ai
         RpgEndQuestAction(PlayerbotAI* ai, std::string name = "rpg end quest") : RpgStartQuestAction(ai, name) {}
 
         virtual std::string GetRpgActionName() const override { return "handing in a quest at"; };
+    protected:
+        // TURNIN_RELIABLE_N1_20261025: the organic keep counter (reset on a
+        // hand-in, +1 on a failed one). Others: nothing.
+        virtual void OnQuestAction(bool done) override;
+        // QUEST_TURNIN_EXEC_DIAG_20261027: executed / rewarded-in-memory line.
+        void LogEndQuestExec(bool done, int32 keepBefore, int32 keepAfter);
     private:
         virtual std::string ActionName() override { return "talk to quest giver"; }
         virtual Event ActionEvent(Event event) override { WorldPacket p(CMSG_QUESTGIVER_COMPLETE_QUEST); p << rpg->guid(); p.rpos(0);  return  Event("rpg action", p); }

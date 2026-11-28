@@ -27,7 +27,8 @@ namespace ai
     // zero new fields to PlayerbotAI itself.
     //
     // Only ever holds a raw ObjectGuid (as uint64) + an expiry timestamp + a
-    // small consecutive-failure counter -- NEVER a Player*, per Hans's
+    // small consecutive-failure counter + autoGrouped/requesterGuid for a
+    // membership this command itself created -- NEVER a Player*, per Hans's
     // explicit requirement ("speaker-GUID als target, geen Player*
     // bewaren"). The live Player* is resolved fresh from that raw GUID on
     // every single use -- see ComeToSpeakerChecks::ResolveSpeaker() -- and
@@ -39,12 +40,16 @@ namespace ai
             uint64 speakerGuid = 0;
             time_t expiresAt = 0;
             uint32 failedAttempts = 0;
+            bool autoGrouped = false;
+            uint64 requesterGuid = 0;
         };
 
         // Starts (or restarts -- e.g. the player repeats the command) a
         // pending "come to speaker" travel for this bot. Always resets
-        // failedAttempts to 0.
-        void Set(PlayerbotAI* ai, uint64 speakerGuid, time_t expiresAt);
+        // failedAttempts to 0. autoGrouped is true only when ComeToSpeaker
+        // itself created or joined a group for this request; requesterGuid
+        // is the real player that membership belongs to.
+        void Set(PlayerbotAI* ai, uint64 speakerGuid, time_t expiresAt, bool autoGrouped = false, uint64 requesterGuid = 0);
 
         // Fills `out` and returns true if this bot currently has a pending
         // "come to speaker" state. Returns false (leaves `out` untouched) if
@@ -57,5 +62,7 @@ namespace ai
 
         // Removes the pending state entirely.
         void Clear(PlayerbotAI* ai);
+        // Expire on the bot's AI owner even when the noncombat action is idle.
+        bool Expire(PlayerbotAI* ai, time_t now);
     }
 }

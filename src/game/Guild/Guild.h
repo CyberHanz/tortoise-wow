@@ -22,6 +22,8 @@
 #ifndef MANGOSSERVER_GUILD_H
 #define MANGOSSERVER_GUILD_H
 
+#include <shared_mutex>
+#include <mutex>
 #include "Common.h"
 #include "Item.h"
 #include "ObjectAccessor.h"
@@ -265,6 +267,22 @@ class Guild
         bool AddGMListener(Player* gm);
 
         uint32 GetMemberSize() const { return members.size(); }
+
+        // Safe cross-thread copy used by GuildMgr while it also protects
+        // this Guild object's lifetime.
+        void GetThreadSafeTriggerSnapshot(uint32& memberCount,
+                                          ObjectGuid& leaderGuid) const;
+
+        // Copy only stable GUID values while the member container is locked.
+        // Callers must resolve Players separately under Player-holder lifetime
+        // protection; no MemberSlot* or Player* escapes this snapshot.
+        void GetThreadSafeMemberGuidsSnapshot(
+            std::vector<ObjectGuid>& memberGuids) const;
+
+        bool GetThreadSafeMemberRankSnapshot(ObjectGuid const& memberGuid,
+                                             uint32& rankId,
+                                             uint32& ranksSize) const;
+
         uint32 GetAccountsNumber();
 
         bool LoadGuildFromDB(QueryResult *guildDataResult);
@@ -392,6 +410,11 @@ class Guild
         std::unique_ptr<WorldPacket> m_cachedRosterPacket;
         std::unique_ptr<WorldPacket> m_cachedOfficerRosterPacket;
         uint32 m_cacheTimer = CacheExpiryMs;
+
+        // Protects the small piece of Guild state read by map-worker
+        // triggers while the world thread can add/remove members or
+        // change the guild leader.
+        mutable std::shared_mutex m_memberSnapshotMutex;
 
         MemberList members;
         std::unordered_set<uint32> m_onlineMemberCache;

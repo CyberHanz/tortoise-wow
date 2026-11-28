@@ -33,6 +33,9 @@ namespace ai
     protected:
         virtual bool AddLoot(Player* requester, ObjectGuid guid);
         virtual bool Execute(Event& event) override;
+        // Set only by AddQuestObjectLootAction so AddLoot can count quest
+        // rejects without inspecting corpses and skill nodes.
+        bool questGatherDiag = false;
 
 #ifdef GenerateBotHelp
         virtual std::string GetHelpName() { return "add all loot"; }
@@ -44,6 +47,19 @@ namespace ai
         virtual std::vector<std::string> GetUsedActions() { return {}; }
         virtual std::vector<std::string> GetUsedValues() { return {"nearest game objects no los", "nearest corpses", "bag space"}; }
 #endif 
+    };
+
+    class AddQuestObjectLootAction : public AddAllLootAction
+    {
+    public:
+        AddQuestObjectLootAction(PlayerbotAI* ai) : AddAllLootAction(ai, "add quest object loot") {}
+        bool isUseful() override;
+        // True when an incomplete quest still needs a game object, or an item
+        // that a game object can give. Mob-only item drops do not qualify.
+        static bool HasPendingGatherObjective(PlayerbotAI* ai);
+
+    private:
+        bool Execute(Event& event) override;
     };
 
     class AddGatheringLootAction : public AddAllLootAction

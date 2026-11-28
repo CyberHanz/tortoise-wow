@@ -1046,7 +1046,7 @@ namespace MMAP
                 meshData.offMeshConnectionRads.append(size);       // agent size equivalent
                 // can be used same way as polygon flags
                 meshData.offMeshConnectionsAreas.append((unsigned char)0xFF);
-                meshData.offMeshConnectionsFlags.append((unsigned short)0xFF);  // all movement masks can make this path
+                meshData.offMeshConnectionsFlags.append((unsigned short)NAV_GROUND);
             }
 
         }

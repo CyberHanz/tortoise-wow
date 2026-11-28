@@ -21,6 +21,7 @@
 #include <G3D/Quat.h>
 #include "spline.h"
 #include <unordered_set>
+#include <map>
 #include "DBCStores.h"
 
 struct KeyFrame;
@@ -82,7 +83,22 @@ struct TransportTemplate
 };
 
 
-struct TransportAnimation;  // Defined in src/modules/PlayerBots/cmangos-compat-shim.h.
+// Animation of a GAMEOBJECT_TYPE_TRANSPORT (elevator/tram), keyed by time in ms.
+// Same shape as cmangos (Maps/TransportMgr.h) so the playerbots module can use it directly.
+typedef std::map<uint32, TransportAnimationEntry const*> TransportPathContainer;
+
+struct TransportAnimation
+{
+    TransportAnimation() : TotalTime(0) { }
+
+    TransportPathContainer Path;
+    uint32 TotalTime;
+
+    TransportAnimationEntry const* GetPrevAnimNode(uint32 time) const;
+    TransportAnimationEntry const* GetNextAnimNode(uint32 time) const;
+};
+
+typedef std::map<uint32, TransportAnimation> TransportAnimationContainer;
 
 class TransportMgr
 {
@@ -90,9 +106,17 @@ class TransportMgr
 
     public:
 
-        // bot calls GetTransportAnimInfo for elevator pathing.
-        // Penqle has no TransportAnim.dbc; stub returns nullptr.
-        TransportAnimation const* GetTransportAnimInfo(uint32 /*entry*/) const { return nullptr; }
+        // Builds the per-entry animations from TransportAnimation.dbc.
+        void LoadTransportAnimationAndRotation();
+
+        // Animation of a type-11 transport entry, nullptr if it has none.
+        TransportAnimation const* GetTransportAnimInfo(uint32 entry) const
+        {
+            TransportAnimationContainer::const_iterator itr = m_transportAnimations.find(entry);
+            if (itr != m_transportAnimations.end())
+                return &itr->second;
+            return nullptr;
+        }
 
         void Unload();
 
@@ -133,6 +157,11 @@ class TransportMgr
 
         // Container for all ship transports
         std::unordered_set<Transport*> m_shipTransports;
+
+        void AddPathNodeToTransport(uint32 transportEntry, uint32 timeSeg, TransportAnimationEntry const* node);
+
+        // Elevator/tram animations by gameobject entry
+        TransportAnimationContainer m_transportAnimations;
 };
 
 extern TransportMgr sTransportMgr;

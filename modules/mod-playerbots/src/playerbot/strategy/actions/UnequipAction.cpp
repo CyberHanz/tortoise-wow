@@ -3,6 +3,7 @@
 #include "UnequipAction.h"
 
 #include "playerbot/strategy/values/ItemCountValue.h"
+#include "playerbot/strategy/values/ItemUsageValue.h"
 
 using namespace ai;
 
@@ -42,7 +43,7 @@ void UnequipAction::UnequipItem(PlayerbotAI* ai, Player* requester, Item* item, 
     bot->GetSession()->HandleAutoStoreBagItemOpcode(packet);
 
     RESET_AI_VALUE2(ItemUsage, "item usage", ItemQualifier(item).GetQualifier());
-
+    ItemUsageValue::InvalidateFutureGearCache(bot->GetGUIDLow());
 
     if (!silent)
     {

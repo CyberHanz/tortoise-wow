@@ -210,6 +210,9 @@ enum eConfigUInt32Values
     CONFIG_UINT32_MAP_IDLE_AI_ADVANCE,
     CONFIG_UINT32_MAP_IDLE_AI_MAX_DEFERRAL,
     CONFIG_UINT32_MAP_IDLE_AI_RECOVERY,
+    CONFIG_UINT32_MAP_IDLE_AI_FAIR_CURSOR,              // AI_SCHED_FAIR_20261019
+    CONFIG_UINT32_MAP_IDLE_AI_SLACK_MAX,                // AI_MAP_SLACK_BUDGET_20261106
+    CONFIG_UINT32_MAP_IDLE_AI_SLACK_MARGIN,             // AI_MAP_SLACK_BUDGET_20261106
     CONFIG_UINT32_ADAPTIVE_MEMORY_SOFT,
     CONFIG_UINT32_ADAPTIVE_MEMORY_HARD,
     CONFIG_UINT32_ADAPTIVE_MEMORY_RECOVER,
@@ -470,6 +473,16 @@ enum eConfigUInt32Values
     CONFIG_UINT32_LFT_BOTFILL_LEVEL_BELOW,
     CONFIG_UINT32_LFT_BOTFILL_LEVEL_BELOW_HEALER,
     CONFIG_UINT32_LFT_BOTFILL_LEVEL_ABOVE,
+    CONFIG_UINT32_DYNAMIC_EXTRA_SPAWN_LOG,
+    CONFIG_UINT32_DYNAMIC_EXTRA_SPAWN_INTERVAL_MS,
+    CONFIG_UINT32_DYNAMIC_EXTRA_SPAWN_PLAYERS_THRESHOLD,
+    CONFIG_UINT32_DYNAMIC_EXTRA_SPAWN_PLAYERS_LEVELDIFF,
+    CONFIG_UINT32_DYNAMIC_EXTRA_SPAWN_EXTRA_PER_PLAYER,
+    CONFIG_UINT32_DYNAMIC_EXTRA_SPAWN_MAX_PER_AREA,
+    CONFIG_UINT32_DYNAMIC_EXTRA_SPAWN_MAX_PER_MAP,
+    CONFIG_UINT32_DYNAMIC_EXTRA_SPAWN_MAX_LEVEL,
+    CONFIG_UINT32_DYNAMIC_EXTRA_SPAWN_LIFETIME_MS,
+    CONFIG_UINT32_DYNAMIC_EXTRA_SPAWN_MAX_PER_PASS,
     CONFIG_UINT32_VALUE_COUNT
 };
 
@@ -593,6 +606,10 @@ enum eConfigFloatValues
     CONFIG_FLOAT_SCALAR_MIN_20MAN_DMG,
     CONFIG_FLOAT_SCALAR_MIN_40MAN_HP,
     CONFIG_FLOAT_SCALAR_MIN_40MAN_DMG,
+    // Minimum small activation radius for eligible active non-player creatures.
+    CONFIG_FLOAT_MAP_ACTIVE_CREATURE_SMALL_RADIUS_MIN,
+    CONFIG_FLOAT_DYNAMIC_EXTRA_SPAWN_RANGE,
+    CONFIG_FLOAT_DYNAMIC_EXTRA_SPAWN_SPAWN_RADIUS,
     CONFIG_FLOAT_VALUE_COUNT
 };
 
@@ -782,6 +799,18 @@ enum eConfigBoolValues
     // Remove navmesh tiles again at runtime. Off by default, see
     // MMapManager::unloadMap.
     CONFIG_BOOL_MMAP_TILE_UNLOAD,
+    // Continent active non-player creatures: use a small cell-activation radius
+    // for safe (alive, idle, unscripted) creatures. Off by default.
+    CONFIG_BOOL_MAP_ACTIVE_CREATURE_SMALL_RADIUS,
+    // Continent TD21-SAFE ForceActive doorflag/largego game objects mark only
+    // their own cell for updates. Off by default.
+    CONFIG_BOOL_MAP_FORCE_ACTIVE_GO_SELF_ONLY,
+    // Audited safe-script SPAWN_FLAG_ACTIVE creatures may pass the TD20
+    // scripted gate (requires CONFIG_BOOL_MAP_ACTIVE_CREATURE_SMALL_RADIUS). Off by default.
+    CONFIG_BOOL_MAP_ACTIVE_CREATURE_SAFE_SCRIPT_SMALL_RADIUS,
+    // Temporary extra ordinary mobs under local player pressure. Off by default.
+    CONFIG_BOOL_DYNAMIC_EXTRA_SPAWN_ENABLE,
+    CONFIG_BOOL_DYNAMIC_EXTRA_SPAWN_CONTINENT_ONLY,
     CONFIG_BOOL_VALUE_COUNT
 };
 
@@ -970,6 +999,7 @@ class World
         // module hook objects. The per-tick driver is WorldScript::OnUpdate and the
         // post-load work is WorldScript::OnStartup, both fired from World.cpp.
         void InitPlayerbotsAtStartup();
+        bool RunBotGroupTestCleanup(std::string const& mode); // BOT_GROUP_TEST_CLEANUP_20261111
         uint32 GetCurrentMSTime() const;
         // Measured tick intervals in milliseconds; max/average share 50 ticks.
         uint32 GetMaxDiff() const { return m_tickDiffs.Maximum(); }

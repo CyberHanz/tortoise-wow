@@ -37,13 +37,16 @@ bool GiveItemAction::Execute(Event& event)
         InventoryResult msg = receiver->CanStoreItem(NULL_BAG, NULL_SLOT, dest, item, false);
         if (msg == EQUIP_ERR_OK)
         {
+            ItemPrototype const* givenProto = item->GetProto(); // UAF_MOVEITEM_RETURN_20261026: read before the move, a stack merge may delete item
+            uint32 givenCount = item->GetCount();               // UAF_MOVEITEM_RETURN_20261026
             bot->MoveItemFromInventory(item->GetBagSlot(), item->GetSlot(), true);
             item->SetOwnerGuid(target->GetObjectGuid());
-            receiver->MoveItemToInventory(dest, item, true);
+            Item* stored = // UAF_MOVEITEM_RETURN_20261026: returned stack (item itself or merge target); item may be deleted
+            receiver->MoveItemToInventory(dest, item, true, true); // INV_SAVE_DUPKEY_20261026: item already in character_inventory -> CHANGED (UPDATE), not NEW (INSERT); same as core Trade
             moved = true;
 
             std::ostringstream out;
-            out << "Got " << chat->formatItem(item, item->GetCount()) << " from " << bot->GetName();
+            out << "Got " << (stored ? chat->formatItem(stored, givenCount) : chat->formatItem(givenProto, givenCount)) << " from " << bot->GetName(); // UAF_MOVEITEM_RETURN_20261026
             receiverAi->TellPlayerNoFacing(requester, out.str(), PlayerbotSecurityLevel::PLAYERBOT_SECURITY_ALLOW_ALL, false);
         }
         else

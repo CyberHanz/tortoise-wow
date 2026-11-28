@@ -372,7 +372,7 @@ struct Loot
 
         m_playerNonQuestNonFFAConditionalItems.clear();
 
-        m_playersLooting.clear();
+        ClearLooters();
         items.clear();
         gold = 0;
         unlootedCount = 0;
@@ -396,6 +396,12 @@ struct Loot
     void NotifyMoneyRemoved();
     void AddLooter(Player* player);
     void RemoveLooter(Player* player);
+    void ForgetLooter(ObjectGuid guid) { m_playersLooting.erase(guid); }
+    void ClearLooters()
+    {
+        m_playersLooting.clear();
+        groupLeaderGuid.Clear();
+    }
     bool HasPlayersLooting() const { return !m_playersLooting.empty(); }
     const auto& GetLootingPlayers() const { return m_playersLooting; }
 
@@ -413,11 +419,18 @@ struct Loot
 
     // TrinityCore
     bool hasItemFor(Player* player) const;
+    // FFA and conditional copies only. Quest slots are not a chest hold:
+    // a shared quest count can stay raised while the loot packet is empty.
+    bool hasNonQuestItemFor(Player* player) const;
     bool hasOverThresholdItem() const;
     bool IsAllowedLooter(ObjectGuid guid, bool doPersonalCheck = true) const;
     bool IsOriginalLooter(ObjectGuid guid) { return IsAllowedLooter(guid, false); }
 
     void FillNotNormalLootFor(Player* player);
+
+    // Mark quest slots an online owner can no longer receive. Offline owners and
+    // players who still qualify keep the slot. The count is recomputed afterwards.
+    void ReleaseUnclaimableLoot();
 
     uint32 GetTeam() const { return m_groupTeam; }
     void SetTeam(Team team) { m_groupTeam = team; }
@@ -430,6 +443,8 @@ struct Loot
         QuestItemList* FillFFALoot(Player* player);
         QuestItemList* FillQuestLoot(Player* player);
         QuestItemList* FillNonQuestNonFFAConditionalLoot(Player* player);
+        // Set unlootedCount from slots someone can still receive.
+        void TrimUnlootedCount();
 
         typedef std::set<ObjectGuid> PlayersLooting;
         PlayersLooting m_playersLooting;

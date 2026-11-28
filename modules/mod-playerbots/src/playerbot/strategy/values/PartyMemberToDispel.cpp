@@ -1,6 +1,7 @@
 
 #include "playerbot/playerbot.h"
 #include "PartyMemberToDispel.h"
+#include "playerbot/PartySearchDiag.h"
 
 #include "playerbot/ServerFacade.h"
 using namespace ai;
@@ -27,6 +28,7 @@ private:
 
 Unit* PartyMemberToDispel::Calculate()
 {
+    party_search_diag::Scope profile(*bot, "party_member_to_dispel");
     uint32 dispelType = atoi(qualifier.c_str());
 
     PartyMemberToDispelPredicate predicate(ai, dispelType);

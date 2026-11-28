@@ -12,6 +12,11 @@ namespace ai
         bool Sell(Player* requester, FindItemVisitor* visitor);
         bool Sell(Player* requester, Item* item);
 
+    private:
+        // QUEST_ITEM_PROTECT_20261024: false only while a real player's own "sell" command runs.
+        bool protectQuestItems = true;
+    public:
+
 #ifdef GenerateBotHelp
         virtual std::string GetHelpName() { return "sell"; } //Must equal iternal name
         virtual std::string GetHelpDescription()

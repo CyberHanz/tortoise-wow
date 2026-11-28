@@ -20,7 +20,8 @@ namespace
     std::string Encode(const ComeToSpeakerState::Pending& pending)
     {
         std::ostringstream out;
-        out << pending.speakerGuid << '|' << (int64)pending.expiresAt << '|' << pending.failedAttempts;
+        out << pending.speakerGuid << '|' << (int64)pending.expiresAt << '|' << pending.failedAttempts
+            << '|' << (pending.autoGrouped ? 1 : 0) << '|' << pending.requesterGuid;
         return out.str();
     }
 
@@ -41,7 +42,25 @@ namespace
         {
             out.speakerGuid = std::stoull(raw.substr(0, p1));
             out.expiresAt = (time_t)std::stoll(raw.substr(p1 + 1, p2 - p1 - 1));
-            out.failedAttempts = (uint32)std::stoul(raw.substr(p2 + 1));
+
+            size_t p3 = raw.find('|', p2 + 1);
+            if (p3 == std::string::npos)
+            {
+                out.failedAttempts = (uint32)std::stoul(raw.substr(p2 + 1));
+                out.autoGrouped = false;
+                out.requesterGuid = out.speakerGuid;
+            }
+            else
+            {
+                out.failedAttempts = (uint32)std::stoul(raw.substr(p2 + 1, p3 - p2 - 1));
+                size_t p4 = raw.find('|', p3 + 1);
+                if (p4 == std::string::npos)
+                    return false;
+                out.autoGrouped = std::stoul(raw.substr(p3 + 1, p4 - p3 - 1)) != 0;
+                out.requesterGuid = std::stoull(raw.substr(p4 + 1));
+                if (!out.requesterGuid)
+                    out.requesterGuid = out.speakerGuid;
+            }
         }
         catch (const std::exception&)
         {
@@ -55,12 +74,14 @@ namespace
     }
 }
 
-void ComeToSpeakerState::Set(PlayerbotAI* ai, uint64 speakerGuid, time_t expiresAt)
+void ComeToSpeakerState::Set(PlayerbotAI* ai, uint64 speakerGuid, time_t expiresAt, bool autoGrouped, uint64 requesterGuid)
 {
     Pending pending;
     pending.speakerGuid = speakerGuid;
     pending.expiresAt = expiresAt;
     pending.failedAttempts = 0;
+    pending.autoGrouped = autoGrouped;
+    pending.requesterGuid = requesterGuid ? requesterGuid : speakerGuid;
 
     ai->GetAiObjectContext()->GetValue<std::string>(STATE_KEY)->Set(Encode(pending));
 }
@@ -84,4 +105,15 @@ void ComeToSpeakerState::SetFailedAttempts(PlayerbotAI* ai, uint32 failedAttempt
 void ComeToSpeakerState::Clear(PlayerbotAI* ai)
 {
     ai->GetAiObjectContext()->GetValue<std::string>(STATE_KEY)->Reset();
+}
+
+bool ComeToSpeakerState::Expire(PlayerbotAI* ai, time_t now)
+{
+    Pending pending;
+    if (!Get(ai, pending) || now <= pending.expiresAt)
+        return false;
+
+    Clear(ai);
+    ai->ChangeStrategy("-come to once", BotState::BOT_STATE_NON_COMBAT);
+    return true;
 }

@@ -7,6 +7,7 @@
 #include "BoundedBotThrottle.h"
 #include "ArchitectureDiagnostics.h"
 #include "Ai/Dungeon/DungeonClear/Util/NavmeshSnap.h"
+#include "Ai/Dungeon/DungeonClear/Util/DcSameInstance.h"
 #include "CellImpl.h"
 #include "Ai/Dungeon/DungeonClear/Data/DcNeverTargetRegistry.h"
 #include "GridNotifiers.h"
@@ -1162,7 +1163,7 @@ namespace
             Player* member = ref->GetSource();
             if (!member || member == leader)
                 continue;
-            if (member->GetMapId() != leader->GetMapId())
+            if (!DcSameInstance(leader, member))
                 continue;
             apply(member);
         }

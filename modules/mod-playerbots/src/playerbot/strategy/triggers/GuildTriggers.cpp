@@ -7,35 +7,57 @@ using namespace ai;
 
 bool LeaveLargeGuildTrigger::IsActive()
 {
-	if (!bot->GetGuildId())
-		return false;
+    uint32 guildId = bot->GetGuildId();
+    if (!guildId)
+        return false;
 
-	if (ai->HasActivePlayerMaster())
-		return false;
+    if (ai->HasActivePlayerMaster())
+        return false;
 
-	if (ai->IsAlt())
-		return false;
+    if (ai->IsAlt())
+        return false;
 
-	Guild* guild = sGuildMgr.GetGuildById(bot->GetGuildId());
+    uint32 members = 0;
+    ObjectGuid leaderGuid;
 
-	if (guild->GetMemberSize() >= 1000) //Try to prevent guild overflow.
-		return true;
+    // Do not keep a raw Guild* on this map-worker thread. GuildMgr keeps
+    // the guild alive until this small snapshot has been copied.
+    if (!sGuildMgr.GetGuildTriggerSnapshot(guildId, members, leaderGuid))
+        return false;
 
-	if (!sPlayerbotAIConfig.randomBotGuildNearby)
-		return false;
+    if (members >= 1000) // Try to prevent guild overflow.
+        return true;
 
-	if (ai->IsInRealGuild())
-		return false;
+    if (!sPlayerbotAIConfig.randomBotGuildNearby)
+        return false;
 
-	Player* leader = sObjectMgr.GetPlayer(guild->GetLeaderGuid());
+    if (ai->IsInRealGuild())
+        return false;
 
-	//Only leave the guild if we know the leader is not a real player.
-	if (!leader || !GetBotAI(leader) || GetBotAI(leader)->IsRealPlayer())
-		return false;
+    // The guild snapshot only gives us a GUID. Resolve the leader while
+    // holding the global Player holder read-lock for the complete
+    // lookup + PlayerbotAI inspection, so logout/delete cannot destroy
+    // the Player underneath this worker thread.
+    {
+        HashMapHolder<Player>::ReadGuard guard(HashMapHolder<Player>::GetLock());
 
-	uint32 members = guild->GetMemberSize();
-	uint32 maxMembers = ai->GetMaxPreferedGuildSize();
+        auto& players = HashMapHolder<Player>::GetContainer();
+        auto itr = players.find(leaderGuid);
+        if (itr == players.end())
+            return false;
 
-	return members > maxMembers;
+        Player* leader = itr->second;
+        if (!leader || !leader->IsInWorld())
+            return false;
+
+        PlayerbotAI* leaderAi = GetBotAI(leader);
+
+        // Only leave the guild if we know the leader is a bot.
+        if (!leaderAi || leaderAi->IsRealPlayer())
+            return false;
+    }
+
+    uint32 maxMembers = ai->GetMaxPreferedGuildSize();
+    return members > maxMembers;
 }
 

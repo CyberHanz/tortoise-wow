@@ -146,19 +146,61 @@ struct CmangosSpellTemplateProxy
 inline CmangosSpellTemplateProxy sSpellTemplate;
 
 // Singleton-like wrapper for cmangos's sItemStorage. Forwards to sObjectMgr.GetItemPrototype().
-// Iteration-upper-bound stubs (this proxy + CmangosCreatureStorageProxy,
-// CmangosGOStorageProxy, CmangosFactionStoreProxy, CmangosAreaTriggerStoreProxy
-// below): cmangos's stores expose GetMaxEntry/GetNumRows; Penqle's don't have
-// a tight maximum. The bot module only uses these as upper bounds for
-// `for (i=0; i<max; ++i) LookupEntry(i)` scans where LookupEntry returns
-// nullptr for unknown ids — so a generous overestimate is safe (a few thousand
-// wasted lookups during one-shot init). Bump if a future caller actually
-// depends on a tight bound.
+// Iteration-upper-bound stubs (CmangosFactionStoreProxy,
+// CmangosAreaTriggerStoreProxy below): cmangos's stores expose
+// GetMaxEntry/GetNumRows; Penqle's don't have a tight maximum.
+//
+// TEMPLATE_RANGE_C1_20261025: the item, creature and gameobject proxies no
+// longer return a fixed 100000/100000/200000. Tortoise has templates far above
+// those numbers (gameobjects up to 7000035), and every scan silently skipped
+// them. GetMaxEntry() is now the real highest existing entry + 1 and
+// GetEntries() lists the existing entries in ascending order.
+// GetLegacyMaxEntry() is the old number, kept only as the legacy compatibility
+// threshold for bots that are not organic TESTBOTs (shared RNDBOT data stays
+// exactly as before); it is not a limit for organic TESTBOTs.
+#include <algorithm>
+#include <atomic>
+#include <vector>
+#include "src/playerbot/TemplateRange.h"
+namespace cmangos_template_range
+{
+    // Highest key + 1, cached per container size (template stores only change
+    // on a reload). O(1) after the first call.
+    template<class M>
+    uint32 MaxKeyPlusOne(M const& store, std::atomic<uint64>& cache)
+    {
+        uint64 const cached = cache.load(std::memory_order_relaxed);
+        uint32 const size = uint32(store.size());
+        if (cached && uint32(cached >> 32) == size)
+            return uint32(cached);
+        uint32 maxPlusOne = 0;
+        for (auto const& kv : store)
+            if (uint32(kv.first) + 1 > maxPlusOne)
+                maxPlusOne = uint32(kv.first) + 1;
+        if (size)
+            cache.store((uint64(size) << 32) | maxPlusOne, std::memory_order_relaxed);
+        return maxPlusOne;
+    }
+
+    template<class M>
+    std::vector<uint32> SortedKeys(M const& store)
+    {
+        std::vector<uint32> keys;
+        keys.reserve(store.size());
+        for (auto const& kv : store)
+            keys.push_back(uint32(kv.first));
+        std::sort(keys.begin(), keys.end());
+        return keys;
+    }
+}
 struct CmangosItemStorageProxy
 {
     template<typename T = ItemPrototype>
     T const* LookupEntry(uint32 id) const { return sObjectMgr.GetItemPrototype(id); }
-    uint32 GetMaxEntry() const { return 100000; }
+    uint32 GetMaxEntry() const { return cmangos_template_range::MaxKeyPlusOne(sObjectMgr.GetItemPrototypeMap(), maxEntryCache); }
+    std::vector<uint32> GetEntries() const { return cmangos_template_range::SortedKeys(sObjectMgr.GetItemPrototypeMap()); }
+    uint32 GetLegacyMaxEntry() const { return ai::template_range::kLegacyRndbotItemBound; }
+    static inline std::atomic<uint64> maxEntryCache{ 0 };
 };
 inline CmangosItemStorageProxy sItemStorage;
 
@@ -303,11 +345,15 @@ struct CmangosFactionStoreProxy
 inline CmangosFactionStoreProxy sFactionStore;
 
 // sCreatureStorage (creature_template SQL).
+// TEMPLATE_RANGE_C1_20261025: real range, see CmangosItemStorageProxy.
 struct CmangosCreatureStorageProxy
 {
     template<typename T = CreatureInfo>
     T const* LookupEntry(uint32 id) const { return sObjectMgr.GetCreatureTemplate(id); }
-    uint32 GetMaxEntry() const { return 100000; }
+    uint32 GetMaxEntry() const { return cmangos_template_range::MaxKeyPlusOne(sObjectMgr.GetCreatureInfoMap(), maxEntryCache); }
+    std::vector<uint32> GetEntries() const { return cmangos_template_range::SortedKeys(sObjectMgr.GetCreatureInfoMap()); }
+    uint32 GetLegacyMaxEntry() const { return ai::template_range::kLegacyRndbotCreatureBound; }
+    static inline std::atomic<uint64> maxEntryCache{ 0 };
 };
 inline CmangosCreatureStorageProxy sCreatureStorage;
 
@@ -713,11 +759,15 @@ struct CmangosChatChannelsStoreProxy
 inline CmangosChatChannelsStoreProxy sChatChannelsStore;
 
 // === sGOStorage (cmangos) → sObjectMgr.GetGameObjectInfo ===
+// TEMPLATE_RANGE_C1_20261025: real range, see CmangosItemStorageProxy.
+// GameObjectInfoMap is an ordered std::map, so the maximum is O(1).
 struct CmangosGOStorageProxy
 {
     template<typename T = GameObjectInfo>
     T const* LookupEntry(uint32 id) const { return sObjectMgr.GetGameObjectInfo(id); }
-    uint32 GetMaxEntry() const { return 200000; }
+    uint32 GetMaxEntry() const { return sObjectMgr.GetGameObjectInfoMap().empty() ? 0 : sObjectMgr.GetMaxGameObjectInfoEntry() + 1; }
+    std::vector<uint32> GetEntries() const { return cmangos_template_range::SortedKeys(sObjectMgr.GetGameObjectInfoMap()); }
+    uint32 GetLegacyMaxEntry() const { return ai::template_range::kLegacyRndbotGameObjectBound; }
 };
 inline CmangosGOStorageProxy sGOStorage;
 
@@ -731,19 +781,10 @@ struct CmangosTaxiNodesStoreProxy
 };
 inline CmangosTaxiNodesStoreProxy sTaxiNodesStore;
 
-// === TransportAnimation stub (cmangos has TransportAnim.dbc; Penqle doesn't) ===
-struct TransportAnimationNode {
-    uint32 TimeIndex = 0;
-    uint32 TimeSeg = 0;
-    float X = 0, Y = 0, Z = 0;
-};
-struct TransportAnimation {
-    // cmangos uses a time-keyed map of pointers (so iterators yield (uint32, TransportAnimationNode*) pairs).
-    std::map<uint32, TransportAnimationNode*> Path;
-    uint32 TotalTime = 0;
-};
-typedef std::map<uint32, TransportAnimationNode*> TransportPathContainer;
-// Note: Penqle has its own sTransportMgr; we extend TransportMgr inline (see Transports/TransportMgr.h).
+// === TransportAnimation ===
+// No stub any more: the core loads TransportAnimation.dbc and declares
+// TransportAnimation / TransportPathContainer itself, in the cmangos shape
+// (src/game/Transports/TransportMgr.h, sTransportMgr.GetTransportAnimInfo()).
 
 // === sLootMgr shim (cmangos global; Penqle has LootStore but no equivalent singleton) ===
 // Bot calls sLootMgr.GetLoot(player[, guid]) to fetch the loot the player is currently looking at.

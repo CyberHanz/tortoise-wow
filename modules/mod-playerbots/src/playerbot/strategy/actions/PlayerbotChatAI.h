@@ -70,14 +70,15 @@ namespace ai
         // silently yields no reply, which remains intentional for ordinary
         // (non-memory) chat.
         // `itemQualifiers`: Ticket 4a debug fix -- the qualifier strings
-        // ChatHelper::parseItemQualifiers() resolved from the player's
-        // incoming message (same set BuildItemContextBlock() used to build
-        // the item-data prompt block). Applied deterministically to each
-        // parsed reply line via ChatHelper::LinkifyItemMentions() before
-        // LinesToPackets() below, so a plain-text item-name mention in the
-        // LLM's own reply becomes a real clickable link -- the LLM itself
-        // never has to produce |Hitem:...|h control codes. Empty (default)
-        // reproduces the exact previous behaviour: no linkification.
+        // ChatHelper::BuildItemContextBlock() put in outLinkableQualifiers
+        // for this turn (candidate item(s) that resolved, plus each
+        // currently-equipped comparison item that same block resolved from a
+        // live Item*). Applied deterministically to each parsed reply line
+        // via ChatHelper::LinkifyItemMentions() before LinesToPackets()
+        // below, so a plain-text item-name mention in the LLM's own reply
+        // becomes a real clickable link -- the LLM itself never has to
+        // produce |Hitem:...|h control codes. Empty (default) reproduces
+        // the exact previous behaviour: no linkification.
         // `linkableQuestIds`: quest-link clickability -- the quest IDs
         // PlayerbotQuestGrounding::BuildQuestContextBlock() already resolved
         // as authoritative for this turn (ChatReplyDo()'s own
@@ -103,19 +104,9 @@ namespace ai
             // confirmation of a fact. Both default-empty so every existing caller keeps
             // compiling unchanged; GenerateResponsePackets() falls back to the old generic
             // labels when either is empty (see its body).
-            , const std::string& memPalaceSubjectName = std::string(), const std::string& memPalaceBotName = std::string()
-            // 2026-09-19 [CHAT TIMING] -- TEMPORARY diagnostic-only, same
-            // value-only-name pattern as memPalaceBotName just above (never
-            // a Player*/PlayerbotAI*/WorldSession*): lets the LLM
-            // start/completion timestamps logged inside this function
-            // (PlayerbotChatAI.cpp) be attributed to a bot in the logs.
-            // Default-empty so every existing caller (RpgSubActions.cpp)
-            // keeps compiling unchanged; remove this parameter together
-            // with the rest of the [CHAT TIMING] instrumentation once the
-            // investigation is done.
-            , const std::string& diagBotName = std::string());
+            , const std::string& memPalaceSubjectName = std::string(), const std::string& memPalaceBotName = std::string());
 
-        static void ChatReplyDo(Player* bot, uint32 type, uint32 guid1, uint32 guid2, std::string msg, std::string chanName, std::string name);
+        static void ChatReplyDo(Player* bot, uint32 type, uint32 guid1, uint32 guid2, std::string msg, std::string chanName, std::string name, bool playerDirected = false);
         static void AppendPartyContextOnly(Player* bot, uint32 type, uint32 guid1, std::string msg, std::string chanName, std::string name);
         // Phase-1 persistent memory: "<bot>, remember/forget that ...".
         // Performs the DB write/delete itself (still hard-gated on

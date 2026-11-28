@@ -20,6 +20,7 @@
  */
 
 #include "Common.h"
+#include <cmath> // TEMP REAL_PLAYER_MOVEMENT_DIAG_20261108
 #include "WorldPacket.h"
 #include "WorldSession.h"
 #include "ArchitectureDiagnostics.h"
@@ -40,6 +41,159 @@
 #include "Anticheat/Movement/Movement.hpp"
 #include "SuspiciousStatisticMgr.h"
 #include "ScriptObjects.h"
+#include "DeeprunTriggerDiag.h" // TEMP DRT-DIAG phase 2
+
+// TEMP REAL_PLAYER_MOVEMENT_DIAG_20261108. No AI creation or state mutation.
+#ifdef BUILD_PLAYERBOTS
+bool RealPlayerMovementDiagHasPlayerbotAI(Player const* player);
+#endif
+
+static char const* RealMovementInvalidReason(MovementInfo const& mi)
+{
+    if (!MaNGOS::IsValidMapCoord(mi.pos.x, mi.pos.y, mi.pos.z, mi.pos.o))
+        return "invalid_world_coordinates";
+    if (mi.HasMovementFlag(MOVEFLAG_ONTRANSPORT))
+    {
+        if (std::fabs(mi.GetTransportPos().x) > 250 || std::fabs(mi.GetTransportPos().y) > 250 || std::fabs(mi.GetTransportPos().z) > 100)
+            return "transport_offset_out_of_bounds";
+        return "invalid_world_plus_transport_coordinates";
+    }
+    return "verify_movement_info_failed";
+}
+
+void WorldSession::LogRealPlayerMovementDiag(char const* event, char const* reason,
+    WorldPacket const* packet, MovementInfo const* movement, Unit* packetMover)
+{
+    // Exact canonical character name, and a real client, including selfbot clients.
+    if (!_player || !GetSocket() || _player->GetName() != std::string("Karo"))
+        return;
+
+    uint32 const now = WorldTimer::getMSTime();
+    MovementInfo decoded;
+    ObjectGuid incomingMover;
+    bool decodedOk = movement != nullptr;
+    // All accesses below are on a private packet copy, including its cursor.
+    // Ordinary MSG_MOVE packets carry no GUID; ACKs and NOT_ACTIVE_MOVER do.
+    bool hasWireMover = false;
+    bool hasWireCounter = false;
+    if (packet)
+    {
+        switch (packet->GetOpcode())
+        {
+            case CMSG_FORCE_WALK_SPEED_CHANGE_ACK:
+            case CMSG_FORCE_RUN_SPEED_CHANGE_ACK:
+            case CMSG_FORCE_RUN_BACK_SPEED_CHANGE_ACK:
+            case CMSG_FORCE_SWIM_SPEED_CHANGE_ACK:
+            case CMSG_FORCE_SWIM_BACK_SPEED_CHANGE_ACK:
+            case CMSG_FORCE_TURN_RATE_CHANGE_ACK:
+            case CMSG_MOVE_WATER_WALK_ACK:
+            case CMSG_MOVE_HOVER_ACK:
+            case CMSG_MOVE_FEATHER_FALL_ACK:
+            case CMSG_FORCE_MOVE_ROOT_ACK:
+            case CMSG_FORCE_MOVE_UNROOT_ACK:
+            case CMSG_MOVE_KNOCK_BACK_ACK:
+                hasWireCounter = true;
+                hasWireMover = true;
+                break;
+            case CMSG_SET_ACTIVE_MOVER:
+            case CMSG_MOVE_NOT_ACTIVE_MOVER:
+                hasWireMover = true;
+                break;
+            default:
+                break;
+        }
+        if (hasWireMover && packet->size() >= sizeof(uint64))
+        {
+            try
+            {
+                WorldPacket copy(*packet);
+                copy.rpos(0);
+                copy >> incomingMover;
+            }
+            catch (ByteBufferException const&) {}
+        }
+    }
+    if (movement)
+        decoded = *movement;
+    else if (packet && packet->GetOpcode() != CMSG_SET_ACTIVE_MOVER && std::string(event) == "reject")
+    {
+        // Early ordinary-movement exits precede native parsing. Decode ONLY a
+        // copy from its wire header; malformed input cannot change rejection.
+        try
+        {
+            WorldPacket copy(*packet);
+            size_t const prefix = (hasWireMover ? sizeof(uint64) : 0) + (hasWireCounter ? sizeof(uint32) : 0);
+            // ByteBufferException itself logs. Check the native wire layout
+            // before using Read, so malformed input adds no unmarked error.
+            size_t required = prefix + 2 * sizeof(uint32) + 4 * sizeof(float) + sizeof(uint32);
+            if (copy.size() >= required)
+            {
+                uint32 const flags = copy.read<uint32>(prefix);
+                if (flags & MOVEFLAG_ONTRANSPORT)
+                    required += sizeof(uint64) + 4 * sizeof(float);
+                if (flags & MOVEFLAG_SWIMMING)
+                    required += sizeof(float);
+                if (flags & MOVEFLAG_JUMPING)
+                    required += 4 * sizeof(float);
+                if (flags & MOVEFLAG_SPLINE_ELEVATION)
+                    required += sizeof(float);
+                if (copy.size() >= required)
+                {
+                    copy.rpos(prefix);
+                    copy >> decoded;
+                    decodedOk = true;
+                }
+            }
+        }
+        catch (ByteBufferException const&) {}
+    }
+
+    Unit* mover = packetMover ? packetMover : _player->GetMover();
+    float const dx = decoded.pos.x - mover->GetPositionX();
+    float const dy = decoded.pos.y - mover->GetPositionY();
+    float const dz = decoded.pos.z - mover->GetPositionZ();
+    float const delta = decodedOk ? std::sqrt(dx * dx + dy * dy + dz * dz) : -1.0f;
+    if (std::string(event) == "pre_relocation")
+    {
+        ++m_realMovementDiagSamples;
+        bool const summary = !m_realMovementDiagLastSummary ||
+            WorldTimer::getMSTimeDiff(m_realMovementDiagLastSummary, now) >= 5000;
+        bool const deviation = delta >= 5.0f && (!m_realMovementDiagLastDeviation ||
+            WorldTimer::getMSTimeDiff(m_realMovementDiagLastDeviation, now) >= 1000);
+        if (!summary && !deviation)
+            return;
+        if (deviation)
+            m_realMovementDiagLastDeviation = now;
+        m_realMovementDiagLastSummary = now;
+    }
+    bool hasBotAI = false;
+#ifdef BUILD_PLAYERBOTS
+    hasBotAI = RealPlayerMovementDiagHasPlayerbotAI(_player);
+#endif
+    Player* moverPlayer = mover->ToPlayer();
+    sLog.outInfo("REAL_PLAYER_MOVEMENT_DIAG_20261108 event=%s reason=%s player=%s player_guid=%s "
+        "mover_guid=%s incoming_mover_guid=%s confirmed_mover=%s client_mover=%s map=%u instance=%u opcode=%s packet_ms=%u now_ms=%u reject_ms=%u "
+        "client_decoded=%u client_pos=%.3f,%.3f,%.3f,%.4f client_flags=0x%08X client_time=%u "
+        "server_pos=%.3f,%.3f,%.3f,%.4f mover_pos=%.3f,%.3f,%.3f,%.4f delta_to_mover=%.3f "
+        "transport_guid=%s transport_pos=%.3f,%.3f,%.3f spline_active=%u spline_id=%u spline_origin=%s "
+        "teleport=%u teleport_near=%u teleport_far=%u mover_teleport=%u playerbot_ai=%u samples=%u",
+        event, reason, _player->GetName(), _player->GetGuidStr().c_str(), mover->GetGuidStr().c_str(),
+        hasWireMover ? incomingMover.GetString().c_str() : "not_in_packet",
+        _player->GetConfirmedMover() ? _player->GetConfirmedMover()->GetGuidStr().c_str() : "none",
+        m_clientMoverGuid.GetString().c_str(), _player->GetMapId(), _player->GetInstanceId(),
+        packet ? LookupOpcodeName(packet->GetOpcode()) : "none", packet ? packet->GetPacketTime() : 0u, now, m_moveRejectTime,
+        unsigned(decodedOk), decoded.pos.x, decoded.pos.y, decoded.pos.z, decoded.pos.o,
+        uint32(decoded.moveFlags), decoded.ctime,
+        _player->GetPositionX(), _player->GetPositionY(), _player->GetPositionZ(), _player->GetOrientation(),
+        mover->GetPositionX(), mover->GetPositionY(), mover->GetPositionZ(), mover->GetOrientation(), delta,
+        decoded.GetTransportGuid().GetString().c_str(), decoded.GetTransportPos().x, decoded.GetTransportPos().y, decoded.GetTransportPos().z,
+        unsigned(!mover->movespline->Finalized()), mover->movespline->GetId(),
+        mover->movespline->GetMovementOrigin() ? mover->movespline->GetMovementOrigin() : "none",
+        unsigned(_player->IsBeingTeleported()), unsigned(_player->IsBeingTeleportedNear()), unsigned(_player->IsBeingTeleportedFar()),
+        unsigned(moverPlayer && moverPlayer->IsBeingTeleported()), unsigned(hasBotAI), m_realMovementDiagSamples);
+    if (std::string(event) == "pre_relocation")
+        m_realMovementDiagSamples = 0;
+}
 
 // Bot diagnostic logging — flag-gated via AiPlayerbot.EnableActionLog. We
 // can't #include "BotDiagnostics.h" here because the playerbot/ dir isn't
@@ -159,7 +313,18 @@ void WorldSession::HandleMoveWorldportAckOpcode()
 
     GetPlayer()->SetMap(map);
     if (Transport* t = GetPlayer()->GetTransport()) // Transport position may have changed while loading
-        t->UpdatePassengerPosition(GetPlayer());
+    {
+        // UpdatePassengerPosition() skips players that are not in world, and
+        // we are not added to the new map yet: place the passenger from t_pos
+        // here, or Map::Add() below uses the old map's coordinates.
+        Position const& tp = GetPlayer()->m_movementInfo.GetTransportPos();
+        float x = tp.x, y = tp.y, z = tp.z, o = tp.o;
+        t->CalculatePassengerPosition(x, y, z, &o);
+        if (MaNGOS::IsValidMapCoord(x, y, z))
+            GetPlayer()->Relocate(x, y, z, o);
+        else
+            GetPlayer()->Relocate(loc.x, loc.y, loc.z, loc.o);
+    }
     else
         GetPlayer()->Relocate(loc.x, loc.y, loc.z, loc.o);
 
@@ -363,21 +528,33 @@ void WorldSession::HandleMovementOpcodes(WorldPacket& recvData)
 
     // Do not accept packets sent before this time.
     if (recvData.GetPacketTime() <= m_moveRejectTime)
+    {
+        LogRealPlayerMovementDiag("reject", "packet_at_or_before_reject_time", &recvData, nullptr, nullptr);
         return;
+    }
 
     Unit* pMover = _player->GetConfirmedMover();
     if (!pMover)
+    {
+        LogRealPlayerMovementDiag("reject", "no_confirmed_mover", &recvData, nullptr, nullptr);
         return;
+    }
 
     // currently being moved by server
     if (!pMover->movespline->Finalized())
+    {
+        LogRealPlayerMovementDiag("reject", "server_spline_active", &recvData, nullptr, pMover);
         return;
+    }
         
     Player* pPlayerMover = pMover->ToPlayer();
 
     // ignore, waiting processing in WorldSession::HandleMoveWorldportAckOpcode and WorldSession::HandleMoveTeleportAck
     if (pPlayerMover && pPlayerMover->IsBeingTeleported())
+    {
+        LogRealPlayerMovementDiag("reject", "mover_teleport_pending", &recvData, nullptr, pMover);
         return;
+    }
 
     /* extract packet */
     MovementInfo movementInfo = pPlayerMover ? pPlayerMover->m_movementInfo : MovementInfo();
@@ -386,13 +563,17 @@ void WorldSession::HandleMovementOpcodes(WorldPacket& recvData)
     /*----------------*/
 
     if (!VerifyMovementInfo(movementInfo))
+    {
+        LogRealPlayerMovementDiag("reject", RealMovementInvalidReason(movementInfo), &recvData, &movementInfo, pMover);
         return;
+    }
 
     if (pPlayerMover)
     {
         if (!m_antiCheat->Movement(movementInfo, recvData))
         {
             m_moveRejectTime = WorldTimer::getMSTime();
+            LogRealPlayerMovementDiag("reject", "anticheat_movement_false", &recvData, &movementInfo, pMover);
             return;
         }
     }
@@ -447,8 +628,16 @@ void WorldSession::HandleMovementOpcodes(WorldPacket& recvData)
         pPlayerMover->UpdateFallInformationIfNeed(movementInfo, opcode);
     }
 
+    LogRealPlayerMovementDiag("pre_relocation", "native_relocation_call", &recvData, &movementInfo, pMover);
     HandleMoverRelocation(pMover, movementInfo);
     
+    // TEMP DRT-DIAG phase 2: read-only observation of the player's own,
+    // just-applied position near the four Deeprun Tram triggers. Returns
+    // after one map compare outside maps 0/369; the queue length is read
+    // (LockedQueue::size()) only near a tram trigger.
+    if (pPlayerMover && pPlayerMover == _player)
+        drttram::OnMovement(_player, [this]() { return int32(_recvQueue[PACKET_PROCESS_MOVEMENT].size()); });
+
     Player* exceptPlayer = _player;
     if (_player->IsFlying())
     {
@@ -531,12 +720,16 @@ void WorldSession::HandleForceSpeedChangeAckOpcodes(WorldPacket& recvData)
             break;
         default:
             sLog.outError("WorldSession::HandleForceSpeedChangeAck: Unknown move type opcode: %u", opcode);
+            LogRealPlayerMovementDiag("reject", "unknown_speed_ack_opcode", &recvData, &movementInfo);
             return;
     }
 
     Unit* pMover = GetMoverFromGuid(guid);
     if (!pMover)
+    {
+        LogRealPlayerMovementDiag("reject", "packet_mover_not_resolved", &recvData, &movementInfo, nullptr);
         return;
+    }
 
     // verify that indeed the client is replying with the changes that were send to him
     if (!pMover->HasPendingMovementChange())
@@ -545,6 +738,7 @@ void WorldSession::HandleForceSpeedChangeAckOpcodes(WorldPacket& recvData)
             _player->GetName(), _player->GetSession()->GetAccountId(), opcode, movementCounter, pMover->GetMovementCounter());
         /*if (movementCounter == 0 || movementCounter > pMover->GetMovementCounter())
             _player->GetCheatData()->OnWrongAckData();*/
+        LogRealPlayerMovementDiag("reject", "no_pending_movement_change", &recvData, &movementInfo, pMover);
         return;
     }
 
@@ -554,6 +748,7 @@ void WorldSession::HandleForceSpeedChangeAckOpcodes(WorldPacket& recvData)
             _player->GetName(), _player->GetSession()->GetAccountId(), opcode, movementCounter, pMover->GetMovementCounter());
         /*if (movementCounter == 0 || movementCounter > pMover->GetMovementCounter())
             _player->GetCheatData()->OnWrongAckData();*/
+        LogRealPlayerMovementDiag("reject", "pending_movement_change_mismatch", &recvData, &movementInfo, pMover);
         return;
     }
 
@@ -581,15 +776,20 @@ void WorldSession::HandleForceSpeedChangeAckOpcodes(WorldPacket& recvData)
                 pPlayerMover->UpdateFallInformationIfNeed(movementInfo, opcode);
 
             // Update position if it has changed.
+            LogRealPlayerMovementDiag("pre_relocation", "native_relocation_call", &recvData, &movementInfo, pMover);
             HandleMoverRelocation(pMover, movementInfo);
         }
         else
         {
+            LogRealPlayerMovementDiag("reject", pMover != _player->GetMover() ? "non_current_mover_flags_only" : "teleport_flags_only", &recvData, &movementInfo, pMover);
             // Can only change flags and speed for not current active mover.
             pMover->m_movementInfo.moveFlags = movementInfo.moveFlags;
             pMover->m_movementInfo.CorrectData(pMover);
         }
     }
+
+    if (!canRelocate) // TEMP REAL_PLAYER_MOVEMENT_DIAG_20261108: observation only
+        LogRealPlayerMovementDiag("reject", recvData.GetPacketTime() <= m_moveRejectTime ? "packet_at_or_before_reject_time" : RealMovementInvalidReason(movementInfo), &recvData, &movementInfo, pMover);
 
     // send the speed change to others (with updated position if all is fine)
     MovementPacketSender::SendSpeedChangeToObservers(pMover, move_type, speedReceived);
@@ -624,7 +824,10 @@ void WorldSession::HandleMovementFlagChangeToggleAck(WorldPacket& recvData)
 
     Unit* pMover = GetMoverFromGuid(guid);
     if (!pMover)
+    {
+        LogRealPlayerMovementDiag("reject", "packet_mover_not_resolved", &recvData, &movementInfo, nullptr);
         return;
+    }
 
     // verify that indeed the client is replying with the changes that were send to him
     if (!pMover->HasPendingMovementChange())
@@ -633,6 +836,7 @@ void WorldSession::HandleMovementFlagChangeToggleAck(WorldPacket& recvData)
             _player->GetName(), _player->GetSession()->GetAccountId(), opcode, movementCounter, pMover->GetMovementCounter());
         /*if (movementCounter == 0 || movementCounter > pMover->GetMovementCounter())
             _player->GetCheatData()->OnWrongAckData();*/
+        LogRealPlayerMovementDiag("reject", "no_pending_movement_change", &recvData, &movementInfo, pMover);
         return;
     }
 
@@ -646,6 +850,7 @@ void WorldSession::HandleMovementFlagChangeToggleAck(WorldPacket& recvData)
         case CMSG_MOVE_FEATHER_FALL_ACK:    changeTypeReceived = FEATHER_FALL; mFlag = MOVEFLAG_SAFE_FALL; break;
         default:
             sLog.outInfo("WorldSession::HandleMovementFlagChangeToggleAck: Unknown move type opcode: %u", opcode);
+            LogRealPlayerMovementDiag("reject", "unknown_movement_flag_change", &recvData, &movementInfo, pMover);
             return;
     }
 
@@ -655,6 +860,7 @@ void WorldSession::HandleMovementFlagChangeToggleAck(WorldPacket& recvData)
             _player->GetName(), _player->GetSession()->GetAccountId(), opcode, movementCounter, pMover->GetMovementCounter());
         /*if (movementCounter == 0 || movementCounter > pMover->GetMovementCounter())
             _player->GetCheatData()->OnWrongAckData();*/
+        LogRealPlayerMovementDiag("reject", "pending_movement_change_mismatch", &recvData, &movementInfo, pMover);
         return;
     }
 
@@ -666,10 +872,16 @@ void WorldSession::HandleMovementFlagChangeToggleAck(WorldPacket& recvData)
     {
         // Do not accept packets sent before this time.
         if (recvData.GetPacketTime() <= m_moveRejectTime)
+        {
+            LogRealPlayerMovementDiag("reject", "packet_at_or_before_reject_time", &recvData, &movementInfo, pMover);
             break;
+        }
 
         if (!VerifyMovementInfo(movementInfo))
+        {
+            LogRealPlayerMovementDiag("reject", RealMovementInvalidReason(movementInfo), &recvData, &movementInfo, pMover);
             break;
+        }
 
         Player* pPlayerMover = pMover->ToPlayer();
 
@@ -678,6 +890,7 @@ void WorldSession::HandleMovementFlagChangeToggleAck(WorldPacket& recvData)
             if (!m_antiCheat->Movement(movementInfo, recvData))
             {
                 m_moveRejectTime = WorldTimer::getMSTime();
+                LogRealPlayerMovementDiag("reject", "anticheat_movement_false", &recvData, &movementInfo, pMover);
                 break;
             }
         }
@@ -689,10 +902,12 @@ void WorldSession::HandleMovementFlagChangeToggleAck(WorldPacket& recvData)
                 pPlayerMover->UpdateFallInformationIfNeed(movementInfo, opcode);
 
             // Update position if it has changed.
+            LogRealPlayerMovementDiag("pre_relocation", "native_relocation_call", &recvData, &movementInfo, pMover);
             HandleMoverRelocation(pMover, movementInfo);
         }
         else
         {
+            LogRealPlayerMovementDiag("reject", pMover != _player->GetMover() ? "non_current_mover_flags_only" : "teleport_flags_only", &recvData, &movementInfo, pMover);
             // Can only change flags and speed for not current active mover.
             pMover->m_movementInfo.moveFlags = movementInfo.moveFlags;
             pMover->m_movementInfo.CorrectData(pMover);
@@ -706,6 +921,7 @@ void WorldSession::HandleMovementFlagChangeToggleAck(WorldPacket& recvData)
         case FEATHER_FALL:          pMover->SetFeatherFallReal(applyReceived); break;
         default:
             sLog.outInfo("WorldSession::HandleMovementFlagChangeToggleAck: Unknown move type opcode: %u", opcode);
+            LogRealPlayerMovementDiag("reject", "unknown_movement_flag_change", &recvData, &movementInfo, pMover);
             return;
     }
 
@@ -735,7 +951,10 @@ void WorldSession::HandleMoveRootAck(WorldPacket& recvData)
 
     Unit* pMover = GetMoverFromGuid(guid);
     if (!pMover)
+    {
+        LogRealPlayerMovementDiag("reject", "packet_mover_not_resolved", &recvData, &movementInfo, nullptr);
         return;
+    }
 
     // verify that indeed the client is replying with the changes that were send to him
     if (!pMover->HasPendingMovementChange())
@@ -744,6 +963,7 @@ void WorldSession::HandleMoveRootAck(WorldPacket& recvData)
             _player->GetName(), _player->GetSession()->GetAccountId(), opcode, movementCounter, pMover->GetMovementCounter());
         /*if (movementCounter == 0 || movementCounter > pMover->GetMovementCounter())
             _player->GetCheatData()->OnWrongAckData();*/
+        LogRealPlayerMovementDiag("reject", "no_pending_movement_change", &recvData, &movementInfo, pMover);
         return;
     }
 
@@ -755,6 +975,7 @@ void WorldSession::HandleMoveRootAck(WorldPacket& recvData)
             _player->GetName(), _player->GetSession()->GetAccountId(), opcode, movementCounter, pMover->GetMovementCounter());
         /*if (movementCounter == 0 || movementCounter > pMover->GetMovementCounter())
             _player->GetCheatData()->OnWrongAckData();*/
+        LogRealPlayerMovementDiag("reject", "pending_movement_change_mismatch", &recvData, &movementInfo, pMover);
         return;
     }
 
@@ -763,10 +984,16 @@ void WorldSession::HandleMoveRootAck(WorldPacket& recvData)
     {
         // Do not accept packets sent before this time.
         if (recvData.GetPacketTime() <= m_moveRejectTime)
+        {
+            LogRealPlayerMovementDiag("reject", "packet_at_or_before_reject_time", &recvData, &movementInfo, pMover);
             break;
+        }
 
         if (!VerifyMovementInfo(movementInfo))
+        {
+            LogRealPlayerMovementDiag("reject", RealMovementInvalidReason(movementInfo), &recvData, &movementInfo, pMover);
             break;
+        }
 
         Player* pPlayerMover = pMover->ToPlayer();
 
@@ -775,6 +1002,7 @@ void WorldSession::HandleMoveRootAck(WorldPacket& recvData)
             if (!m_antiCheat->Movement(movementInfo, recvData))
             {
                 m_moveRejectTime = WorldTimer::getMSTime();
+                LogRealPlayerMovementDiag("reject", "anticheat_movement_false", &recvData, &movementInfo, pMover);
                 break;
             }
         }
@@ -786,10 +1014,12 @@ void WorldSession::HandleMoveRootAck(WorldPacket& recvData)
                 pPlayerMover->UpdateFallInformationIfNeed(movementInfo, opcode);
 
             // Update position if it has changed.
+            LogRealPlayerMovementDiag("pre_relocation", "native_relocation_call", &recvData, &movementInfo, pMover);
             HandleMoverRelocation(pMover, movementInfo);
         }
         else
         {
+            LogRealPlayerMovementDiag("reject", pMover != _player->GetMover() ? "non_current_mover_flags_only" : "teleport_flags_only", &recvData, &movementInfo, pMover);
             // Can only change flags and speed for not current active mover.
             pMover->m_movementInfo.moveFlags = movementInfo.moveFlags;
             pMover->m_movementInfo.CorrectData(pMover);
@@ -816,10 +1046,16 @@ void WorldSession::HandleMoveKnockBackAck(WorldPacket& recvData)
 
     Unit* pMover = GetMoverFromGuid(guid);
     if (!pMover)
+    {
+        LogRealPlayerMovementDiag("reject", "packet_mover_not_resolved", &recvData, &movementInfo, nullptr);
         return;
+    }
 
     if (!VerifyMovementInfo(movementInfo))
+    {
+        LogRealPlayerMovementDiag("reject", RealMovementInvalidReason(movementInfo), &recvData, &movementInfo, pMover);
         return;
+    }
 
     // verify that indeed the client is replying with the changes that were send to him
     if (!pMover->HasPendingMovementChange())
@@ -828,6 +1064,7 @@ void WorldSession::HandleMoveKnockBackAck(WorldPacket& recvData)
             _player->GetName(), _player->GetSession()->GetAccountId(), recvData.GetOpcode(), movementCounter, pMover->GetMovementCounter());
         /*if (movementCounter == 0 || movementCounter > pMover->GetMovementCounter())
             _player->GetCheatData()->OnWrongAckData();*/
+        LogRealPlayerMovementDiag("reject", "no_pending_movement_change", &recvData, &movementInfo, pMover);
         return;
     }
 
@@ -837,24 +1074,30 @@ void WorldSession::HandleMoveKnockBackAck(WorldPacket& recvData)
             _player->GetName(), _player->GetSession()->GetAccountId(), recvData.GetOpcode(), movementCounter, pMover->GetMovementCounter());
         /*if (movementCounter == 0 || movementCounter > pMover->GetMovementCounter())
             _player->GetCheatData()->OnWrongAckData();*/
+        LogRealPlayerMovementDiag("reject", "pending_movement_change_mismatch", &recvData, &movementInfo, pMover);
         return;
     }
 
     // ignore, waiting processing in WorldSession::HandleMoveWorldportAckOpcode and WorldSession::HandleMoveTeleportAck
     if (pMover->IsPlayer() && static_cast<Player*>(pMover)->IsBeingTeleported())
+    {
+        LogRealPlayerMovementDiag("reject", "mover_teleport_pending", &recvData, &movementInfo, pMover);
         return;
+    }
 
     if (Player* pPlayerMover = pMover->ToPlayer())
     {
         if (!m_antiCheat->Movement(movementInfo, recvData))
         {
             m_moveRejectTime = WorldTimer::getMSTime();
+            LogRealPlayerMovementDiag("reject", "anticheat_movement_false", &recvData, &movementInfo, pMover);
             return;
         }
 
         pPlayerMover->SetFallInformation(0);
     }
 
+    LogRealPlayerMovementDiag("pre_relocation", "native_relocation_call", &recvData, &movementInfo, pMover);
     HandleMoverRelocation(pMover, movementInfo);
 
     MovementPacketSender::SendKnockBackToObservers(pMover, movementInfo.jump.cosAngle, movementInfo.jump.sinAngle, movementInfo.jump.xyspeed, movementInfo.jump.zspeed);
@@ -876,20 +1119,33 @@ void WorldSession::HandleMoveSplineDoneOpcode(WorldPacket& recvData)
     Unit* pMover = _player->GetMover();
 
     if (pMover->GetObjectGuid() != m_clientMoverGuid)
+    {
+        LogRealPlayerMovementDiag("reject", "client_mover_guid_mismatch", &recvData, &movementInfo, pMover);
         return;
+    }
 
     Player* pPlayerMover = pMover->ToPlayer();
 
     // ignore, waiting processing in WorldSession::HandleMoveWorldportAckOpcode and WorldSession::HandleMoveTeleportAck
     if (pPlayerMover && pPlayerMover->IsBeingTeleported())
+    {
+        LogRealPlayerMovementDiag("reject", "mover_teleport_pending", &recvData, &movementInfo, pMover);
         return;
+    }
 
     if (!VerifyMovementInfo(movementInfo))
+    {
+        LogRealPlayerMovementDiag("reject", RealMovementInvalidReason(movementInfo), &recvData, &movementInfo, pMover);
         return;
+    }
 
     if (pMover->movespline->GetId() != splineId)
+    {
+        LogRealPlayerMovementDiag("reject", "spline_id_mismatch", &recvData, &movementInfo, pMover);
         return;
+    }
 
+    LogRealPlayerMovementDiag("pre_relocation", "native_relocation_call", &recvData, &movementInfo, pMover);
     HandleMoverRelocation(pMover, movementInfo);
 
     WorldPacket data(movementInfo.HasMovementFlag(MOVEFLAG_MASK_MOVING) ? MSG_MOVE_HEARTBEAT : MSG_MOVE_STOP, recvData.size());
@@ -920,6 +1176,7 @@ void WorldSession::HandleSetActiveMoverOpcode(WorldPacket& recvData)
         {
             sLog.outError("HandleSetActiveMoverOpcode: incorrect mover guid: mover is %s and should be %s",
                 pMover->GetGuidStr().c_str(), guid.GetString().c_str());
+            LogRealPlayerMovementDiag("reject", "active_mover_guid_mismatch", &recvData, nullptr, pMover); // TEMP REAL_PLAYER_MOVEMENT_DIAG_20261108
             m_clientMoverGuid = pMover->GetObjectGuid();
             return;
         }
@@ -964,32 +1221,46 @@ void WorldSession::HandleMoveNotActiveMoverOpcode(WorldPacket& recvData)
                        _player->GetMover()->GetGuidStr().c_str(),
                        _player->GetGuidStr().c_str(),
                        oldMoverGuid.GetString().c_str());
+        LogRealPlayerMovementDiag("reject", "not_active_mover_guid_mismatch", &recvData, &movementInfo, nullptr);
         recvData.rpos(recvData.wpos());                   // prevent warnings spam
         return;
     }
 
     if (!VerifyMovementInfo(movementInfo))
+    {
+        LogRealPlayerMovementDiag("reject", RealMovementInvalidReason(movementInfo), &recvData, &movementInfo, nullptr);
         return;
+    }
 
     Unit* pMover = _player->GetMap()->GetUnit(oldMoverGuid);
 
     if (!pMover)
+    {
+        LogRealPlayerMovementDiag("reject", "packet_mover_not_resolved", &recvData, &movementInfo, nullptr);
         return;
+    }
 
     if (!pMover->movespline->Finalized())
+    {
+        LogRealPlayerMovementDiag("reject", "server_spline_active", &recvData, &movementInfo, pMover);
         return;
+    }
 
     Player* pPlayerMover = pMover->ToPlayer();
 
     // ignore, waiting processing in WorldSession::HandleMoveWorldportAckOpcode and WorldSession::HandleMoveTeleportAck
     if (pPlayerMover && pPlayerMover->IsBeingTeleported())
+    {
+        LogRealPlayerMovementDiag("reject", "mover_teleport_pending", &recvData, &movementInfo, pMover);
         return;
+    }
     
     if (pPlayerMover)
     {
         if (!m_antiCheat->Movement(movementInfo, recvData))
         {
             m_moveRejectTime = WorldTimer::getMSTime();
+            LogRealPlayerMovementDiag("reject", "anticheat_movement_false", &recvData, &movementInfo, pMover);
             return;
         }
 
@@ -1003,6 +1274,7 @@ void WorldSession::HandleMoveNotActiveMoverOpcode(WorldPacket& recvData)
         });
     }
 
+    LogRealPlayerMovementDiag("pre_relocation", "native_relocation_call", &recvData, &movementInfo, pMover);
     HandleMoverRelocation(pMover, movementInfo);
 
     WorldPacket data(movementInfo.HasMovementFlag(MOVEFLAG_MASK_MOVING) ? MSG_MOVE_HEARTBEAT : MSG_MOVE_STOP, recvData.size());
@@ -1118,6 +1390,7 @@ void WorldSession::HandleMoverRelocation(Unit* pMover, MovementInfo& movementInf
         // ignore current relocation if needed
         if (pPlayerMover->IsNextRelocationIgnored())
         {
+            LogRealPlayerMovementDiag("reject", "next_relocation_ignored", nullptr, &movementInfo, pMover); // TEMP REAL_PLAYER_MOVEMENT_DIAG_20261108
             pPlayerMover->DoIgnoreRelocation();
             return;
         }
@@ -1132,7 +1405,13 @@ void WorldSession::HandleMoverRelocation(Unit* pMover, MovementInfo& movementInf
             Unit* loadPetOnTransport = nullptr;
             if (!pPlayerMover->GetTransport())
             {
-                if (Transport* t = pPlayerMover->GetMap()->GetTransport(movementInfo.GetTransportGuid()))
+                // Ships only, as before: Map::GetTransport() now also returns
+                // elevators (type 11), which are passenger transports for bots
+                // only so far. A client standing on an elevator keeps being
+                // handled exactly as it always was.
+                Transport* t = movementInfo.GetTransportGuid().IsMOTransport() ?
+                    pPlayerMover->GetMap()->GetTransport(movementInfo.GetTransportGuid()) : nullptr;
+                if (t)
                 {
                     t->AddPassenger(pPlayerMover);
                     pPlayerMover->UpdateSavedVelocityPositionToCurrentPos();

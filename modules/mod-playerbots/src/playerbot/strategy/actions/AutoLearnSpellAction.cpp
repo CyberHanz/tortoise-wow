@@ -1,5 +1,6 @@
 
 #include "playerbot/playerbot.h"
+#include "playerbot/DisableProfessions.h" // DISABLE_PROFESSIONS_20261104
 #include "AutoLearnSpellAction.h"
 #include "playerbot/ServerFacade.h"
 #include "Objects/Item.h"
@@ -124,6 +125,11 @@ void AutoLearnSpellAction::LearnTrainerSpells(std::ostringstream* out, std::vect
             reqLevel = tSpell->isProvidedReqLevel ? tSpell->reqLevel : std::max(reqLevel, tSpell->reqLevel);
             TrainerSpellState state = bot->GetTrainerSpellState(tSpell, reqLevel);
             if (state != TRAINER_SPELL_GREEN)
+                continue;
+
+            // DISABLE_PROFESSIONS_20261104: no profession ranks or recipes; weapon skills stay.
+            if (co->TrainerType == TRAINER_TYPE_TRADESKILLS && disable_professions::Active(ai) &&
+                disable_professions::IsProfessionTrainerSpell(tSpell))
                 continue;
 
             if (co->TrainerType == TRAINER_TYPE_TRADESKILLS)

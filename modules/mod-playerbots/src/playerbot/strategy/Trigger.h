@@ -74,27 +74,13 @@ namespace ai
     class TriggerNode
     {
     public:
-        TriggerNode(std::string name, NextAction** handlers = NULL)
-        {
-            this->name = name;
-            this->handlers = handlers;
-            this->trigger = NULL;
-        }
+        TriggerNode(std::string name, NextAction** handlers = NULL);
 
         // mod-playerbots passes the handlers as a brace list of NextAction
         // values. This tree stores a NULL-terminated array of pointers, so the
         // list is copied over into that shape here - the node owns the array
         // either way, the destructor already frees it.
-        TriggerNode(std::string name, std::initializer_list<NextAction> handlerList)
-        {
-            this->name = name;
-            this->trigger = NULL;
-            this->handlers = new NextAction*[handlerList.size() + 1];
-            size_t i = 0;
-            for (NextAction const& a : handlerList)
-                this->handlers[i++] = new NextAction(a);
-            this->handlers[i] = NULL;
-        }
+        TriggerNode(std::string name, std::initializer_list<NextAction> handlerList);
         virtual ~TriggerNode();
 
     public:
@@ -104,10 +90,20 @@ namespace ai
 
     public:
         NextAction** getHandlers();
+        // RPG_TARGET_REUSE_20261114: borrowed, null-terminated node definitions.
+        const NextAction* const* getOwnHandlers() const { return handlers; }
         float getFirstRelevance();
+        // AI_ENGINE_COST_DIAG_20261108: best relevance of the node's own
+        // handlers, with known=false if it has none.
+        float getMaxOwnHandlerRelevance(bool& known) const;
     private:
+        // TRIGGER_RELEVANCE_CACHE_20261114: own handlers are fixed at construction.
+        void CacheOwnHandlerRelevance();
+
         std::string name;
         Trigger* trigger;
         NextAction** handlers;
+        float maxOwnHandlerRelevance = 0.f;
+        bool hasOwnHandlers = false;
     };
 }

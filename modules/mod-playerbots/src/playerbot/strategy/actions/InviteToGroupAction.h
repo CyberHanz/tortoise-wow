@@ -80,6 +80,6 @@ namespace ai
         virtual bool isUseful() override { return bot->GetGuildId() && InviteNearbyToGroupAction::isUseful(); };
 
     private:
-        std::vector<Player*> getGuildMembers();
+        std::vector<ObjectGuid> getGuildMembers();
     };
 }

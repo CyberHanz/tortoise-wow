@@ -20,6 +20,8 @@
  */
 
 #include "Map.h"
+#include <thread> // AI_BATCH_PROFILE_20261105
+#include <cstdio> // AI_BATCH_PROFILE_20261105 value-top
 #include "AreaLookupIndex.h"
 
 namespace
@@ -54,6 +56,12 @@ AreaEntry const* AreaEntry::GetByAreaFlagAndMap(uint32 flag, uint32 mapId)
 #include "ReactorAI.h"
 #include "NullCreatureAI.h"
 #include "CritterAI.h"
+#include "CreatureEventAI.h"
+#include "BasicAI.h"            // TD24 diagnostics / TD25: base of ElunaCreatureAI only
+#include "GuardAI.h"            // TEMP TD24
+#include "GuardEventAI.h"       // TEMP TD24
+#include "PetEventAI.h"         // TEMP TD24
+#include "BoundedBotThrottle.h" // TEMP TD24: bounded once-per-(map, entry) log
 #include "SpellAuras.h"
 #include "ExecutionWatch.h"
 #include "DetailedWorkDiagnostics.h"
@@ -99,15 +107,19 @@ AreaEntry const* AreaEntry::GetByAreaFlagAndMap(uint32 flag, uint32 mapId)
 #include "LFGMgr.h"
 #include "Geometry.h"
 #include "CreatureGroups.h"
+#include "WaypointMovementGenerator.h"
 #include "Autoscaling/AutoScaler.hpp"
 #include "Logging/DatabaseLogger.hpp"
 #include "PerfStats.h"
 #include "BackgroundWorldScheduling.h"
+#include "IdleAiSchedule.h"
 #include "Config/Config.h"
+#include "DynamicExtraSpawn.h"
 
 #ifdef ENABLE_ELUNA
 #include "LuaEngine.h"
 #include "ElunaConfig.h"
+#include "BindingMap.h" // TEMP TD21: read-only GO AIUPDATE binding lookup
 #endif
 
 Map::~Map()
@@ -741,7 +753,14 @@ inline void Map::MarkCellsAroundObject(WorldObject const* object)
 {
     if (!object || !object->IsInWorld() || !object->IsPositionValid())
         return;
-    CellArea area = Cell::CalculateCellArea(object->GetPositionX(), object->GetPositionY(), object->GetGridActivationDistance());
+    MarkCellsAroundObject(object, object->GetGridActivationDistance());
+}
+
+inline void Map::MarkCellsAroundObject(WorldObject const* object, float radius)
+{
+    if (!object || !object->IsInWorld() || !object->IsPositionValid())
+        return;
+    CellArea area = Cell::CalculateCellArea(object->GetPositionX(), object->GetPositionY(), radius);
     for (uint32 x = area.low_bound.x_coord; x <= area.high_bound.x_coord; ++x)
         for (uint32 y = area.low_bound.y_coord; y <= area.high_bound.y_coord; ++y)
         {
@@ -752,6 +771,28 @@ inline void Map::MarkCellsAroundObject(WorldObject const* object)
             cell.SetNoCreate();
             m_discoveryCells.push_back(cell);
         }
+}
+
+// TD22: mark exactly one cell, the one that holds the object. The caller passes
+// the unnormalized MaNGOS::ComputeCellPair of the object's position, i.e. the
+// same pair Map::Add uses to put the object into its grid cell (Map::Add
+// rejects out-of-range pairs). Deliberately independent of CalculateCellArea's
+// radius <= 0 special case. Identical per-cell work to MarkCellsAroundObject:
+// dedupe via marked_cells, SetNoCreate, append to m_discoveryCells. Returns
+// false without marking anything when the pair is outside the map.
+inline bool Map::MarkOwnCell(CellPair const& pair)
+{
+    if (pair.x_coord >= TOTAL_NUMBER_OF_CELLS_PER_MAP || pair.y_coord >= TOTAL_NUMBER_OF_CELLS_PER_MAP)
+        return false;
+    uint32 const id = pair.y_coord * TOTAL_NUMBER_OF_CELLS_PER_MAP + pair.x_coord;
+    if (!isCellMarked(id))
+    {
+        markCell(id);
+        Cell cell(pair);
+        cell.SetNoCreate();
+        m_discoveryCells.push_back(cell);
+    }
+    return true;
 }
 
 namespace
@@ -784,12 +825,37 @@ BackgroundWorld::CreatureState DescribeBackgroundCreature(Creature* creature, bo
     // spell lists are only advanced with a hostile victim; Critter timers only
     // run in combat. Exact types deliberately exclude scripted subclasses.
     auto const* ai = creature->AI();
+
+    // A template can select EventAI while having no creature_ai_events rows.
+    // Such an exact CreatureEventAI has no EventAI work to preserve outside
+    // combat, so it can use the ordinary idle/random background cadence.
+    // Exact typeid deliberately keeps GuardEventAI/PetEventAI and any other
+    // scripted subclasses protected.
+    bool const emptyEventAI = ai &&
+        typeid(*ai) == typeid(CreatureEventAI) &&
+        !static_cast<CreatureEventAI const*>(ai)->HasEventAIEvents();
+
     bool const ordinaryAI = ai && (typeid(*ai) == typeid(AggressorAI) ||
         typeid(*ai) == typeid(ReactorAI) || typeid(*ai) == typeid(NullCreatureAI) ||
-        typeid(*ai) == typeid(CritterAI));
-    state.scripted = info->script_id || !ordinaryAI ||
-        creature->GetZoneScript() || creature->IsWorldBoss() || creature->IsEscortable() ||
-        creature->HasCreatureState(CSTATE_INIT_AI_ON_UPDATE) || creature->HasCreatureState(CSTATE_EVADE_ON_UPDATE);
+        typeid(*ai) == typeid(CritterAI) || emptyEventAI);
+    if (info->script_id)
+        state.scriptReasons |= BackgroundWorld::ScriptReasonScriptId;
+    if (!ai)
+        state.scriptReasons |= BackgroundWorld::ScriptReasonNoAI;
+    else if (!ordinaryAI)
+        state.scriptReasons |= BackgroundWorld::ScriptReasonNonOrdinaryAI;
+    if (creature->GetZoneScript())
+        state.scriptReasons |= BackgroundWorld::ScriptReasonZoneScript;
+    if (creature->IsWorldBoss())
+        state.scriptReasons |= BackgroundWorld::ScriptReasonWorldBoss;
+    if (creature->IsEscortable())
+        state.scriptReasons |= BackgroundWorld::ScriptReasonEscort;
+    if (creature->HasCreatureState(CSTATE_INIT_AI_ON_UPDATE))
+        state.scriptReasons |= BackgroundWorld::ScriptReasonInitAI;
+    if (creature->HasCreatureState(CSTATE_EVADE_ON_UPDATE))
+        state.scriptReasons |= BackgroundWorld::ScriptReasonEvade;
+
+    state.scripted = state.scriptReasons != BackgroundWorld::ScriptReasonNone;
     state.active = creature->IsActiveObject();
     state.transport = creature->GetTransport() != nullptr;
     auto const motion = creature->GetMotionMaster()->GetCurrentMovementGeneratorType();
@@ -799,6 +865,386 @@ BackgroundWorld::CreatureState DescribeBackgroundCreature(Creature* creature, bo
 }
 }
 
+namespace
+{
+// TEMP TD19 (diagnostics only, see doc/TURTLE_DIAGNOSTICS.md): attribute active
+// non-player cell activation to the reason the object is active. Pure reads on
+// the owning map thread; never changes activation, marking or scheduling.
+// Precedence: viewer > spawnflag > doorflag > largego > creature_aoi >
+// formation > summon > other. Order must match the TD19 Kind groups.
+enum ActiveNpReason : uint8
+{
+    ActiveNpViewer, ActiveNpSpawnFlag, ActiveNpDoorFlag, ActiveNpLargeGO,
+    ActiveNpCreatureAOI, ActiveNpFormation, ActiveNpSummon, ActiveNpOther, ActiveNpReasonEnd
+};
+static_assert(ActiveNpReasonEnd == TurtleDiagnostics::ActiveNpReasonCount, "TD19 reason count mismatch");
+
+ActiveNpReason ClassifyActiveNonPlayer(WorldObject* object, uint32 mapId)
+{
+    if (object->GetViewPoint().hasViewers())
+        return ActiveNpViewer;
+
+    if (GameObject* go = object->ToGameObject())
+    {
+        // Runtime-spawned GOs use map-local low GUIDs that may coincide with an
+        // unrelated DB spawn GUID; accept the DB row only when it describes us.
+        GameObjectData const* data = go->GetGOData();
+        if (data && data->id == go->GetEntry() && data->position.mapId == mapId &&
+            (data->spawn_flags & SPAWN_FLAG_ACTIVE))
+            return ActiveNpSpawnFlag;
+        if (GameObjectInfo const* info = go->GetGOInfo())
+        {
+            if (info->IsInfiniteGameObject())
+                return ActiveNpDoorFlag;
+            if (info->IsLargeGameObject())
+                return ActiveNpLargeGO;
+        }
+        return ActiveNpOther;
+    }
+
+    if (Creature* creature = object->ToCreature())
+    {
+        CreatureData const* data = creature->GetCreatureData();
+        if (data && (data->spawn_flags & SPAWN_FLAG_ACTIVE))
+            return ActiveNpSpawnFlag;
+        if (creature->HasExtraFlag(CREATURE_FLAG_EXTRA_LARGE_AOI) ||
+            creature->HasExtraFlag(CREATURE_FLAG_EXTRA_GIGANTIC_AOI) ||
+            creature->HasExtraFlag(CREATURE_FLAG_EXTRA_INFINITE_AOI))
+            return ActiveNpCreatureAOI;
+        if (CreatureGroup* group = creature->GetCreatureGroup())
+            if (group->IsFormation())
+                return ActiveNpFormation;
+        if (creature->IsTemporarySummon() || !data)
+            return ActiveNpSummon;
+    }
+
+    return ActiveNpOther; // scripts / SCRIPT_COMMAND_SET_ACTIVEOBJECT / transports
+}
+
+// TEMP TD21 (diagnostics only, see doc/TURTLE_DIAGNOSTICS.md): split the TD19
+// doorflag/largego activators (active only through Visibility.ForceActiveObjects)
+// by whether a future self-only activation could be safe. Pure reads on the
+// owning map thread; never changes activation, marking, AI, scripts or Eluna
+// state (no lazy Eluna processor creation). First matching class wins:
+// UNSAFE:  own GameObjectAI (ScriptName or AllGameObjectScript::GetGameObjectAI),
+//          Eluna GAMEOBJECT_EVENT_ON_AIUPDATE binding for the entry, zone script
+//          (instance data / outdoor PvP), capture point, owner or spell spawned.
+// UNKNOWN: existing Eluna map-event processor, gameobject_scripts row for the
+//          GUID, template event script id, linked GO/trap entry.
+// SAFE:    everything else.
+enum ForceActiveGoClass : uint8
+{
+    ForceActiveGoSafe, ForceActiveGoUnsafe, ForceActiveGoUnknown, ForceActiveGoClassEnd
+};
+static_assert(ForceActiveGoClassEnd == TurtleDiagnostics::ForceActiveGoClassCount, "TD21 class count mismatch");
+
+ForceActiveGoClass ClassifyForceActiveGameObject(GameObject* go)
+{
+    GameObjectInfo const* info = go->GetGOInfo();
+    if (!info)
+        return ForceActiveGoUnknown;
+
+    // UNSAFE: runtime logic that may act on neighbouring objects.
+    if (go->AI())
+        return ForceActiveGoUnsafe;
+    if (go->GetZoneScript())
+        return ForceActiveGoUnsafe;
+    if (info->type == GAMEOBJECT_TYPE_CAPTURE_POINT)
+        return ForceActiveGoUnsafe;
+    if (!go->GetOwnerGuid().IsEmpty() || go->GetSpellId())
+        return ForceActiveGoUnsafe;
+#ifdef ENABLE_ELUNA
+    if (Eluna* eluna = go->GetEluna())
+        if (auto* binding = eluna->GetBinding<EntryKey<Hooks::GameObjectEvents>>(Hooks::REGTYPE_GAMEOBJECT))
+            if (binding->HasBindingsFor(EntryKey<Hooks::GameObjectEvents>(Hooks::GAMEOBJECT_EVENT_ON_AIUPDATE, go->GetEntry())))
+                return ForceActiveGoUnsafe;
+#endif
+
+    // UNKNOWN: script paths that do not run through the GO's own update.
+#ifdef ENABLE_ELUNA
+    if (go->elunaMapEvents) // read the member directly; GetElunaEvents() would create it
+        return ForceActiveGoUnknown;
+#endif
+    if (sGameObjectScripts.find(go->GetGUIDLow()) != sGameObjectScripts.end())
+        return ForceActiveGoUnknown;
+    if (info->GetEventScriptId())
+        return ForceActiveGoUnknown;
+    if (info->GetLinkedGameObjectEntry())
+        return ForceActiveGoUnknown;
+
+    return ForceActiveGoSafe;
+}
+
+uint64 CellAreaCount(WorldObject const* object, float radius)
+{
+    CellArea const area = Cell::CalculateCellArea(object->GetPositionX(), object->GetPositionY(), radius);
+    return uint64(area.high_bound.x_coord - area.low_bound.x_coord + 1) *
+        uint64(area.high_bound.y_coord - area.low_bound.y_coord + 1);
+}
+
+// MapUpdate.ActiveCreatureSmallRadius (TD20 shadow metrics use the same test).
+// An active creature keeps its own activation (grid loading, grid crossing,
+// unload protection, visibility modifier). Only the neighbourhood it marks for
+// updates shrinks, and only when nothing it does can need distant neighbours:
+// alive, not fighting/casting, no viewer/owner/controlled units/transport, no
+// script reason or linking trigger, and idle/random/waypoint movement whose
+// running path has no node script_id. First failing test is the verdict.
+// TD20b relaxes two tests, everything else is unchanged:
+//  * a plain CreatureEventAI whose loaded events are all combat-only (no
+//    spawn, no out-of-combat event) passes the script test; it is the only
+//    script reason and the creature is already known to be out of combat;
+//  * a formation follower on PatrolMovementGenerator passes the motion test
+//    while its leader is in world and alive (it only tracks the leader).
+enum SmallRadiusVerdict : uint8
+{
+    SmallRadiusEligible, SmallRadiusDead, SmallRadiusCombat, SmallRadiusControlled,
+    SmallRadiusScripted, SmallRadiusMotion, SmallRadiusWaypointScript,
+    SmallRadiusEventAIOoc, SmallRadiusEventAISpawn, SmallRadiusVerdictEnd
+};
+static_assert(SmallRadiusVerdictEnd == TurtleDiagnostics::ActiveNpSmallRadiusVerdictCount, "TD20 verdict count mismatch");
+
+struct SmallRadiusEvaluation
+{
+    SmallRadiusVerdict verdict = SmallRadiusEligible;
+    bool viaEventAICombatOnly = false; // TD20b: eligible only because of the EventAI relaxation
+    bool viaPatrol = false;            // TD20b: eligible as a formation follower
+    // TD25: the only failing script test was an audited safe script. When set,
+    // `verdict` is the result of the remaining TD20 tests; the caller must turn
+    // it back into SmallRadiusScripted unless the TD25 switch is on.
+    bool safeScriptCandidate = false;
+};
+
+// TD25 (MapUpdate.ActiveCreatureSafeScriptSmallRadius.Enable): scripted
+// SPAWN_FLAG_ACTIVE creatures whose C++ script was audited to have no
+// out-of-combat logic acting beyond the TD20 small radius (see
+// doc/TURTLE_DIAGNOSTICS.md, TD25). Only the scripted gate is bypassed; the
+// ScriptName must be one of these and the script reasons must be exactly
+// script_id (+ non-ordinary AI, which any script AI class implies). Linking
+// triggers, escort, world boss, zone script, init/evade-on-update, no AI and
+// Eluna AI are never candidates. npc_simone_the_inconspicuous (follower
+// search up to 100 yards) and GuardEventAI are deliberately not listed.
+char const* const kSafeSmallRadiusScriptNames[] = {
+    "generic_spell_ai", "npc_klinfran", "npc_artorius", "npc_solenor",
+    "npc_guard_didier", "npc_caravan_mule", "npc_chicken_cluck"};
+
+bool IsSafeSmallRadiusScript(Creature* creature, uint8 scriptReasons)
+{
+    uint8 const allowed = BackgroundWorld::ScriptReasonScriptId | BackgroundWorld::ScriptReasonNonOrdinaryAI;
+    if (!(scriptReasons & BackgroundWorld::ScriptReasonScriptId) || (scriptReasons & ~allowed))
+        return false;
+    CreatureData const* data = creature->GetCreatureData();
+    if (!data || !(data->spawn_flags & SPAWN_FLAG_ACTIVE))
+        return false;
+    CreatureAI const* ai = creature->AI();
+    if (!ai || dynamic_cast<BasicAI const*>(ai)) // no AI, or Eluna AI instead of the script
+        return false;
+    CreatureInfo const* info = creature->GetCreatureInfo();
+    if (!info || !info->script_id)
+        return false;
+    // Script ids are assigned once at script-name load; resolve them once.
+    static std::array<uint32, sizeof(kSafeSmallRadiusScriptNames) / sizeof(kSafeSmallRadiusScriptNames[0])> const ids = []
+    {
+        std::array<uint32, sizeof(kSafeSmallRadiusScriptNames) / sizeof(kSafeSmallRadiusScriptNames[0])> resolved{};
+        for (size_t i = 0; i < resolved.size(); ++i)
+            resolved[i] = ::GetScriptId(kSafeSmallRadiusScriptNames[i]);
+        return resolved;
+    }();
+    for (uint32 id : ids)
+        if (id && id == info->script_id)
+            return true;
+    return false;
+}
+
+// evaluateSafeScripts: continue past an audited safe script (TD25 switch on or
+// shadow diagnostics active). When false this is exactly the TD20b evaluation.
+SmallRadiusEvaluation EvaluateActiveCreatureSmallRadius(Creature* creature, bool evaluateSafeScripts)
+{
+    SmallRadiusEvaluation result;
+    auto verdict = [&result](SmallRadiusVerdict v) { result.verdict = v; return result; };
+
+    if (!creature->IsAlive())
+        return verdict(SmallRadiusDead);
+    if (creature->IsInCombat() || creature->IsNonMeleeSpellCasted(true))
+        return verdict(SmallRadiusCombat);
+    if (creature->GetViewPoint().hasViewers() || creature->GetTransport() || creature->IsPet() ||
+        creature->IsTotem() || !creature->GetCharmerOrOwnerGuid().IsEmpty())
+        return verdict(SmallRadiusControlled);
+    bool ownsControlledUnits = false;
+    creature->CallForAllControlledUnits([&ownsControlledUnits](Unit*) { ownsControlledUnits = true; },
+        CONTROLLED_PET | CONTROLLED_MINIPET | CONTROLLED_GUARDIANS | CONTROLLED_TOTEMS | CONTROLLED_CHARM);
+    if (ownsControlledUnits)
+        return verdict(SmallRadiusControlled);
+    if (creature->IsLinkingEventTrigger())
+        return verdict(SmallRadiusScripted);
+    uint8 const scriptReasons = DescribeBackgroundCreature(creature, false).scriptReasons;
+    if (scriptReasons != BackgroundWorld::ScriptReasonNone)
+    {
+        // Only "non-ordinary AI" may be relaxed, and only for the exact
+        // CreatureEventAI class (GuardEventAI/PetEventAI and scripted
+        // subclasses stay protected). script_id, zone script, world boss,
+        // escort, init/evade-on-update keep the full area.
+        CreatureAI const* ai = creature->AI();
+        if (scriptReasons != BackgroundWorld::ScriptReasonNonOrdinaryAI || !ai ||
+            typeid(*ai) != typeid(CreatureEventAI))
+        {
+            // TD25: an audited safe script passes only this gate; every later
+            // test below is applied unchanged.
+            if (!evaluateSafeScripts || !IsSafeSmallRadiusScript(creature, scriptReasons))
+                return verdict(SmallRadiusScripted);
+            result.safeScriptCandidate = true;
+        }
+        else
+        {
+            auto const* eventAI = static_cast<CreatureEventAI const*>(ai);
+            if (eventAI->HasOutOfCombatEvents())
+                return verdict(SmallRadiusEventAIOoc);
+            if (eventAI->HasSpawnEvents())
+                return verdict(SmallRadiusEventAISpawn);
+            result.viaEventAICombatOnly = true;
+        }
+    }
+
+    MotionMaster* motion = creature->GetMotionMaster();
+    MovementGeneratorType const type = motion->GetCurrentMovementGeneratorType();
+    if (type == IDLE_MOTION_TYPE || type == RANDOM_MOTION_TYPE)
+        return verdict(SmallRadiusEligible);
+    if (type == PATROL_MOTION_TYPE && !motion->empty())
+    {
+        // Same conditions PatrolMovementGenerator::InitPatrol requires, plus a
+        // live leader: the follower then only repositions around the leader,
+        // which is active itself and marks its own area.
+        CreatureGroup* group = creature->GetCreatureGroup();
+        if (!group || !group->IsFormation() || group->GetLeaderGuid() == creature->GetObjectGuid())
+            return verdict(SmallRadiusMotion);
+        Creature const* leader = creature->GetMap()->GetCreature(group->GetLeaderGuid());
+        if (!leader || !leader->IsInWorld() || !leader->IsAlive())
+            return verdict(SmallRadiusMotion);
+        result.viaPatrol = true;
+        return verdict(SmallRadiusEligible);
+    }
+    if (type != WAYPOINT_MOTION_TYPE || motion->empty())
+        return verdict(SmallRadiusMotion);
+    // Waypoint node scripts run through Map::ScriptsStart and may act on nearby
+    // objects (buddy searches, movement of others): keep the full area.
+    auto const* waypoint = static_cast<WaypointMovementGenerator<Creature> const*>(motion->GetCurrent());
+    WaypointPath const* path = waypoint->GetLoadedPath();
+    if (!path)
+        return verdict(SmallRadiusMotion);
+    for (auto const& node : *path)
+        if (node.second.script_id)
+            return verdict(SmallRadiusWaypointScript);
+    return verdict(SmallRadiusEligible);
+}
+
+// Covers every neighbour reaction the creature itself can trigger: relocation
+// aggro notify, family assistance/flee assistance, call for help, detection.
+float ActiveCreatureSmallRadius(Creature const* creature)
+{
+    float radius = std::max(sWorld.getConfig(CONFIG_FLOAT_MAP_ACTIVE_CREATURE_SMALL_RADIUS_MIN),
+        sWorld.getConfig(CONFIG_FLOAT_MAX_CREATURE_ATTACK_RADIUS) * sWorld.getConfig(CONFIG_FLOAT_RATE_CREATURE_AGGRO));
+    radius = std::max(radius, sWorld.getConfig(CONFIG_FLOAT_CREATURE_FAMILY_ASSISTANCE_RADIUS));
+    radius = std::max(radius, sWorld.getConfig(CONFIG_FLOAT_CREATURE_FAMILY_FLEE_ASSISTANCE_RADIUS));
+    if (CreatureInfo const* info = creature->GetCreatureInfo())
+    {
+        radius = std::max(radius, info->call_for_help_range);
+        radius = std::max(radius, info->detection_range);
+    }
+    return radius;
+}
+
+// TEMP TD24 (diagnostics only, see doc/TURTLE_DIAGNOSTICS.md): why a
+// SPAWN_FLAG_ACTIVE creature got TD20 verdict scripted. Called only for those
+// creatures while the diagnostics frame is active. Pure reads on the owning
+// map thread; recomputes the TD20 script inputs (DescribeBackgroundCreature,
+// linking trigger) but never the verdict itself. Exclusive bucket, first
+// match wins; the order must match the TD24 Kind groups.
+enum SpawnFlagScriptedBucket : uint8
+{
+    SpawnFlagScriptedLinkingTrigger, SpawnFlagScriptedEscort, SpawnFlagScriptedWorldBoss,
+    SpawnFlagScriptedZoneScript, SpawnFlagScriptedTransientState, SpawnFlagScriptedNoAI,
+    SpawnFlagScriptedElunaAI, SpawnFlagScriptedScriptNameGenericSpell, SpawnFlagScriptedScriptNameOther,
+    SpawnFlagScriptedGuardAI, SpawnFlagScriptedGuardEventAI, SpawnFlagScriptedPetEventAI,
+    SpawnFlagScriptedOtherAIClass, SpawnFlagScriptedBucketEnd
+};
+static_assert(SpawnFlagScriptedBucketEnd == TurtleDiagnostics::SpawnFlagScriptedBucketCount, "TD24 bucket count mismatch");
+char const* const spawnFlagScriptedBucketNames[] = {
+    "linking_trigger", "escort", "world_boss", "zone_script", "transient_state", "no_ai",
+    "eluna_ai", "scriptname_generic_spell", "scriptname_other", "guard_ai", "guard_event_ai",
+    "pet_event_ai", "other_ai_class"};
+static_assert(sizeof(spawnFlagScriptedBucketNames) / sizeof(spawnFlagScriptedBucketNames[0]) ==
+    SpawnFlagScriptedBucketEnd, "TD24 bucket names mismatch");
+
+// Flag bits, in TD24 flag Kind order.
+enum : uint16
+{
+    SpawnFlagScriptedFlagScriptId = 1u << 0, SpawnFlagScriptedFlagNoAI = 1u << 1,
+    SpawnFlagScriptedFlagNonOrdinaryAI = 1u << 2, SpawnFlagScriptedFlagZoneScript = 1u << 3,
+    SpawnFlagScriptedFlagWorldBoss = 1u << 4, SpawnFlagScriptedFlagEscort = 1u << 5,
+    SpawnFlagScriptedFlagInitAI = 1u << 6, SpawnFlagScriptedFlagEvade = 1u << 7,
+    SpawnFlagScriptedFlagLinking = 1u << 8
+};
+
+struct SpawnFlagScriptedClass
+{
+    SpawnFlagScriptedBucket bucket = SpawnFlagScriptedOtherAIClass;
+    uint16 flags = 0;
+};
+
+SpawnFlagScriptedClass ClassifySpawnFlagScripted(Creature* creature)
+{
+    SpawnFlagScriptedClass result;
+    uint8 const reasons = DescribeBackgroundCreature(creature, false).scriptReasons;
+    bool const linking = creature->IsLinkingEventTrigger();
+    auto flagIf = [&result](bool on, uint16 bit) { if (on) result.flags |= bit; };
+    flagIf(reasons & BackgroundWorld::ScriptReasonScriptId, SpawnFlagScriptedFlagScriptId);
+    flagIf(reasons & BackgroundWorld::ScriptReasonNoAI, SpawnFlagScriptedFlagNoAI);
+    flagIf(reasons & BackgroundWorld::ScriptReasonNonOrdinaryAI, SpawnFlagScriptedFlagNonOrdinaryAI);
+    flagIf(reasons & BackgroundWorld::ScriptReasonZoneScript, SpawnFlagScriptedFlagZoneScript);
+    flagIf(reasons & BackgroundWorld::ScriptReasonWorldBoss, SpawnFlagScriptedFlagWorldBoss);
+    flagIf(reasons & BackgroundWorld::ScriptReasonEscort, SpawnFlagScriptedFlagEscort);
+    flagIf(reasons & BackgroundWorld::ScriptReasonInitAI, SpawnFlagScriptedFlagInitAI);
+    flagIf(reasons & BackgroundWorld::ScriptReasonEvade, SpawnFlagScriptedFlagEvade);
+    flagIf(linking, SpawnFlagScriptedFlagLinking);
+
+    auto bucket = [&result](SpawnFlagScriptedBucket b) { result.bucket = b; return result; };
+    if (linking)
+        return bucket(SpawnFlagScriptedLinkingTrigger);
+    if (reasons & BackgroundWorld::ScriptReasonEscort)
+        return bucket(SpawnFlagScriptedEscort);
+    if (reasons & BackgroundWorld::ScriptReasonWorldBoss)
+        return bucket(SpawnFlagScriptedWorldBoss);
+    if (reasons & BackgroundWorld::ScriptReasonZoneScript)
+        return bucket(SpawnFlagScriptedZoneScript);
+    if (reasons & (BackgroundWorld::ScriptReasonInitAI | BackgroundWorld::ScriptReasonEvade))
+        return bucket(SpawnFlagScriptedTransientState);
+    CreatureAI const* ai = creature->AI();
+    if (!ai)
+        return bucket(SpawnFlagScriptedNoAI);
+    // BasicAI exists only as the VMaNGOS base of ElunaCreatureAI (BasicAI.h),
+    // which ScriptMgr::GetCreatureAI selects after C++ scripts.
+    if (dynamic_cast<BasicAI const*>(ai))
+        return bucket(SpawnFlagScriptedElunaAI);
+    if (reasons & BackgroundWorld::ScriptReasonScriptId)
+    {
+        static uint32 const genericSpellScriptId = ::GetScriptId("generic_spell_ai");
+        CreatureInfo const* info = creature->GetCreatureInfo();
+        return bucket(genericSpellScriptId && info && info->script_id == genericSpellScriptId ?
+            SpawnFlagScriptedScriptNameGenericSpell : SpawnFlagScriptedScriptNameOther);
+    }
+    if (typeid(*ai) == typeid(GuardAI))
+        return bucket(SpawnFlagScriptedGuardAI);
+    if (typeid(*ai) == typeid(GuardEventAI))
+        return bucket(SpawnFlagScriptedGuardEventAI);
+    if (typeid(*ai) == typeid(PetEventAI))
+        return bucket(SpawnFlagScriptedPetEventAI);
+    return bucket(SpawnFlagScriptedOtherAIClass);
+}
+
+// Once per (map, entry) per process, bounded to 65,536 keys and shared across
+// map workers (same throttle as the TD18 diagnostic sites).
+BoundedBotThrottle spawnFlagScriptedSeen;
+}
+
 void Map::UpdateDiscoveredCells(uint32 now, uint32 diff)
 {
     TurtleDiagnostics::Scope selection(TurtleDiagnostics::Selection);
@@ -806,8 +1252,26 @@ void Map::UpdateDiscoveredCells(uint32 now, uint32 diff)
     m_discoveryCells.clear();
     std::vector<ObjectGuid> explicitUpdates;
     bool const cmangosScheduling = CmangosBackgroundWorldEnabled() && IsContinent();
+    // An elevator/tram (type-11 grid object) is positioned purely from the
+    // clock, so it needs no active neighborhood: update exactly the one a bot
+    // asked for (the module's UseTransport, while waiting at its dock; the
+    // request expires by itself) and the one a bot is riding. Ships are
+    // updated by TransportMgr and are skipped. Duplicates from several bots
+    // are dropped by the owner-side visited set below.
+    auto queueBotElevators = [this, now, &explicitUpdates](Player* player)
+    {
+        ObjectGuid const requested = player->GetElevatorUpdateRequest(now);
+        if (!requested.IsEmpty())
+            explicitUpdates.push_back(requested);
+        if (Transport* transport = player->GetTransport())
+            if (!transport->GetObjectGuid().IsMOTransport() && transport->IsInWorld() && transport->FindMap() == this &&
+                transport->GetObjectGuid() != requested)
+                explicitUpdates.push_back(transport->GetObjectGuid());
+    };
     for (ObjectGuid guid : m_responsivePlayers)
         MarkCellsAroundObject(GetPlayer(guid));
+    size_t const responsiveCells = m_discoveryCells.size();
+    TurtleDiagnostics::Record(TurtleDiagnostics::ResponsiveCellCount, responsiveCells);
     // Snapshot protection before background cells are added. This also protects
     // bots grouped with a real player, not just the cell under the real player.
     auto const foregroundCells = marked_cells;
@@ -816,6 +1280,13 @@ void Map::UpdateDiscoveredCells(uint32 now, uint32 diff)
         MarkScheduledPlayerCells(m_autonomousActivePlayers, m_autonomousActiveStride);
         MarkScheduledPlayerCells(m_activeZoneBackgroundPlayers, m_activeZoneBackgroundStride);
         MarkScheduledPlayerCells(m_hibernatedBackgroundPlayers, m_hibernatedBackgroundStride);
+        // Bot cells are only marked every stride-th pass here; an elevator in
+        // use must not skip passes.
+        for (auto const* players : {&m_autonomousActivePlayers, &m_activeZoneBackgroundPlayers, &m_hibernatedBackgroundPlayers})
+            for (ObjectGuid guid : *players)
+                if (Player* player = GetPlayer(guid))
+                    if (player->IsInWorld() && (player->HasElevatorUpdateRequest() || player->GetTransport()))
+                        queueBotElevators(player);
     }
     else
     {
@@ -823,7 +1294,7 @@ void Map::UpdateDiscoveredCells(uint32 now, uint32 diff)
         // loaded, but must not activate a full NPC neighborhood merely by
         // existing. Preserve actual combat/cast targets explicitly because
         // Turtle does not automatically register every combat NPC as active.
-        auto loadBotGrids = [this, &explicitUpdates](std::vector<ObjectGuid> const& players)
+        auto loadBotGrids = [this, &explicitUpdates, &queueBotElevators](std::vector<ObjectGuid> const& players)
         {
             auto markParticipant = [this](WorldObject* object) {
                 if (object && object->FindMap() == this) MarkCellsAroundObject(object);
@@ -850,6 +1321,9 @@ void Map::UpdateDiscoveredCells(uint32 now, uint32 diff)
                     if (WorldObject* target = GetWorldObject(targetGuid))
                         if (!target->IsPlayer() && target->IsInWorld() && target->FindMap() == this)
                             explicitUpdates.push_back(targetGuid);
+                // Same idea for the elevator this bot waits for or rides.
+                if (player->HasElevatorUpdateRequest() || player->GetTransport())
+                    queueBotElevators(player);
                 // A grid-only owner must not freeze its pet/guardian/totem or
                 // charm. Queue their GUIDs directly, without activating a large
                 // neighborhood around every idle controlled unit.
@@ -875,6 +1349,8 @@ void Map::UpdateDiscoveredCells(uint32 now, uint32 diff)
         loadBotGrids(m_activeZoneBackgroundPlayers);
         loadBotGrids(m_hibernatedBackgroundPlayers);
     }
+    TurtleDiagnostics::Record(TurtleDiagnostics::BotActivityCellCount,
+        m_discoveryCells.size() - responsiveCells);
 
     uint32 const average = sWorld.GetAverageDiff();
     uint32 const skip = cmangosScheduling ? BackgroundWorld::BackgroundStride(average, m_hasRealPlayers,
@@ -883,6 +1359,46 @@ void Map::UpdateDiscoveredCells(uint32 now, uint32 diff)
         std::max<uint32>(1, average / 100) * (m_hasRealPlayers ? 1 : 3)) : 1;
     // ManTech background-object shedding, but deterministic GUID cadence rather
     // than a random all-or-none decision. Real-player areas and combat stay live.
+    size_t const cellsBeforeActiveNonPlayers = m_discoveryCells.size();
+    // TEMP TD19: per-reason attribution, only while the diagnostics frame is
+    // active. Marking below is identical with or without attribution.
+    bool const attributeActiveNp = TurtleDiagnostics::current != nullptr;
+    std::array<uint64, TurtleDiagnostics::ActiveNpReasonCount> activeNpObjects{}, activeNpAreaCells{}, activeNpNewCells{};
+    // TEMP TD19b: spawnflag split [creature, go, creature_alive, creature_dead].
+    std::array<uint64, TurtleDiagnostics::ActiveNpSpawnFlagSplitCount> spawnFlagObjects{}, spawnFlagAreaCells{}, spawnFlagNewCells{};
+    // TEMP TD21: ForceActive split [doorflag_{safe,unsafe,unknown}, largego_{...}].
+    std::array<uint64, TurtleDiagnostics::ForceActiveGoGroupSize> forceActiveGoObjects{}, forceActiveGoAreaCells{}, forceActiveGoNewCells{};
+    // TEMP TD23: spawnflag creatures x TD20 verdict (+ not_evaluated).
+    std::array<uint64, TurtleDiagnostics::SpawnFlagCreatureVerdictCount> spawnFlagVerdictObjects{}, spawnFlagVerdictAreaCells{}, spawnFlagVerdictNewCells{};
+    // TEMP TD24: spawnflag creatures with TD20 verdict scripted, maps 0/1 only.
+    bool const attributeSpawnFlagScripted = attributeActiveNp && cmangosScheduling && (GetId() == 0 || GetId() == 1);
+    std::array<uint64, TurtleDiagnostics::SpawnFlagScriptedBucketCount> spawnFlagScriptedObjects{}, spawnFlagScriptedAreaCells{}, spawnFlagScriptedNewCells{};
+    std::array<uint64, TurtleDiagnostics::SpawnFlagScriptedFlagCount> spawnFlagScriptedFlags{};
+    // Small activation radius for safe active creatures (continents only). The
+    // test also runs, without effect, while diagnostics are active (TD20 shadow).
+    bool const smallRadiusEnabled = cmangosScheduling &&
+        sWorld.getConfig(CONFIG_BOOL_MAP_ACTIVE_CREATURE_SMALL_RADIUS);
+    bool const evaluateSmallRadius = cmangosScheduling && (smallRadiusEnabled || attributeActiveNp);
+    std::array<uint64, TurtleDiagnostics::ActiveNpSmallRadiusVerdictCount> smallRadiusVerdicts{};
+    uint64 smallRadiusFullArea = 0, smallRadiusSmallArea = 0, smallRadiusApplied = 0;
+    uint64 smallRadiusViaPatrol = 0, smallRadiusViaEventAICombat = 0;
+    // TD25: audited safe scripts may pass the TD20 scripted gate. Requires the
+    // TD20 switch; the evaluation also runs, without effect, while diagnostics
+    // are active (TD25 shadow). Off: the TD20b evaluation is unchanged.
+    bool const safeScriptEnabled = smallRadiusEnabled &&
+        sWorld.getConfig(CONFIG_BOOL_MAP_ACTIVE_CREATURE_SAFE_SCRIPT_SMALL_RADIUS);
+    bool const evaluateSafeScripts = evaluateSmallRadius && (safeScriptEnabled || attributeActiveNp);
+    uint64 safeScriptCandidates = 0, safeScriptWouldBeEligible = 0, safeScriptBlocked = 0;
+    uint64 safeScriptFullArea = 0, safeScriptSmallArea = 0, safeScriptApplied = 0;
+    // TD22: MapUpdate.ForceActiveGameObjectSelfOnly.Enable (default off). A
+    // TD21-SAFE ForceActive doorflag/largego GO marks only its own cell; UNSAFE/
+    // UNKNOWN and every other activator keep the full area. Activation,
+    // visibility, grid loading and unload protection are untouched. The test
+    // also runs, without effect, while diagnostics are active (TD22 shadow).
+    bool const goSelfOnlyEnabled = cmangosScheduling &&
+        sWorld.getConfig(CONFIG_BOOL_MAP_FORCE_ACTIVE_GO_SELF_ONLY);
+    bool const evaluateGoSelfOnly = cmangosScheduling && (goSelfOnlyEnabled || attributeActiveNp);
+    uint64 goSelfOnlyEligible = 0, goSelfOnlyFullArea = 0, goSelfOnlySelfArea = 0, goSelfOnlyApplied = 0;
     for (WorldObject* object : m_activeNonPlayers)
     {
         if (!object || !object->IsInWorld() || !object->IsPositionValid()) continue;
@@ -908,7 +1424,238 @@ void Map::UpdateDiscoveredCells(uint32 now, uint32 diff)
             TurtleDiagnostics::Record(TurtleDiagnostics::BackgroundSkipped, 1);
             continue;
         }
-        MarkCellsAroundObject(object);
+        // DEEPRUN_TRAM_FIX (F2): an active elevator/tram stays in the cell of its
+        // spawn point while Update() moves it along its animation, so the cells
+        // marked around its current position below do not contain it once it
+        // has left the spawn area. Queue it directly, like queueBotElevators.
+        // The neighborhood marking below is kept unchanged.
+        if (object->GetTypeId() == TYPEID_GAMEOBJECT &&
+            static_cast<GameObject*>(object)->GetGoType() == GAMEOBJECT_TYPE_TRANSPORT)
+            if (ElevatorTransport const* elevator = dynamic_cast<ElevatorTransport const*>(object))
+                if (elevator->GetAnimationInfo())
+                    explicitUpdates.push_back(object->GetObjectGuid());
+        float activationRadius = object->GetGridActivationDistance();
+        // TEMP TD23: verdict of this pass, or not_evaluated (no TD20 test ran).
+        unsigned td20Verdict = TurtleDiagnostics::ActiveNpSmallRadiusVerdictCount;
+        if (evaluateSmallRadius)
+        {
+            if (Creature* creature = object->ToCreature()) // game objects are never changed
+            {
+                SmallRadiusEvaluation evaluation = EvaluateActiveCreatureSmallRadius(creature, evaluateSafeScripts);
+                if (evaluation.safeScriptCandidate)
+                {
+                    // TD25 shadow: outcome of the remaining TD20 tests.
+                    ++safeScriptCandidates;
+                    if (evaluation.verdict == SmallRadiusEligible)
+                    {
+                        ++safeScriptWouldBeEligible;
+                        float const safeSmallRadius = std::min(activationRadius, ActiveCreatureSmallRadius(creature));
+                        safeScriptFullArea += CellAreaCount(object, activationRadius);
+                        safeScriptSmallArea += CellAreaCount(object, safeSmallRadius);
+                        if (safeScriptEnabled)
+                            ++safeScriptApplied;
+                    }
+                    else
+                        ++safeScriptBlocked;
+                    // Switch off: the verdict stays exactly what TD20b gives.
+                    if (!safeScriptEnabled)
+                    {
+                        evaluation.verdict = SmallRadiusScripted;
+                        evaluation.viaPatrol = false;
+                    }
+                }
+                ++smallRadiusVerdicts[evaluation.verdict];
+                td20Verdict = evaluation.verdict;
+                if (evaluation.verdict == SmallRadiusEligible)
+                {
+                    smallRadiusViaPatrol += evaluation.viaPatrol;
+                    smallRadiusViaEventAICombat += evaluation.viaEventAICombatOnly;
+                    float const smallRadius = std::min(activationRadius, ActiveCreatureSmallRadius(creature));
+                    smallRadiusFullArea += CellAreaCount(object, activationRadius);
+                    smallRadiusSmallArea += CellAreaCount(object, smallRadius);
+                    if (smallRadiusEnabled)
+                    {
+                        activationRadius = smallRadius;
+                        ++smallRadiusApplied;
+                    }
+                }
+            }
+        }
+        bool selfOnly = false;
+        bool goReasonKnown = false;
+        ActiveNpReason goReason = ActiveNpOther;
+        if (evaluateGoSelfOnly)
+        {
+            if (GameObject* go = object->ToGameObject()) // creatures are never changed here
+            {
+                goReason = ClassifyActiveNonPlayer(object, GetId());
+                goReasonKnown = true;
+                if ((goReason == ActiveNpDoorFlag || goReason == ActiveNpLargeGO) &&
+                    ClassifyForceActiveGameObject(go) == ForceActiveGoSafe)
+                {
+                    ++goSelfOnlyEligible;
+                    goSelfOnlyFullArea += CellAreaCount(object, activationRadius);
+                    goSelfOnlySelfArea += 1;
+                    selfOnly = goSelfOnlyEnabled;
+                }
+            }
+        }
+        size_t const cellsBeforeObject = m_discoveryCells.size();
+        // Self-only falls back to the full area if the own cell is out of range
+        // (impossible for an object in world, see MarkOwnCell). With the switch
+        // off selfOnly is always false and this is the original call.
+        bool const markedSelfOnly = selfOnly && MarkOwnCell(cell);
+        if (markedSelfOnly)
+            ++goSelfOnlyApplied;
+        else
+            MarkCellsAroundObject(object, activationRadius);
+        if (!attributeActiveNp)
+            continue;
+        ActiveNpReason const reason = goReasonKnown ? goReason : ClassifyActiveNonPlayer(object, GetId());
+        // Same area the marking call covered (actually used radius, or the one
+        // own cell for TD22 self-only): gross square before dedupe.
+        uint64 const areaCells = markedSelfOnly ? 1 : CellAreaCount(object, activationRadius);
+        uint64 const newCells = m_discoveryCells.size() - cellsBeforeObject;
+        ++activeNpObjects[reason];
+        activeNpAreaCells[reason] += areaCells;
+        activeNpNewCells[reason] += newCells;
+        if (reason == ActiveNpSpawnFlag)
+        {
+            // TD19b: the classifier only yields spawnflag for creatures and GOs.
+            // Alive means Creature::IsAlive(); every other death state is dead.
+            auto addSpawnFlagSplit = [&](unsigned split)
+            {
+                ++spawnFlagObjects[split];
+                spawnFlagAreaCells[split] += areaCells;
+                spawnFlagNewCells[split] += newCells;
+            };
+            if (Creature const* creature = object->ToCreature())
+            {
+                addSpawnFlagSplit(0);
+                addSpawnFlagSplit(creature->IsAlive() ? 2 : 3);
+                // TD23: same objects/cells as spawnflag_creature, by TD20 verdict.
+                ++spawnFlagVerdictObjects[td20Verdict];
+                spawnFlagVerdictAreaCells[td20Verdict] += areaCells;
+                spawnFlagVerdictNewCells[td20Verdict] += newCells;
+                // TD24: only the TD23 scripted bucket; the verdict is reused.
+                if (attributeSpawnFlagScripted && td20Verdict == SmallRadiusScripted)
+                {
+                    Creature* scriptedCreature = object->ToCreature();
+                    SpawnFlagScriptedClass const scripted = ClassifySpawnFlagScripted(scriptedCreature);
+                    ++spawnFlagScriptedObjects[scripted.bucket];
+                    spawnFlagScriptedAreaCells[scripted.bucket] += areaCells;
+                    spawnFlagScriptedNewCells[scripted.bucket] += newCells;
+                    for (unsigned f = 0; f < TurtleDiagnostics::SpawnFlagScriptedFlagCount; ++f)
+                        if (scripted.flags & (1u << f))
+                            ++spawnFlagScriptedFlags[f];
+                    uint64 const seenKey = (uint64(GetId()) << 32) | uint64(creature->GetEntry());
+                    if (spawnFlagScriptedSeen.Allow(seenKey, now, UINT32_MAX))
+                    {
+                        CreatureAI const* ai = scriptedCreature->AI();
+                        CreatureInfo const* info = creature->GetCreatureInfo();
+                        uint32 const scriptId = info ? info->script_id : 0;
+                        char const* scriptName = scriptId ? ::GetScriptName(scriptId) : "";
+                        sLog.out(LOG_PERFORMANCE,
+                            "TW_SPAWNFLAG_SCRIPTED map=%u entry=%u guid=%u bucket=%s ai=%s script_id=%u script=%s flags=0x%03x area_cells=%llu new_cells=%llu",
+                            GetId(), creature->GetEntry(), creature->GetGUIDLow(),
+                            spawnFlagScriptedBucketNames[scripted.bucket], ai ? typeid(*ai).name() : "none",
+                            scriptId, (scriptName && *scriptName) ? scriptName : "-", unsigned(scripted.flags),
+                            static_cast<unsigned long long>(areaCells), static_cast<unsigned long long>(newCells));
+                    }
+                }
+            }
+            else if (object->IsGameObject())
+                addSpawnFlagSplit(1);
+        }
+        else if (reason == ActiveNpDoorFlag || reason == ActiveNpLargeGO)
+        {
+            // TD21: the classifier only yields these two reasons for GOs.
+            if (GameObject* go = object->ToGameObject())
+            {
+                unsigned const slot = (reason == ActiveNpDoorFlag ? 0u : 1u) *
+                    TurtleDiagnostics::ForceActiveGoClassCount + ClassifyForceActiveGameObject(go);
+                ++forceActiveGoObjects[slot];
+                forceActiveGoAreaCells[slot] += areaCells;
+                forceActiveGoNewCells[slot] += newCells;
+            }
+        }
+    }
+    TurtleDiagnostics::Record(TurtleDiagnostics::ActiveNonPlayerCellCount,
+        m_discoveryCells.size() - cellsBeforeActiveNonPlayers);
+    if (attributeActiveNp)
+    {
+        // One record per reason per cell pass (zeros included): TW_DIAG mean is
+        // then a per-pass value and n equals the number of passes in the window.
+        for (unsigned r = 0; r < TurtleDiagnostics::ActiveNpReasonCount; ++r)
+        {
+            TurtleDiagnostics::Record(TurtleDiagnostics::Kind(TurtleDiagnostics::ActiveNpObjectsViewer + r), activeNpObjects[r]);
+            TurtleDiagnostics::Record(TurtleDiagnostics::Kind(TurtleDiagnostics::ActiveNpAreaCellsViewer + r), activeNpAreaCells[r]);
+            TurtleDiagnostics::Record(TurtleDiagnostics::Kind(TurtleDiagnostics::ActiveNpNewCellsViewer + r), activeNpNewCells[r]);
+        }
+        for (unsigned s = 0; s < TurtleDiagnostics::ActiveNpSpawnFlagSplitCount; ++s)
+        {
+            TurtleDiagnostics::Record(TurtleDiagnostics::Kind(TurtleDiagnostics::ActiveNpSpawnFlagObjectsCreature + s), spawnFlagObjects[s]);
+            TurtleDiagnostics::Record(TurtleDiagnostics::Kind(TurtleDiagnostics::ActiveNpSpawnFlagAreaCellsCreature + s), spawnFlagAreaCells[s]);
+            TurtleDiagnostics::Record(TurtleDiagnostics::Kind(TurtleDiagnostics::ActiveNpSpawnFlagNewCellsCreature + s), spawnFlagNewCells[s]);
+        }
+        // TEMP TD21: one record per slot per pass (zeros included), like TD19.
+        for (unsigned g = 0; g < TurtleDiagnostics::ForceActiveGoGroupSize; ++g)
+        {
+            TurtleDiagnostics::Record(TurtleDiagnostics::Kind(TurtleDiagnostics::ForceActiveGoObjectsDoorFlagSafe + g), forceActiveGoObjects[g]);
+            TurtleDiagnostics::Record(TurtleDiagnostics::Kind(TurtleDiagnostics::ForceActiveGoAreaCellsDoorFlagSafe + g), forceActiveGoAreaCells[g]);
+            TurtleDiagnostics::Record(TurtleDiagnostics::Kind(TurtleDiagnostics::ForceActiveGoNewCellsDoorFlagSafe + g), forceActiveGoNewCells[g]);
+        }
+        // TEMP TD23: one record per verdict per pass (zeros included), like TD19b.
+        for (unsigned v = 0; v < TurtleDiagnostics::SpawnFlagCreatureVerdictCount; ++v)
+        {
+            TurtleDiagnostics::Record(TurtleDiagnostics::Kind(TurtleDiagnostics::SpawnFlagCreatureVerdictObjectsEligible + v), spawnFlagVerdictObjects[v]);
+            TurtleDiagnostics::Record(TurtleDiagnostics::Kind(TurtleDiagnostics::SpawnFlagCreatureVerdictAreaCellsEligible + v), spawnFlagVerdictAreaCells[v]);
+            TurtleDiagnostics::Record(TurtleDiagnostics::Kind(TurtleDiagnostics::SpawnFlagCreatureVerdictNewCellsEligible + v), spawnFlagVerdictNewCells[v]);
+        }
+        // TEMP TD24: one record per bucket/flag per pass (zeros included), maps 0/1.
+        if (attributeSpawnFlagScripted)
+        {
+            for (unsigned b = 0; b < TurtleDiagnostics::SpawnFlagScriptedBucketCount; ++b)
+            {
+                TurtleDiagnostics::Record(TurtleDiagnostics::Kind(TurtleDiagnostics::SpawnFlagScriptedObjectsLinkingTrigger + b), spawnFlagScriptedObjects[b]);
+                TurtleDiagnostics::Record(TurtleDiagnostics::Kind(TurtleDiagnostics::SpawnFlagScriptedAreaCellsLinkingTrigger + b), spawnFlagScriptedAreaCells[b]);
+                TurtleDiagnostics::Record(TurtleDiagnostics::Kind(TurtleDiagnostics::SpawnFlagScriptedNewCellsLinkingTrigger + b), spawnFlagScriptedNewCells[b]);
+            }
+            for (unsigned f = 0; f < TurtleDiagnostics::SpawnFlagScriptedFlagCount; ++f)
+                TurtleDiagnostics::Record(TurtleDiagnostics::Kind(TurtleDiagnostics::SpawnFlagScriptedFlagScriptId + f), spawnFlagScriptedFlags[f]);
+        }
+        // TEMP TD22: ForceActive GO self-only eligibility and gross area savings
+        // (shadow when the switch is off; `applied` is then always zero).
+        if (evaluateGoSelfOnly)
+        {
+            TurtleDiagnostics::Record(TurtleDiagnostics::ForceActiveGoSelfOnlyEligible, goSelfOnlyEligible);
+            TurtleDiagnostics::Record(TurtleDiagnostics::ForceActiveGoSelfOnlyFullAreaCells, goSelfOnlyFullArea);
+            TurtleDiagnostics::Record(TurtleDiagnostics::ForceActiveGoSelfOnlySelfAreaCells, goSelfOnlySelfArea);
+            TurtleDiagnostics::Record(TurtleDiagnostics::ForceActiveGoSelfOnlySavedAreaCells, goSelfOnlyFullArea - goSelfOnlySelfArea);
+            TurtleDiagnostics::Record(TurtleDiagnostics::ForceActiveGoSelfOnlyApplied, goSelfOnlyApplied);
+        }
+        // TEMP TD20: small-radius eligibility and gross area savings (shadow
+        // when the switch is off; `applied` is then always zero).
+        if (evaluateSmallRadius)
+        {
+            for (unsigned v = 0; v < TurtleDiagnostics::ActiveNpSmallRadiusVerdictCount; ++v)
+                TurtleDiagnostics::Record(TurtleDiagnostics::Kind(TurtleDiagnostics::ActiveNpSmallRadiusEligible + v), smallRadiusVerdicts[v]);
+            TurtleDiagnostics::Record(TurtleDiagnostics::ActiveNpSmallRadiusFullAreaCells, smallRadiusFullArea);
+            TurtleDiagnostics::Record(TurtleDiagnostics::ActiveNpSmallRadiusSmallAreaCells, smallRadiusSmallArea);
+            TurtleDiagnostics::Record(TurtleDiagnostics::ActiveNpSmallRadiusSavedAreaCells, smallRadiusFullArea - smallRadiusSmallArea);
+            TurtleDiagnostics::Record(TurtleDiagnostics::ActiveNpSmallRadiusApplied, smallRadiusApplied);
+            // TEMP TD20b: subsets of eligible that only the relaxed tests admit.
+            TurtleDiagnostics::Record(TurtleDiagnostics::ActiveNpSmallRadiusEligiblePatrol, smallRadiusViaPatrol);
+            TurtleDiagnostics::Record(TurtleDiagnostics::ActiveNpSmallRadiusEligibleEventAICombat, smallRadiusViaEventAICombat);
+            // TEMP TD25: audited safe-script shadow (applied is 0 while off).
+            TurtleDiagnostics::Record(TurtleDiagnostics::ActiveNpSafeScriptCandidate, safeScriptCandidates);
+            TurtleDiagnostics::Record(TurtleDiagnostics::ActiveNpSafeScriptWouldBeEligible, safeScriptWouldBeEligible);
+            TurtleDiagnostics::Record(TurtleDiagnostics::ActiveNpSafeScriptBlockedByLaterCheck, safeScriptBlocked);
+            TurtleDiagnostics::Record(TurtleDiagnostics::ActiveNpSafeScriptFullAreaCells, safeScriptFullArea);
+            TurtleDiagnostics::Record(TurtleDiagnostics::ActiveNpSafeScriptSmallAreaCells, safeScriptSmallArea);
+            TurtleDiagnostics::Record(TurtleDiagnostics::ActiveNpSafeScriptSavedAreaCells, safeScriptFullArea - safeScriptSmallArea);
+            TurtleDiagnostics::Record(TurtleDiagnostics::ActiveNpSafeScriptApplied, safeScriptApplied);
+        }
     }
     selection.Finish();
     TurtleDiagnostics::Record(TurtleDiagnostics::CellCount, m_discoveryCells.size());
@@ -966,12 +1713,22 @@ void Map::UpdateDiscoveredCells(uint32 now, uint32 diff)
     // The owner-side visited set deduplicates pets and interaction targets.
     if (!explicitUpdates.empty()) found.push_back(std::move(explicitUpdates));
 
+    size_t collectedObjectRefs = 0;
+    for (auto const& chunk : found) collectedObjectRefs += chunk.size();
+    TurtleDiagnostics::Record(TurtleDiagnostics::CollectedObjectRefs, collectedObjectRefs);
+
     TurtleDiagnostics::Scope updates(TurtleDiagnostics::ObjectUpdates);
     std::unordered_set<uint64> visited;
+    visited.reserve(collectedObjectRefs); // MAP_GUID_DEDUP_RESERVE_20261110
+    size_t duplicateObjectRefs = 0;
     for (auto const& chunk : found)
         for (ObjectGuid guid : chunk)
         {
-            if (!visited.insert(guid.GetRawValue()).second) continue;
+            if (!visited.insert(guid.GetRawValue()).second)
+            {
+                ++duplicateObjectRefs;
+                continue;
+            }
             WorldObject* object = GetWorldObject(guid);
             // Earlier updates may remove/teleport an object from this snapshot.
             if (!object || !object->IsInWorld() || object->FindMap() != this)
@@ -988,8 +1745,62 @@ void Map::UpdateDiscoveredCells(uint32 now, uint32 diff)
                 bool const foreground = cell.x_coord >= TOTAL_NUMBER_OF_CELLS_PER_MAP ||
                     cell.y_coord >= TOTAL_NUMBER_OF_CELLS_PER_MAP || foregroundCells.test(id);
                 auto state = DescribeBackgroundCreature(static_cast<Creature*>(object), foreground);
+                bool const interactive = state.combat || state.casting || state.controlled;
+
+                if (!state.foreground && !interactive && state.scripted)
+                {
+                    uint8 const reasons = state.scriptReasons;
+
+                    // TEMP diagnostic: identify the concrete AI classes hidden
+                    // behind the very broad NonOrdinaryAI protection.
+                    //
+                    // Sample approximately 1/128 unique creature GUIDs. Each
+                    // selected creature is logged only once per worker thread,
+                    // so repeated map ticks do not flood perf.log. Map workers
+                    // can swap maps, therefore an occasional duplicate sample
+                    // is harmless for this temporary profiler.
+                    if ((reasons & BackgroundWorld::ScriptReasonNonOrdinaryAI) &&
+                        TurtleDiagnostics::enabled.load(std::memory_order_relaxed) &&
+                        ((object->GetGUIDLow() & 0x7Fu) == 0))
+                    {
+                        Creature* sampledCreature = static_cast<Creature*>(object);
+                        CreatureAI* sampledAI = sampledCreature->AI();
+                        if (sampledAI)
+                        {
+                            static thread_local std::unordered_set<uint64> loggedAiTypeSamples;
+                            uint64 const sampleKey =
+                                (uint64(GetId()) << 32) | uint64(object->GetGUIDLow());
+
+                            if (loggedAiTypeSamples.insert(sampleKey).second)
+                            {
+                                sLog.out(LOG_PERFORMANCE,
+                                    "AI_TYPE_SAMPLE map=%u inst=%u guid=%u entry=%u type=%s",
+                                    GetId(), GetInstanceId(), object->GetGUIDLow(),
+                                    sampledCreature->GetEntry(), typeid(*sampledAI).name());
+                            }
+                        }
+                    }
+
+                    if (reasons & BackgroundWorld::ScriptReasonScriptId)
+                        TurtleDiagnostics::Record(TurtleDiagnostics::ScriptReasonScriptId, 1);
+                    if (reasons & BackgroundWorld::ScriptReasonNoAI)
+                        TurtleDiagnostics::Record(TurtleDiagnostics::ScriptReasonNoAI, 1);
+                    if (reasons & BackgroundWorld::ScriptReasonNonOrdinaryAI)
+                        TurtleDiagnostics::Record(TurtleDiagnostics::ScriptReasonNonOrdinaryAI, 1);
+                    if (reasons & BackgroundWorld::ScriptReasonZoneScript)
+                        TurtleDiagnostics::Record(TurtleDiagnostics::ScriptReasonZoneScript, 1);
+                    if (reasons & BackgroundWorld::ScriptReasonWorldBoss)
+                        TurtleDiagnostics::Record(TurtleDiagnostics::ScriptReasonWorldBoss, 1);
+                    if (reasons & BackgroundWorld::ScriptReasonEscort)
+                        TurtleDiagnostics::Record(TurtleDiagnostics::ScriptReasonEscort, 1);
+                    if (reasons & BackgroundWorld::ScriptReasonInitAI)
+                        TurtleDiagnostics::Record(TurtleDiagnostics::ScriptReasonInitAI, 1);
+                    if (reasons & BackgroundWorld::ScriptReasonEvade)
+                        TurtleDiagnostics::Record(TurtleDiagnostics::ScriptReasonEvade, 1);
+                }
+
                 TurtleDiagnostics::Record(state.foreground ? TurtleDiagnostics::CreatureForeground :
-                    state.combat || state.casting || state.controlled ? TurtleDiagnostics::CreatureInteractive :
+                    interactive ? TurtleDiagnostics::CreatureInteractive :
                     state.scripted ? TurtleDiagnostics::CreatureScriptProtected :
                     state.auras ? TurtleDiagnostics::CreatureAuraProtected :
                     TurtleDiagnostics::CreatureOther, 1);
@@ -1006,6 +1817,7 @@ void Map::UpdateDiscoveredCells(uint32 now, uint32 diff)
                 object->GetTypeId() == TYPEID_GAMEOBJECT ? TurtleDiagnostics::GameObjectUpdate : TurtleDiagnostics::DynamicObjectUpdate);
             helper.UpdateRealTime(now, logicalDiff); // spell/aura clocks keep true elapsed time
         }
+    TurtleDiagnostics::Record(TurtleDiagnostics::DuplicateObjectRefs, duplicateObjectRefs);
     TurtleDiagnostics::Record(TurtleDiagnostics::ObjectCount, visited.size());
 }
 
@@ -1179,18 +1991,29 @@ void Map::RefreshRealPlayerActivity()
                 ++m_interactiveBotPopulation;
         }
 
+        // LIVE_EXPORT_SCHED_20261018: SetMapSchedClass only records the branch taken.
         if (!IsContinent() || !machineDriven || IsResponsivePlayer(player))
         {
             m_responsivePlayers.push_back(player->GetObjectGuid());
+            player->SetMapSchedClass(1);
             if (machineDriven)
                 ++m_responsiveBotPopulation;
         }
         else if (IsAutonomousActivePlayer(player))
+        {
             m_autonomousActivePlayers.push_back(player->GetObjectGuid());
+            player->SetMapSchedClass(2);
+        }
         else if (m_hasRealPlayers && HasActiveZone(player->GetZoneId()))
+        {
             m_activeZoneBackgroundPlayers.push_back(player->GetObjectGuid());
+            player->SetMapSchedClass(3);
+        }
         else
+        {
             m_hibernatedBackgroundPlayers.push_back(player->GetObjectGuid());
+            player->SetMapSchedClass(4);
+        }
     }
 }
 
@@ -1210,6 +2033,8 @@ bool Map::IsAutonomousActivePlayer(Player const* player) const
     return player && IsMachineDrivenPlayer(player) &&
         (player->IsInCombat() || player->InBattleGround() || player->InBattleGroundQueue() ||
         player->IsTaxiFlying() || player->IsBeingTeleported() || player->GetTransport() ||
+        // Waiting at an elevator dock: the bot has to notice the car in time.
+        (player->HasElevatorUpdateRequest() && player->IsElevatorUpdateRequestLive(WorldTimer::getMSTime())) ||
         (player->GetSession() && player->GetSession()->HasRecentPacket(PACKET_PROCESS_SPELLS)));
 }
 
@@ -1277,8 +2102,21 @@ void Map::UpdatePlayers(bool responsiveOnly)
     uint32 now = WorldTimer::getMSTime();
     uint32 diff = WorldTimer::getMSTimeDiff(_lastPlayersUpdate, now);
 
-    if (diff < sWorld.getConfig(CONFIG_UINT32_MAPUPDATE_UPDATE_PLAYERS_DIFF))
+    // PLAYER_UPDATE_SCHEDULER_FIX_20261103: the full pass has its own gate.
+    // The responsive-only pass at the end of a map tick reset the shared gate
+    // and, once the idle-AI batch ran every tick, skipped almost every next
+    // full pass (hibernated bots: one core update per ~65 s on map 0). The
+    // responsive-only pass keeps the shared gate; diff stays "since the last
+    // pass of either kind", which is the logical diff of the players it serves.
+    uint32 const playersGate = sWorld.getConfig(CONFIG_UINT32_MAPUPDATE_UPDATE_PLAYERS_DIFF);
+    bool const recentPlayersPass = diff < playersGate;
+    if (responsiveOnly ? recentPlayersPass :
+        (_lastFullPlayersUpdate && WorldTimer::getMSTimeDiff(_lastFullPlayersUpdate, now) < playersGate))
         return;
+    // PLAYER_UPDATE_SCHEDULER_FIX_20261103: a full pass within the gate of a
+    // responsive-only pass leaves the players that pass served to it. Real
+    // players keep the skipped logical time; bots keep their own update clock.
+    bool const skipResponsiveServed = !responsiveOnly && recentPlayersPass;
 
     uint32 const maxCatchUpDiff = sWorld.getConfig(CONFIG_UINT32_MACHINE_DRIVEN_MAX_CATCHUP_DIFF);
     auto updatePlayer = [this, now, maxCatchUpDiff](Player* plr, bool machineDriven, uint32 logicalDiff)
@@ -1330,6 +2168,12 @@ void Map::UpdatePlayers(bool responsiveOnly)
             Player* plr = GetPlayer(guid);
             if (!plr) continue;
             bool const machineDriven = IsMachineDrivenPlayer(plr);
+            if (skipResponsiveServed && IsResponsivePlayer(plr)) // PLAYER_UPDATE_SCHEDULER_FIX_20261103
+            {
+                if (!machineDriven)
+                    plr->AddSkippedUpdateTime(diff);
+                continue;
+            }
             updatePlayer(plr, machineDriven, diff + plr->GetSkippedUpdateTime());
         }
 
@@ -1361,6 +2205,8 @@ void Map::UpdatePlayers(bool responsiveOnly)
         updateScheduled(m_activeZoneBackgroundPlayers, m_activeZoneBackgroundStride, false);
         updateScheduled(m_hibernatedBackgroundPlayers, m_hibernatedBackgroundStride, true);
     }
+    if (!responsiveOnly) // PLAYER_UPDATE_SCHEDULER_FIX_20261103
+        _lastFullPlayersUpdate = now;
     _lastPlayersUpdate = now;
 
     uint32 const reportInterval = sWorld.getConfig(CONFIG_UINT32_PERFLOG_PLAYER_SUMMARY_INTERVAL);
@@ -1397,10 +2243,28 @@ void Map::UpdatePlayerAI(bool responsiveOnly)
 {
     TurtleDiagnostics::Scope diagnosticAI(TurtleDiagnostics::BotAI);
     uint32 const now = WorldTimer::getMSTime();
-    if (m_lastAIUpdate && WorldTimer::getMSTimeDiff(m_lastAIUpdate, now) <
-        sWorld.getConfig(CONFIG_UINT32_MAPUPDATE_UPDATE_PLAYERS_DIFF))
+    // ADAPTIVE_AI_SCHEDULER_FIX_20261103: the full pass (responsiveOnly ==
+    // false) has its own gate. Before, the responsive-only pass at the end of
+    // a map tick reset the shared gate and so skipped the next tick's full
+    // pass (and its background batch) about half the time. The responsive-only
+    // pass keeps the old shared gate, so it still never runs within the gate
+    // interval of any AI pass. Budget, minimum and round-robin are unchanged.
+    uint32 const aiGate = sWorld.getConfig(CONFIG_UINT32_MAPUPDATE_UPDATE_PLAYERS_DIFF);
+    bool const recentAIPass = m_lastAIUpdate && WorldTimer::getMSTimeDiff(m_lastAIUpdate, now) < aiGate;
+    if (responsiveOnly ? recentAIPass :
+        (m_lastFullAIUpdate && WorldTimer::getMSTimeDiff(m_lastFullAIUpdate, now) < aiGate))
         return;
+    // ADAPTIVE_AI_SCHEDULER_FIX_20261103: a full pass that follows a
+    // responsive-only pass within the gate interval leaves the interactive
+    // players to that pass: no player's AI runs twice within aiGate. Their
+    // unconsumed AI clock carries over to the next pass that serves them.
+    bool const skipInteractive = !responsiveOnly && recentAIPass;
+    if (!responsiveOnly)
+        m_lastFullAIUpdate = now;
     m_lastAIUpdate = now;
+    // AI_PASS_SPLIT_DIAG_20261107: owner-thread time split of this pass
+    // (diagnostics only; read clocks, never used for a scheduling decision).
+    auto const splitPassStart = std::chrono::steady_clock::now();
 
     struct Request
     {
@@ -1420,6 +2284,8 @@ void Map::UpdatePlayerAI(bool responsiveOnly)
         bool const interactive = IsResponsivePlayer(player);
         if (responsiveOnly && !interactive)
             continue;
+        if (interactive && skipInteractive) // ADAPTIVE_AI_SCHEDULER_FIX_20261103
+            continue;
         bool const immediate = interactive || !IsContinent() || IsAutonomousActivePlayer(player);
         if (!interactive && IsContinent() && immediate &&
             !IsStaggeredMapWorkDue(_playerUpdateSequence, player->GetGUIDLow(), m_autonomousActiveStride))
@@ -1436,6 +2302,10 @@ void Map::UpdatePlayerAI(bool responsiveOnly)
         }
         else if (Script_IsAIUpdateDue(player, elapsed))
         {
+            // The cap paces not-yet-due waits, not an admitted AI's timers.
+            // Budget deferral retains the clock; consuming it with only the
+            // capped delta stretches reactions across successive queue rounds.
+            request.elapsed = player->GetAIElapsed(now);
             request.dueAge = player->BackgroundAIDueAge(now);
             background.push_back(request);
         }
@@ -1446,7 +2316,8 @@ void Map::UpdatePlayerAI(bool responsiveOnly)
             player->ConsumeAIElapsed(now);
         }
     }
-    auto execute = [this, now](Request const& request)
+    auto const splitScanEnd = std::chrono::steady_clock::now(); // AI_PASS_SPLIT_DIAG_20261107
+    auto execute = [this, now](Request const& request, PlayerbotPhase0::Batch* phase0 = nullptr, bool pass1 = false)
     {
         Player* player = GetPlayer(request.guid);
         if (!player || player->FindMap() != this || player->IsBeingTeleported() ||
@@ -1460,78 +2331,315 @@ void Map::UpdatePlayerAI(bool responsiveOnly)
         // Only admitted, still-valid work consumes the snapshot's clock.
         player->ConsumeAIElapsed(now);
         player->ClearBackgroundAIDueAge();
-        Script_UpdateAI(player, request.elapsed, false);
+        {
+            PlayerbotPhase0::Turn sample(phase0, pass1); // PLAYERBOT_RUNTIME_V2_PHASE0_20261111
+            Script_UpdateAI(player, request.elapsed, false);
+        }
         ++m_aiUpdates;
     };
     for (Request const& request : foreground)
+    {
+        auto const fgStart = std::chrono::steady_clock::now(); // AI_PASS_SPLIT_DIAG_20261107
         execute(request);
+        m_aiSchedDiag.OnFgExec(uint64(std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - fgStart).count()));
+    }
+    auto const splitFgEnd = std::chrono::steady_clock::now(); // AI_PASS_SPLIT_DIAG_20261107
+    ++m_aiSchedDiag.ticks; // AI_SCHED_DIAG_20261019
+    m_aiSchedDiag.foreground += foreground.size();
+    m_aiSchedDiag.OnWorldMaxDiff(sWorld.GetMaxDiff()); // relaxed atomic load (TickDiffWindow.h)
 
     // Round-robin by GUID, not a vector offset that changes when bots log in or
     // out. The configured population is never used as a queue size or index.
     std::sort(background.begin(), background.end(), [](Request const& a, Request const& b)
         { return a.guid.GetCounter() < b.guid.GetCounter(); });
+    auto const splitSortEnd = std::chrono::steady_clock::now(); // AI_PASS_SPLIT_DIAG_20261107
     if (!background.empty())
     {
         auto* diagnosticOwner = TurtleDiagnostics::current;
         auto const diagnosticContext = TurtleDiagnostics::context;
-        auto runIdleBatch = [&, diagnosticOwner, diagnosticContext]
+        // AI_BATCH_PROFILE_20261105: owner-owned POD filled by the worker (or
+        // inline Submit path); merge after synchronized get.
+        BgAi::BatchResult bgBatchResult{};
+        BgAi::BatchResult* const bgOut = BgAi::IsEnabled() ? &bgBatchResult : nullptr;
+        PlayerbotPhase0::Batch phase0Batch;
+        auto* const phase0 = bgOut && PlayerbotPhase0::enabled.load(std::memory_order_relaxed) ? &phase0Batch : nullptr;
+        uint64_t const bgSubmitNs = bgOut ? BgAi::SteadyNs() : 0;
+        std::thread::id const bgSubmitter = std::this_thread::get_id();
+        auto runIdleBatch = [&, diagnosticOwner, diagnosticContext, bgOut, bgSubmitNs, bgSubmitter]
         {
         TurtleDiagnostics::OwnerHandoff attribution(diagnosticOwner, diagnosticContext);
         ExecutionWatch::ResetOnExit watchScope;
-        auto next = std::upper_bound(background.begin(), background.end(), m_idleAICursorGuid,
-            [](uint32 guid, Request const& r) { return guid < r.guid.GetCounter(); });
-        size_t const start = next == background.end() ? 0 : next - background.begin();
+        BgAi::BatchGuard bgGuard(bgOut, bgSubmitNs, bgSubmitter); // AI_BATCH_PROFILE_20261105
+        if (phase0)
+        {
+            phase0->worker = std::this_thread::get_id();
+            phase0->totals.n[PlayerbotPhase0::Batches] = 1;
+            phase0->totals.n[PlayerbotPhase0::InlineBatches] = phase0->worker == bgSubmitter;
+        }
         size_t const configured = sWorld.getConfig(CONFIG_UINT32_MAPUPDATE_IDLE_AI_BATCH);
         size_t const floor = std::min<size_t>(configured, sWorld.getConfig(CONFIG_UINT32_MAP_IDLE_AI_MIN));
         size_t const count = std::min<size_t>(background.size(),
             std::max(floor, configured * m_idleAIBudgetPercent / 100));
-        uint32 const budget = sWorld.getConfig(CONFIG_UINT32_MAP_IDLE_AI_BUDGET);
+        // AI_MAP_SLACK_BUDGET_20261106: the world thread granted this map part
+        // of its idle phase time (0 when off, overloaded, not a continent or
+        // the slowest map). It only extends an existing time budget; the
+        // minimum, count, cursor and the joined ownership are unchanged.
+        uint32 const baseBudget = sWorld.getConfig(CONFIG_UINT32_MAP_IDLE_AI_BUDGET);
+        uint32 const slackMs = baseBudget ? m_aiSlackGrantMs : 0;
+        uint32 const budget = baseBudget + slackMs;
         size_t const minimum = std::min<size_t>(count, sWorld.getConfig(CONFIG_UINT32_MAP_IDLE_AI_MIN));
         auto const started = std::chrono::steady_clock::now();
         size_t processed = 0;
+        uint32 const diagCursorBefore = m_idleAICursorGuid; // AI_SCHED_DIAG_20261019
         // Age promotion cannot create an unlimited catch-up burst after a stall.
         // The hard count bound remains; round-robin guarantees normal progress.
         uint32 const maxDeferral = sWorld.getConfig(CONFIG_UINT32_MAP_IDLE_AI_MAX_DEFERRAL);
-        for (size_t n = 0; n < background.size() && processed < minimum; ++n)
+        // The cursor always advances to the furthest bot this batch ran.
+        // AdaptiveLoad.FairIdleCursor is no longer consulted: 0 left the cursor
+        // on the pass-2 path, and a pass 1 that spent BotBudgetMs then reserved
+        // every later tick for the same low GUID window.
+        std::vector<IdleAiSchedule::Bot> ring;
+        ring.reserve(background.size());
+        for (Request const& request : background)
+            ring.push_back({request.guid.GetCounter(), request.dueAge, false});
+        IdleAiSchedule::Batch batch(ring, m_idleAICursorGuid, count, minimum, maxDeferral, true);
+        IdleAiSchedule::Pick pick;
+        auto diagPass1Cost = started - started;
+        bool pass1Open = true;
+        while (batch.Next(pick, processed >= minimum && budget &&
+            std::chrono::steady_clock::now() - started >= std::chrono::milliseconds(budget)))
         {
-            Request& request = background[(start + n) % background.size()];
-            if (request.dueAge < maxDeferral) continue;
-            execute(request);
+            if (pass1Open && !pick.pass1)
+            {
+                diagPass1Cost = std::chrono::steady_clock::now() - started;
+                pass1Open = false;
+            }
+            Request& request = background[pick.index];
+            execute(request, phase0, pick.pass1);
             request.serviced = true;
             ++processed;
+            m_aiSchedDiag.OnExec(request.dueAge, request.guid.GetCounter(), pick.pass1); // AI_SCHED_DIAG_20261019
         }
-        for (size_t scanned = 0; scanned < background.size() && processed < count; ++scanned)
-        {
-            if (processed >= minimum && budget &&
-                std::chrono::steady_clock::now() - started >= std::chrono::milliseconds(budget))
-                break;
-            Request& request = background[(start + scanned) % background.size()];
-            if (request.serviced) continue;
-            execute(request);
-            ++processed;
-            m_idleAICursorGuid = request.guid.GetCounter();
-        }
+        if (pass1Open)
+            diagPass1Cost = std::chrono::steady_clock::now() - started;
+        bool const diagTimeBreak = batch.TimeBreak();
+        size_t const diagPass1 = batch.Pass1();
+        m_idleAICursorGuid = batch.Cursor();
         auto const cost = std::chrono::steady_clock::now() - started;
-        if (budget && (cost >= std::chrono::milliseconds(budget) || sWorld.GetAverageDiff() >= 250))
-        {
-            m_idleAIBudgetPercent = std::max<uint32>(25, m_idleAIBudgetPercent - std::min<uint32>(25, m_idleAIBudgetPercent));
-            m_idleAIRecoveryStreak = 0;
-        }
-        else if (sWorld.GetAverageDiff() <= 120 &&
-            ++m_idleAIRecoveryStreak >= sWorld.getConfig(CONFIG_UINT32_MAP_IDLE_AI_RECOVERY))
-        {
-            m_idleAIBudgetPercent = std::min<uint32>(100, m_idleAIBudgetPercent + 10);
-            m_idleAIRecoveryStreak = 0;
-        }
+        bool const diagCostOver = budget && cost >= std::chrono::milliseconds(budget); // AI_SCHED_DIAG_20261019
+        // AI_MAP_SLACK_BUDGET_20261106: the count-cap percentage is lowered
+        // only on real overload (average diff >= 250). "cost >= budget" is
+        // true after every time-budget break, which pinned it at 25 %. It
+        // recovers as before, or when the count cap (not time) ended the batch.
+        bool const cappedByCount = !batch.TimeBreak() && processed >= count && processed < background.size();
+        uint64 const costUs = uint64(std::chrono::duration_cast<std::chrono::microseconds>(cost).count());
+        AiSlackBudget::PercentChange const pctChange = AiSlackBudget::UpdatePercent(
+            m_idleAIBudgetPercent, m_idleAIRecoveryStreak, budget, sWorld.GetAverageDiff(),
+            cappedByCount, sWorld.getConfig(CONFIG_UINT32_MAP_IDLE_AI_RECOVERY));
+        m_aiSlackExtraUs = AiSlackBudget::ExtraUsedUs(costUs, baseBudget, slackMs);
+        m_aiSchedDiag.OnSlack(slackMs, budget, m_aiSlackExtraUs,
+            pctChange == AiSlackBudget::PercentChange::Down ? -1 :
+            pctChange == AiSlackBudget::PercentChange::Up ? 1 : 0);
         // Count budget + minimum progress + GUID cursor: no population-specific
         // thresholds and no permanently abandoned/latched background queue.
         m_aiDeferred += background.size() - processed;
+        // AI_SCHED_DIAG_20261019: aggregate only; m_idleAIBudgetPercent is the
+        // value the next batch will use.
+        m_aiSchedDiag.OnBatch(diagCursorBefore, m_idleAICursorGuid, background.size(),
+            processed - diagPass1, diagTimeBreak,
+            cappedByCount,
+            diagCostOver, budget && diagPass1Cost >= std::chrono::milliseconds(budget),
+            m_idleAIBudgetPercent);
+        m_aiSchedDiag.OnFair(true); // cursor always advances; the conf switch is unused
+        m_aiSchedDiag.OnBatchTime(
+            uint64(std::chrono::duration_cast<std::chrono::microseconds>(cost).count()),
+            uint64(std::chrono::duration_cast<std::chrono::microseconds>(diagPass1Cost).count()));
         };
         // Match the later ManTech correction: AI may mutate shared threat and
         // units, so transfer the whole map batch and wait, never fan out bots.
         // This is a separate pool, not a task queued behind its waiting owner.
         auto done = sMapMgr.IdleBotAI().Submit(runIdleBatch);
+        // AI_BATCH_PROFILE_20261105: join_block overlaps worker; never add to compute.
+        uint64_t const bgJoinBegin = bgOut ? BgAi::SteadyNs() : 0;
         done.get();
+        uint64_t const bgJoinNs = bgOut ? (BgAi::SteadyNs() - bgJoinBegin) : 0;
+        if (bgOut && bgBatchResult.batches)
+            m_aiSchedDiag.OnBgProfile(bgBatchResult, bgJoinNs);
+        if (phase0)
+            m_aiSchedDiag.phase0.Add(*phase0);
+    }
+
+    // AI_PASS_SPLIT_DIAG_20261107: record this pass before a possible diag line.
+    {
+        auto const splitPassEnd = std::chrono::steady_clock::now();
+        auto const us = [](std::chrono::steady_clock::duration d)
+            { return uint64(std::chrono::duration_cast<std::chrono::microseconds>(d).count()); };
+        m_aiSchedDiag.OnPassSplit(responsiveOnly, us(splitScanEnd - splitPassStart), us(splitSortEnd - splitFgEnd),
+            us(splitFgEnd - splitScanEnd), foreground.size(), us(splitPassEnd - splitPassStart));
+    }
+
+    // AI_SCHED_DIAG_20261019: one aggregated perf.log line per map per
+    // AiSchedDiag::kIntervalMs. wait_now buckets the due-age of every bot that
+    // is due and in this call's background list (served now or still waiting).
+    if (!responsiveOnly && m_aiSchedDiag.Due(now))
+    {
+        if (IsContinent() || m_aiSchedDiag.batches)
+        {
+            AiSchedDiag::Histogram waitNow;
+            for (Request const& request : background)
+                waitNow.Add(request.dueAge);
+            AiSchedDiag const& d = m_aiSchedDiag;
+            // AI_BATCH_PROFILE_20261105: append exclusive exec_wall + worker_cpu /
+            // queue_wait / join_block (join overlaps worker; do not sum).
+            BgAi::MinuteAgg const& bp = d.bgProfile;
+            auto ns_to_us = [](uint64_t ns) -> unsigned long long { return static_cast<unsigned long long>(ns / 1000ull); };
+            sLog.out(LOG_PERFORMANCE,
+                "AI_SCHED_DIAG map=%u inst=%u window_ms=%u ticks=%llu batches=%llu waiting_avg=%.1f waiting_max=%u waiting_now=%u "
+                "exec_fg=%llu exec_p1=%llu exec_p2=%llu budget_break=%llu p2_skipped=%llu count_cap=%llu cost_over=%llu p1_over=%llu "
+                "pct_min=%u pct_max=%u cursor_first=%u cursor_last=%u cursor_min=%u cursor_max=%u cursor_moves=%llu wraps=%llu "
+                "p1_guid_min=%u p1_guid_max=%u "
+                "wait_now=%u/%u/%u/%u/%u/%u wait_now_max_ms=%u wait_exec=%u/%u/%u/%u/%u/%u wait_exec_max_ms=%u "
+                "batch_us_sum=%llu batch_us_max=%u p1_us_max=%u world_avg_diff=%u world_max_diff=%u "
+                "fair=%u fair_batches=%llu "
+                "bg_profiled=%llu bg_inline=%llu "
+                "exec_wall_path_us=%llu exec_wall_action_us=%llu exec_wall_trigger_us=%llu exec_wall_value_us=%llu exec_wall_other_us=%llu "
+                "exec_wall_sum_us=%llu worker_elapsed_us=%llu worker_cpu_us=%llu worker_cpu_batches=%llu "
+                "queue_wait_us=%llu join_block_us=%llu "
+                "n_path=%llu n_action=%llu n_trigger=%llu n_value=%llu "
+                "slack_max_cfg=%u slack_margin_cfg=%u slack_batches=%llu slack_ms_avg=%.1f slack_ms_max=%u "
+                "eff_budget_avg=%.1f slack_extra_us=%llu slack_next_ms=%u own_base_ewma_us=%llu crit_ewma_us=%llu "
+                "pct_now=%u pct_down=%llu pct_up=%llu "
+                "full_passes=%llu resp_passes=%llu full_scan_us=%llu full_sort_us=%llu full_fg_us=%llu full_fg_n=%llu "
+                "full_pass_us=%llu resp_scan_us=%llu resp_fg_us=%llu resp_fg_n=%llu resp_pass_us=%llu "
+                "fg_hist=%u/%u/%u/%u fg_max_us=%u",
+                GetId(), GetInstanceId(), d.WindowMs(now),
+                static_cast<unsigned long long>(d.ticks), static_cast<unsigned long long>(d.batches),
+                d.batches ? double(d.waitingSum) / double(d.batches) : 0.0, d.waitingMax, uint32(background.size()),
+                static_cast<unsigned long long>(d.foreground), static_cast<unsigned long long>(d.execPass1),
+                static_cast<unsigned long long>(d.execPass2), static_cast<unsigned long long>(d.budgetBreak),
+                static_cast<unsigned long long>(d.pass2Skipped), static_cast<unsigned long long>(d.countCap),
+                static_cast<unsigned long long>(d.costOver), static_cast<unsigned long long>(d.pass1Over),
+                d.pctMin, d.pctMax, d.cursorFirst, d.cursorLast, d.cursorMin, d.cursorMax,
+                static_cast<unsigned long long>(d.cursorMoves), static_cast<unsigned long long>(d.wraps),
+                d.p1GuidMin, d.p1GuidMax,
+                waitNow.n[0], waitNow.n[1], waitNow.n[2], waitNow.n[3], waitNow.n[4], waitNow.n[5], waitNow.maxMs,
+                d.execWait.n[0], d.execWait.n[1], d.execWait.n[2], d.execWait.n[3], d.execWait.n[4], d.execWait.n[5],
+                d.execWait.maxMs,
+                static_cast<unsigned long long>(d.batchUsSum), d.batchUsMax, d.p1UsMax,
+                sWorld.GetAverageDiff(), d.worldMaxDiff,
+                1u, static_cast<unsigned long long>(d.fairBatches),
+                static_cast<unsigned long long>(bp.batches_profiled),
+                static_cast<unsigned long long>(bp.batches_inline),
+                ns_to_us(bp.wall_ns[unsigned(BgAi::Cat::Path)]),
+                ns_to_us(bp.wall_ns[unsigned(BgAi::Cat::Action)]),
+                ns_to_us(bp.wall_ns[unsigned(BgAi::Cat::Trigger)]),
+                ns_to_us(bp.wall_ns[unsigned(BgAi::Cat::Value)]),
+                ns_to_us(bp.wall_ns[unsigned(BgAi::Cat::Other)]),
+                ns_to_us(bp.wall_ns[0]+bp.wall_ns[1]+bp.wall_ns[2]+bp.wall_ns[3]+bp.wall_ns[4]),
+                ns_to_us(bp.worker_elapsed_ns),
+                ns_to_us(bp.worker_cpu_ns),
+                static_cast<unsigned long long>(bp.batches_cpu_ok),
+                ns_to_us(bp.queue_wait_ns),
+                ns_to_us(bp.join_block_ns),
+                static_cast<unsigned long long>(bp.n[unsigned(BgAi::Cat::Path)]),
+                static_cast<unsigned long long>(bp.n[unsigned(BgAi::Cat::Action)]),
+                static_cast<unsigned long long>(bp.n[unsigned(BgAi::Cat::Trigger)]),
+                static_cast<unsigned long long>(bp.n[unsigned(BgAi::Cat::Value)]),
+                // AI_MAP_SLACK_BUDGET_20261106 (appended: older parsers keep working)
+                sWorld.getConfig(CONFIG_UINT32_MAP_IDLE_AI_SLACK_MAX),
+                sWorld.getConfig(CONFIG_UINT32_MAP_IDLE_AI_SLACK_MARGIN),
+                static_cast<unsigned long long>(d.slackBatches),
+                d.batches ? double(d.slackMsSum) / double(d.batches) : 0.0, d.slackMsMax,
+                d.batches ? double(d.effBudgetMsSum) / double(d.batches) : 0.0,
+                static_cast<unsigned long long>(d.slackExtraUsSum), m_aiSlackGrantMs,
+                static_cast<unsigned long long>(m_aiSlackOwnEwmaUs),
+                static_cast<unsigned long long>(m_aiSlackCritEwmaUs),
+                m_idleAIBudgetPercent,
+                static_cast<unsigned long long>(d.pctDown), static_cast<unsigned long long>(d.pctUp),
+                // AI_PASS_SPLIT_DIAG_20261107 (appended)
+                static_cast<unsigned long long>(d.fullPasses), static_cast<unsigned long long>(d.respPasses),
+                static_cast<unsigned long long>(d.fullScanUs), static_cast<unsigned long long>(d.fullSortUs),
+                static_cast<unsigned long long>(d.fullFgUs), static_cast<unsigned long long>(d.fullFgN),
+                static_cast<unsigned long long>(d.fullPassUs), static_cast<unsigned long long>(d.respScanUs),
+                static_cast<unsigned long long>(d.respFgUs), static_cast<unsigned long long>(d.respFgN),
+                static_cast<unsigned long long>(d.respPassUs),
+                d.fgHist[0], d.fgHist[1], d.fgHist[2], d.fgHist[3], d.fgMaxUs);
+            // PLAYERBOT_RUNTIME_V2_PHASE0_20261111: same reporting window as AI_SCHED_DIAG.
+            if (d.phase0.total.n[PlayerbotPhase0::Batches])
+            {
+                auto const report = [&](PlayerbotPhase0::Totals const& totals, char const* scope,
+                                        unsigned long long thread, unsigned long long overflow)
+                {
+                    char line[2048];
+                    int pos = std::snprintf(line, sizeof(line),
+                        "PLAYERBOT_RUNTIME_V2_PHASE0_20261111 map=%u inst=%u window_ms=%u window_end_ms=%u "
+                        "scope=%s thread=%llu worker_overflow_batches=%llu sample_every=256 pure_every=32",
+                        GetId(), GetInstanceId(), d.WindowMs(now), now, scope, thread, overflow);
+                    for (unsigned i = 0; i < PlayerbotPhase0::Count && pos > 0 && pos < int(sizeof(line)); ++i)
+                    {
+                        int const written = std::snprintf(line + pos, sizeof(line) - size_t(pos), " %s=%llu",
+                            PlayerbotPhase0::names[i], static_cast<unsigned long long>(totals.n[i]));
+                        if (written < 0)
+                            return;
+                        pos += written;
+                    }
+                    if (pos > 0 && pos < int(sizeof(line)))
+                        sLog.out(LOG_PERFORMANCE, "%s", line);
+                };
+                report(d.phase0.total, "map", 0, d.phase0.workerOverflowBatches);
+                for (auto const& worker : d.phase0.workers)
+                    if (worker.totals.n[PlayerbotPhase0::Batches])
+                        report(worker.totals, "worker", std::hash<std::thread::id>{}(worker.worker), 0);
+            }
+            // AI_BATCH_PROFILE_20261105 value-top: one aggregate line / map / minute.
+            if (bp.batches_profiled)
+            {
+                BgAi::NameSlot top[BgAi::kTopN];
+                unsigned const nt = bp.TopValues(top);
+                char line[1024];
+                int pos = std::snprintf(line, sizeof(line),
+                    "AI_BG_VALUE_TOP map=%u inst=%u window_ms=%u bg_profiled=%llu exec_wall_value_us=%llu n_value=%llu top=%u",
+                    GetId(), GetInstanceId(), d.WindowMs(now),
+                    static_cast<unsigned long long>(bp.batches_profiled),
+                    ns_to_us(bp.wall_ns[unsigned(BgAi::Cat::Value)]),
+                    static_cast<unsigned long long>(bp.n[unsigned(BgAi::Cat::Value)]),
+                    nt);
+                for (unsigned i = 0; i < nt && pos > 0 && pos < int(sizeof(line)) - 80; ++i)
+                {
+                    int w = std::snprintf(line + pos, sizeof(line) - size_t(pos),
+                        " |%u:%s us=%llu n=%llu",
+                        i + 1, top[i].name[0] ? top[i].name : "?",
+                        ns_to_us(top[i].wall_ns),
+                        static_cast<unsigned long long>(top[i].n));
+                    if (w < 0) break;
+                    pos += w;
+                }
+                sLog.out(LOG_PERFORMANCE, "%s", line);
+            }
+            for (unsigned i = 0; i < BgAi::kTargetScanVariants; ++i)
+            {
+                auto const& scan = bp.targetScans[i];
+                if (!scan.scans)
+                    continue;
+                sLog.out(LOG_PERFORMANCE,
+                    "AI_BG_TARGET_SCAN map=%u inst=%u window_ms=%u variant=%s scans=%llu "
+                    "calc_us=%llu scan_us=%llu validation_us=%llu raw_candidates=%llu "
+                    "first=%llu repeat=%llu repeat_match=%llu repeat_mismatch=%llu "
+                    "repeat_scan_us=%llu mismatch_scan_us=%llu outside_window=%llu overflow=%llu",
+                    GetId(), GetInstanceId(), d.WindowMs(now), BgAi::kTargetScanNames[i],
+                    static_cast<unsigned long long>(scan.scans), ns_to_us(scan.calc_ns),
+                    ns_to_us(scan.scan_ns), ns_to_us(scan.validation_ns),
+                    static_cast<unsigned long long>(scan.candidates),
+                    static_cast<unsigned long long>(scan.first), static_cast<unsigned long long>(scan.repeat),
+                    static_cast<unsigned long long>(scan.repeat_match),
+                    static_cast<unsigned long long>(scan.repeat_mismatch),
+                    ns_to_us(scan.repeat_ns), ns_to_us(scan.mismatch_ns),
+                    static_cast<unsigned long long>(scan.outside_window),
+                    static_cast<unsigned long long>(scan.overflow));
+            }
+        }
+        m_aiSchedDiag.Reset(now);
     }
 }
 
@@ -1542,6 +2650,7 @@ void Map::DoUpdate(uint32 maxDiff)
     if (m_archQueuedAt) TurtleDiagnostics::Record(TurtleDiagnostics::MapQueue, TurtleDiagnostics::Micros() - m_archQueuedAt);
     ExecutionWatch::ResetOnExit watchScope;
     ExecutionWatch::Set(ExecutionWatch::MapStart, GetId(), GetInstanceId());
+    m_aiSlackExtraUs = 0; // AI_MAP_SLACK_BUDGET_20261106: charged by this phase's idle batch only
     uint32 const now = WorldTimer::getMSTime();
     uint32 diff = WorldTimer::getMSTimeDiff(_lastMapUpdate, now);
     if (diff > maxDiff)
@@ -1558,6 +2667,16 @@ void Map::DoUpdate(uint32 maxDiff)
         PerfStats::g_slowestMapId = GetId();
         PerfStats::g_slowestMapUpdateTime = diff2;
     }
+}
+
+void Map::UpdateDynamicExtraSpawns(uint32 diff)
+{
+    bool const enabled = sWorld.getConfig(CONFIG_BOOL_DYNAMIC_EXTRA_SPAWN_ENABLE);
+    if (!enabled && !m_dynamicExtraSpawn)
+        return;
+    if (!m_dynamicExtraSpawn)
+        m_dynamicExtraSpawn.reset(new DynamicExtraSpawn());
+    m_dynamicExtraSpawn->Update(this, diff);
 }
 
 void Map::Update(uint32 t_diff)
@@ -1604,6 +2723,7 @@ void Map::Update(uint32 t_diff)
     UpdateSessionsMovementAndSpellsIfNeeded();
     ExecutionWatch::Set(ExecutionWatch::Cells, GetId(), GetInstanceId());
     UpdateCells(t_diff);
+    UpdateDynamicExtraSpawns(t_diff);
     uint32 activeCellsUpdateTime = WorldTimer::getMSTimeDiffToNow(updateMapTime) - playersUpdateTime - sessionsUpdateTime;
 
     UpdateSessionsMovementAndSpellsIfNeeded();
@@ -2117,6 +3237,40 @@ void Map::DoPlayerGridRelocation(Player *player, float x, float y, float z, floa
         ResetGridExpiry(*newGrid, 0.1f);
         newGrid->SetGridState(GRID_STATE_ACTIVE);
     }
+}
+
+
+// Relocate a moving grid GameObject (e.g. an ElevatorTransport) between cells.
+// The caller updates the object's world coordinates immediately afterwards.
+void Map::GameObjectCellRelocation(GameObject* object, float x, float y)
+{
+    if (!object || object->FindMap() != this || !object->IsInWorld())
+        return;
+
+    Cell const old_cell(MaNGOS::ComputeCellPair(
+        object->GetPositionX(), object->GetPositionY()));
+    Cell const new_cell(MaNGOS::ComputeCellPair(x, y));
+
+    if (old_cell == new_cell)
+        return;
+
+    if (old_cell.DiffGrid(new_cell))
+        EnsureGridLoadedAtEnter(new_cell);
+
+    NGridType* oldGrid = getNGrid(old_cell.GridX(), old_cell.GridY());
+    NGridType* newGrid = getNGrid(new_cell.GridX(), new_cell.GridY());
+
+    if (!oldGrid || !newGrid)
+    {
+        sLog.outError("Map::GameObjectCellRelocation: missing grid for GameObject GUID %u",
+                      object->GetGUIDLow());
+        return;
+    }
+
+    RemoveFromGrid(object, oldGrid, old_cell);
+    AddToGrid(object, newGrid, new_cell);
+    object->GetViewPoint().Event_GridChanged(
+        &(*newGrid)(new_cell.CellX(), new_cell.CellY()));
 }
 
 void Map::CreatureRelocation(Creature *creature, float x, float y, float z, float ang)
@@ -2636,6 +3790,21 @@ void Map::AddToActive(WorldObject* obj)
             }
         }
     }
+    // DEEPRUN_TRAM_FIX (F2): an active elevator/tram is stored in its spawn grid
+    // but drives away from it, so ActiveObjectsNearGrid() (current position)
+    // stops protecting that grid. Lock it like an active creature's spawn grid.
+    else if (obj->GetTypeId() == TYPEID_GAMEOBJECT)
+    {
+        if (ElevatorTransport const* elevator = dynamic_cast<ElevatorTransport const*>(obj))
+        {
+            GridPair p = MaNGOS::ComputeGridPair(elevator->GetFloatValue(GAMEOBJECT_POS_X), elevator->GetFloatValue(GAMEOBJECT_POS_Y));
+            if (getNGrid(p.x_coord, p.y_coord))
+                getNGrid(p.x_coord, p.y_coord)->incUnloadActiveLock();
+            else
+                sLog.outError("Active elevator (GUID: %u Entry: %u) added but spawn grid[%u,%u] not loaded.",
+                              elevator->GetGUIDLow(), elevator->GetEntry(), p.x_coord, p.y_coord);
+        }
+    }
 }
 
 void Map::RemoveFromActive(WorldObject* obj)
@@ -2669,6 +3838,16 @@ void Map::RemoveFromActive(WorldObject* obj)
                     sLog.outError("Active creature (GUID: %u Entry: %u) removed from grid[%u,%u] but spawn grid[%u,%u] not loaded.",
                         c->GetGUIDLow(), c->GetEntry(), p.x_coord, p.y_coord, p2.x_coord, p2.y_coord);
                 }
+            }
+        }
+        // DEEPRUN_TRAM_FIX (F2): release the spawn grid lock taken in AddToActive().
+        else if (obj->GetTypeId() == TYPEID_GAMEOBJECT)
+        {
+            if (ElevatorTransport const* elevator = dynamic_cast<ElevatorTransport const*>(obj))
+            {
+                GridPair p = MaNGOS::ComputeGridPair(elevator->GetFloatValue(GAMEOBJECT_POS_X), elevator->GetFloatValue(GAMEOBJECT_POS_Y));
+                if (getNGrid(p.x_coord, p.y_coord))
+                    getNGrid(p.x_coord, p.y_coord)->decUnloadActiveLock();
             }
         }
     }
@@ -3433,7 +4612,15 @@ Transport* Map::GetTransport(ObjectGuid guid)
     }
 
     GameObject* go = GetGameObject(guid);
-    return go ? go->ToTransport() : nullptr;
+    if (!go)
+        return nullptr;
+
+    if (Transport* transport = go->ToTransport())
+        return transport;
+
+    // Elevators/trams (type 11) are grid objects created as ElevatorTransport.
+    // ToTransport() is ship-only by design, so resolve them by their real type.
+    return dynamic_cast<ElevatorTransport*>(go);
 }
 
 /**
@@ -3851,7 +5038,7 @@ bool Map::GetLosHitPosition(float srcX, float srcY, float srcZ, float& destX, fl
         destZ = resultPos.z;
     }
 
-    return result0;
+    return result0 || result1;
 }
 
 bool Map::GetWalkHitPosition(Transport* transport, float srcX, float srcY, float srcZ, float& destX, float& destY, float& destZ, uint32 moveAllowedFlags, float zSearchDist, bool locatedOnSteepSlope) const

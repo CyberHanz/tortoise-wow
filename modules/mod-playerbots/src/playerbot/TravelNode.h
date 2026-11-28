@@ -1,8 +1,13 @@
 #pragma once
 
 #include <shared_mutex>
+#include <set>
 #include "WorldPosition.h"
+#include "Database/DBCStructure.h"
 #include "Maps/PathFinder.h"
+#include "RouteSafety.h" // TRAVEL_GRAPH_REPAIR_20261031
+#include <atomic>
+#include <unordered_set>
 
 //THEORY
 // 
@@ -60,7 +65,15 @@ namespace ai
 
         TravelNodePath(TravelNodePath* basePath) {
             complete = basePath->complete; path = basePath->path; extraCost = basePath->extraCost; calculated = basePath->calculated; distance = basePath->distance; maxLevelCreature = basePath->maxLevelCreature; swimDistance = basePath->swimDistance; pathType = basePath->pathType; pathObject = basePath->pathObject;
+            danger = basePath->danger; // TRAVEL_GRAPH_REPAIR_20261031
         };
+
+        // TRAVEL_GRAPH_REPAIR_20261031 (RouteSafety.h): link danger per team
+        // view. Written once at startup (TravelNodeMap::computeRouteSafety),
+        // read-only afterwards; a link created later has danger.known == false
+        // and is judged on the fly from its points.
+        route_safety::LinkDanger const& getDanger() const { return danger; }
+        void setDanger(route_safety::LinkDanger const& d) { danger = d; }
 
         //Getters
         bool getComplete() { return complete || pathType != TravelNodePathType::walk; }
@@ -130,6 +143,8 @@ namespace ai
         TravelNodePathType pathType = TravelNodePathType::walk;
         uint64 pathObject = 0;
 
+        route_safety::LinkDanger danger; // TRAVEL_GRAPH_REPAIR_20261031
+
         /*
         //Is the path a portal/teleport to the destination?
         bool portal = false;
@@ -187,6 +202,11 @@ namespace ai
         TravelNodePath* getPathTo(TravelNode* node) { return &paths[node]; }
         bool hasCompletePathTo(TravelNode* node) { return hasPathTo(node) && getPathTo(node)->getComplete(); }
         TravelNodePath* buildPath(TravelNode* endNode, Unit* bot, bool postProcess = false);
+        // TRAVEL_GRAPH_REPAIR_20261031 (G1): unit-less navmesh walk path (graph generation only).
+        static std::vector<WorldPosition> navGraphPath(WorldPosition const& startPos, WorldPosition const& endPos);
+        // TRAVEL_GRAPH_CONNECT_20261101 (G2d): buildPath's acceptance for THIS direction alone (no reversed
+        // fallback from the other direction), without side effects. Graph generation / repair only.
+        bool canWalkDirect(TravelNode* endNode);
 
         void setLinkTo(TravelNode* node, float distance = 0.1f) {
             if (this != node)
@@ -296,7 +316,18 @@ namespace ai
         void addPoint(WorldPosition point, PathNodeType type = PathNodeType::NODE_PATH, uint32 entry = 0) { fullPath.push_back(PathNodePoint{ point, type, entry }); }
         void addPath(std::vector<WorldPosition> path, PathNodeType type = PathNodeType::NODE_PATH, uint32 entry = 0) { for (auto& p : path) { fullPath.push_back(PathNodePoint{ p, type, entry }); }; }
         void addPath(std::vector<PathNodePoint> newPath) { fullPath.insert(fullPath.end(), newPath.begin(), newPath.end()); }
-        void clear() { fullPath.clear(); }
+        void clear() { fullPath.clear(); startSnap = false; partialWalk = false; nativeTravelOnly = false; surfaceLifted = false; }
+        bool RequiresNativeTravel() const { return nativeTravelOnly || partialWalk || startSnap; }
+        void MarkNativeTravel() { nativeTravelOnly = true; }
+        bool IsPartialWalk() const { return partialWalk; }
+        void MarkPartialWalk(uint64 target) { partialWalk = true; partialWalkTarget = target; }
+        bool IsPartialWalkFor(uint64 target) const { return partialWalk && partialWalkTarget == target; }
+        bool HasStartSnap() const { return startSnap; }
+        void MarkStartSnap() { startSnap = true; }
+        // GHOST_WATER_PATH_PROGRESS_20261120: MoveTo2 lifted every point of
+        // this path from under water onto the water surface.
+        bool IsSurfaceLifted() const { return surfaceLifted; }
+        void MarkSurfaceLifted() { surfaceLifted = true; }
 
         bool empty() { return fullPath.empty(); }
         bool cutTo(PathNodePoint point, bool including);
@@ -312,12 +343,18 @@ namespace ai
         bool shouldMoveToNextPoint(WorldPosition startPos, std::vector<PathNodePoint>::iterator beg, std::vector<PathNodePoint>::iterator ed, std::vector<PathNodePoint>::iterator p, float& moveDist, float maxDist);
         bool UpcommingSpecialMovement(WorldPosition startPos, float maxDist, bool onTransport);
 
-        void ClipPath(PlayerbotAI* ai, Unit* mover, bool ignoreEnemyTargets);
+        void ClipPath(PlayerbotAI* ai, Unit* mover, bool ignoreEnemyTargets, bool localPullSafety = true);
         std::ostringstream print();
     private:
-        std::vector<PathNodePoint>::iterator getNextPoint(WorldPosition startPos, float maxDist, bool onTransport);
+        // mover: GHOST_WATER_PATH_PROGRESS_20261120 surface swim rules (none without it).
+        std::vector<PathNodePoint>::iterator getNextPoint(WorldPosition startPos, float maxDist, bool onTransport, Unit const* mover = nullptr);
 
         std::vector<PathNodePoint> fullPath;
+        bool startSnap = false;
+        bool surfaceLifted = false;
+        bool partialWalk = false;
+        bool nativeTravelOnly = false;
+        uint64 partialWalkTarget = 0;
     };
 
     //An stored A* search that gives a complete route from one node to another.
@@ -374,6 +411,8 @@ namespace ai
 
         //Get all nodes
         std::vector<TravelNode*> getNodes() { return m_nodes; }
+        // MOVEMENT_LIFECYCLE_20261001: emptiness test without copying the node vector.
+        bool hasNodes() const { return !m_nodes.empty(); }
         std::vector<TravelNode*> getNodes(WorldPosition pos, float range = -1, uint32 transportEntry = 0);
 
         //Find nearest node.
@@ -386,12 +425,15 @@ namespace ai
 
         //Finds the best nodePath between two nodes
         TravelNodeRoute getRoute(TravelNode* start, TravelNode* goal, Unit* unit = nullptr);
+        TravelNodeRoute getRoute(TravelNode* start, TravelNode* goal, Unit* unit, route_safety::Context const& safety);
 
         //Find the best node between two positions
-        TravelNodeRoute getRoute(WorldPosition startPos, WorldPosition endPos, std::vector<WorldPosition>& startPath, std::vector<WorldPosition>& endPath, Unit* unit = nullptr);
+        TravelNodeRoute getRoute(WorldPosition startPos, WorldPosition endPos, std::vector<WorldPosition>& startPath, std::vector<WorldPosition>& endPath, Unit* unit = nullptr,
+            route_safety::Context const* safetyOverride = nullptr);
 
         //Find the full path between those locations
-        static TravelPath getFullPath(WorldPosition startPos, WorldPosition endPos, Unit* unit = nullptr);
+        static TravelPath getFullPath(WorldPosition startPos, WorldPosition endPos, Unit* unit = nullptr,
+            route_safety::Context const* safetyOverride = nullptr);
 
         //Manage/update nodes
         void manageNodes(Unit* bot, bool mapFull = false);
@@ -418,7 +460,13 @@ namespace ai
         //gameobject entry and becomes the link's pathObject; passing 0 leaves the hop
         //unresolvable and forces a whole-map gameobject scan at boarding time.
         void makeDockNode(TravelNode* node, WorldPosition pos, std::string dockName, uint32 transportEntry);
-        void generateTransportNodes();            //Create node at transport (boats/zepelins/elevators) and also create the path they move.
+        //Create node at transport (boats/zepelins/elevators) and also create the path they move.
+        //onlyEntries limits generation to these gameobject entries (nullptr = all).
+        void generateTransportNodes(std::set<uint32> const* onlyEntries = nullptr);
+        //Incremental: add nodes/docks/walk links for spawned boats/zeppelins (`transports`)
+        //that have no transport link in the loaded graph yet. Existing nodes and links
+        //are left untouched except for links to the newly added dock nodes.
+        uint32 generateMissingTransportNodes();
         void generateZoneMeanNodes();             //Create node at zone mean (the avg location of all objects and creatures of a certain area/zone)
         void generatePortalNodes();               //Create node at static portal (ie. dalaran->ironforge) and the desination of teleport spell (ie. teleport to ironforge)
         void addManualNodes();                    //Nodes manually placed to reach places that can not be pathed automatically.
@@ -435,7 +483,61 @@ namespace ai
         void removeUselessPathMap(uint32 mapId);  //Remove any path which can be replaced by multiple paths of combined equivalent or shorter length. (Single paths get a 10% length increase to make it prefer multiple paths with a slight detour) 
         void removeUselessPaths();                //Call above method for all maps async.
         void calculatePathCosts();                //Calculate distance, swim distance and expected max alliance, horde and mob level along the path.
-        void generateTaxiPaths();                 //Create paths and links from all flightmasters along their taxi routes.
+        //Create paths and links from all flightmasters along their taxi routes.
+        //GOBLIN_GOSSIP_TAXI_20261022: onlyPaths limits the pass to these TaxiPath ids (nullptr = all, unchanged).
+        void generateTaxiPaths(std::set<uint32> const* onlyPaths = nullptr);
+        //GOBLIN_GOSSIP_TAXI_20261022 (GossipTaxiRoutes.h): one node at each end of every
+        //gossip-started flight (Blackstone Island <-> Sparkwater Port) and the flight link
+        //between them. Runs at every start, not saved by itself; nodes that already exist
+        //(saved by a later save) are reused. Returns the number of links created.
+        uint32 generateGossipTaxiNodes();
+        //GOBLIN_GOSSIP_TAXI_20261022: is this one of the nodes above? Their only links are
+        //gossip flights that only organic TESTBOTs may use; getRoute does not offer them to
+        //anyone else as a start or end node. Filled once at startup, read-only afterwards.
+        bool isGossipTaxiNode(TravelNode* node) const { return m_gossipTaxiNodes.count(node) != 0; }
+        //TRAVEL_GRAPH_FALLBACK_M1_20261025 (TravelGraphFallback.h): nodes whose name ends in
+        //"(organic walk)" (generated walk graph, e.g. Blackstone Island). Same rule as the
+        //gossip nodes: no start or end node for anyone but an organic TESTBOT.
+        bool isOrganicOnlyNode(TravelNode* node) const { return m_organicOnlyNodes.count(node) != 0; }
+
+        // ---- TRAVEL_GRAPH_REPAIR_20261031 ------------------------------------
+        // G1: while true, TravelNode::buildPath(endNode, nullptr) builds the walk
+        // path with TravelNav::Build (TravelNavBuilder.h) instead of the unit-less
+        // core PathFinder, which always answers NOPATH. Set only around the
+        // startup graph generation / repair (generateAll), single writer.
+        bool isNavGraphBuild() const { return m_navGraphBuild.load(std::memory_order_relaxed); }
+        // A boat/zeppelin/tram/elevator stop node (hangs in the air or on the
+        // water); its dock carries the walk links. Same name rule as
+        // generateMissingTransportNodes, plus the elevator "entry" docks.
+        static bool isVesselNode(TravelNode* node);
+        // G2: startup repair pass, runtime only (nothing is saved unless
+        // AiPlayerbot.TravelGraphRepair.Persist = 1). Returns nodes/links added.
+        uint32 repairTravelGraph();
+        // G2d (TRAVEL_GRAPH_CONNECT_20261101, TravelGraphConnect.h): after the gossip taxi nodes, link the
+        // coverage nodes of repairTravelGraph that are not in the main network both ways further out, and
+        // drop the ones that still are not. Returns the nodes connected.
+        uint32 connectCoverageNodes();
+        // R1: danger of every link, computed once after generation and repair.
+        void computeRouteSafety();
+        // R1: danger of one link (stored, or computed now for a later link).
+        route_safety::LinkDanger linkDanger(TravelNode* from, TravelNode* to, TravelNodePath* path) const;
+        // R1-R4: who the rule applies to (bot thread).
+        static route_safety::Context recoveryRouteSafetyContext(Unit* unit);
+        static route_safety::Context travelRouteSafetyContext(Unit* unit);
+        static bool walkAllowed(std::vector<WorldPosition> const& points, route_safety::Context const& safety);
+        // R2: may this context use this link?
+        bool linkAllowed(TravelNode* from, TravelNode* to, TravelNodePath* path, route_safety::Context const& ctx) const;
+        // R3: nodes reachable over allowed links from the travel nodes near pos
+        // AND from which those start nodes are reachable again (no one-way
+        // destinations). Empty when no node is near (caller then does not filter).
+        std::unordered_set<TravelNode*> safeReachable(WorldPosition const& pos, route_safety::Context const& ctx,
+            TaxiMask const& knownTaxi, uint32 money) const;
+        bool hasReachableNodeNear(WorldPosition const& pos, float range, std::unordered_set<TravelNode*> const& reachable,
+            route_safety::Context const* connectorSafety = nullptr) const;
+        // R3: nearest indexed (non-vessel) node, read-only index built at startup.
+        TravelNode* nearestIndexedNode(WorldPosition const& pos, float range, float* dist = nullptr) const;
+        // R5: rate-limited summary of what the rule did.
+        static void noteRouteSafety(char const* what);
         void generatePaths(bool helpers = true);  //Call above methods.
 
         void generateAll();                       //Generate nodes, paths when needed. Map-offsets,transfers and node coverage is also calculated.
@@ -456,7 +558,18 @@ namespace ai
         std::shared_timed_mutex m_nMapMtx;
     private:
         std::vector<TravelNode*> m_nodes;
+        std::set<TravelNode*> m_gossipTaxiNodes; // GOBLIN_GOSSIP_TAXI_20261022
+        std::set<TravelNode*> m_organicOnlyNodes; // TRAVEL_GRAPH_FALLBACK_M1_20261025
         std::unordered_map<uint32, std::vector<TravelNode*>> m_map_nodes;
+
+        // TRAVEL_GRAPH_REPAIR_20261031
+        std::atomic<bool> m_navGraphBuild{ false };
+        route_safety::NodeIndex<TravelNode*> m_nodeIndex;   // non-vessel nodes, maps 0/1 and others
+        std::unordered_map<TravelNode*, std::vector<std::pair<TravelNode*, TravelNodePath*>>> m_reverseLinks; // R3, read-only after startup
+        bool m_routeSafetyReady = false;
+        // TRAVEL_GRAPH_CONNECT_20261101: handed from repairTravelGraph to connectCoverageNodes (startup only)
+        std::vector<TravelNode*> m_coverageRepair;
+        std::set<std::pair<TravelNode*, TravelNode*>> m_repairTried;
 
         std::vector<std::pair<uint32, WorldPosition>> mapOffsets;
 

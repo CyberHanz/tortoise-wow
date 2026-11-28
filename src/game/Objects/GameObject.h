@@ -687,6 +687,11 @@ class GameObject : public WorldObject
         void AddToWorld() override;
         void RemoveFromWorld() override;
 
+        // Allocates the right class for a `gameobject_template` entry: an
+        // ElevatorTransport for GAMEOBJECT_TYPE_TRANSPORT, a plain GameObject
+        // otherwise. The result is not created/loaded yet.
+        static GameObject* CreateGameObject(uint32 entry);
+
         bool Create(uint32 guidlow, uint32 name_id, Map *map, float x, float y, float z, float ang, float rotation0, float rotation1, float rotation2, float rotation3, uint32 animprogress, GOState go_state);
         void Update(uint32 update_diff, uint32 p_time) override;
         GameObjectInfo const* GetGOInfo() const { return m_goInfo; }
@@ -793,6 +798,12 @@ class GameObject : public WorldObject
         void Use(Unit* user);
 
         LootState getLootState() const { return m_lootState; }
+        time_t GetChestLootIdleSince() const { return m_chestLootIdleSince; }
+        bool IsChestOpenLootTakeable() const;
+        void ValidateChestLooters();
+        bool UsesConsumableLootLifecycle() const;
+        void TraceLootLock(char const* phase, Player const* caster = nullptr, uint32 spell = 0,
+            bool groupException = false, int takeable = -1, int groupHeld = -1) const;
         // cmangos uses PascalCase.
         LootState GetLootState() const { return m_lootState; }
         void SetLootState(LootState s);
@@ -910,10 +921,13 @@ class GameObject : public WorldObject
         time_t      m_respawnTime;                          // (secs) time of next respawn (or despawn if GO have owner()),
         uint32      m_respawnDelayTime;                     // (secs) if 0 then current GO state no dependent from timer
         LootState   m_lootState;
+        uint32 m_lastLootLockTrace = 0; // GO_LOOT_LOCK_DIAG_20261115, owning map only
+        uint8 m_lastLootLockClaims = 4; // bit 0 takeable, bit 1 group hold, 4 unavailable
         bool        m_spawnedByDefault;
 		bool		m_bTemporaryNonInteracted;
         time_t      m_cooldownTime;                         // used as internal reaction delay time store (not state change reaction).
                                                             // For traps/goober this: spell casting cooldown, for doors/buttons: reset time.
+        time_t      m_chestLootIdleSince;                   // GO_ACTIVATED chest with nobody looting; 0 while takeable loot or a group still holds it.
 
         typedef std::set<ObjectGuid> GuidsSet;
 

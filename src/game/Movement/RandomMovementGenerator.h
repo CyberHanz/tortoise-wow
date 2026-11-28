@@ -51,8 +51,12 @@ class RandomMovementGenerator : public MovementGeneratorMedium< Creature, Random
         {
             if (i_nextMoveTime.GetExpiry() < waitTimeDiff)
                 i_nextMoveTime.Reset(waitTimeDiff);
+            InvalidatePauseTime();
         }
+        // No timestamp: a reset/stop/new pause must not consume the preceding gap.
+        void InvalidatePauseTime() { i_pauseTimeChanged = true; }
     private:
+        bool i_pauseTimeChanged = true;
         ShortTimeTracker i_nextMoveTime;
         float i_positionX;
         float i_positionY;

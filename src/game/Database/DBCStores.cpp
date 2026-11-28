@@ -112,6 +112,9 @@ DBCStorage <TaxiPathEntry> sTaxiPathStore(TaxiPathEntryfmt);
 TaxiPathNodesByPath sTaxiPathNodesByPath;
 static DBCStorage <TaxiPathNodeEntry> sTaxiPathNodeStore(TaxiPathNodeEntryfmt);
 
+// Key frames of type-11 transports (elevators/trams); consumed by TransportMgr.
+DBCStorage <TransportAnimationEntry> sTransportAnimationStore(TransportAnimationfmt);
+
 DBCStorage <WMOAreaTableEntry>  sWMOAreaTableStore(WMOAreaTableEntryfmt);
 DBCStorage <WorldMapAreaEntry>  sWorldMapAreaStore(WorldMapAreaEntryfmt);
 //DBCStorage <WorldMapOverlayEntry> sWorldMapOverlayStore(WorldMapOverlayEntryfmt);
@@ -435,6 +438,19 @@ void LoadDBCStores(std::string const& dataPath)
         if (TaxiPathNodeEntry const* entry = sTaxiPathNodeStore.LookupEntry(i))
             sTaxiPathNodesByPath[entry->path].set(entry->index, entry);
 
+    //## TransportAnimation.dbc ## server-side position of elevators (GAMEOBJECT_TYPE_TRANSPORT)
+    // Deliberately kept out of badDbcFiles/DBCFilesCount: this file was never
+    // needed by this core before, so an older DataDir without it must still
+    // boot. Without it elevators simply stay static grid objects, as before.
+    {
+        StoreProblemList optionalDbcFiles;
+        // No strings in this file: do not let it touch the shared locale mask.
+        uint32 noLocales = 0;
+        LoadDBC(noLocales, optionalDbcFiles, sTransportAnimationStore, dbcPath, "TransportAnimation.dbc");
+        for (const auto& problem : optionalDbcFiles)
+            sLog.outError("Optional DBC not loaded, elevators will not move server-side: %s", problem.c_str());
+    }
+
     // Initialize global taxinodes mask
     // include existing nodes that have at least single not spell base (scripted) path
     {
@@ -615,6 +631,13 @@ bool IsPointInAreaTriggerZone(AreaTriggerEntry const* atEntry, uint32 mapid, flo
 {
     if (mapid != atEntry->mapid)
         return false;
+
+            // DEEPRUN_TRIGGER_ZONE_EXTRA_20261017: server-wide Deeprun Tram zone enlargement.
+            // Applies to real players and bots; other triggers are unchanged.
+            if (atEntry->id == 2166 || atEntry->id == 2171 ||
+                atEntry->id == 2173 || atEntry->id == 2175)
+                delta += 3.0f;
+
 
     if (atEntry->radius > 0)
     {

@@ -4,6 +4,7 @@
 #include "playerbot/strategy/values/ItemUsageValue.h"
 #include "GenericActions.h"
 #include "playerbot/RandomItemMgr.h"
+#include "playerbot/DisableProfessions.h" // DISABLE_PROFESSIONS_20261104
 
 namespace ai
 {
@@ -68,7 +69,7 @@ namespace ai
     {
     public:
         DisenchantRandomItemAction(PlayerbotAI* ai) : CastCustomSpellAction(ai, "disenchant random item")  {}
-        virtual bool isUseful() override { return ai->HasSkill(SKILL_ENCHANTING) && !bot->IsInCombat() && AI_VALUE2(uint32, "item count", "usage " + std::to_string((uint8)ItemUsage::ITEM_USAGE_DISENCHANT)) > 0; }
+        virtual bool isUseful() override { return !disable_professions::Active(ai) && ai->HasSkill(SKILL_ENCHANTING) && !bot->IsInCombat() && AI_VALUE2(uint32, "item count", "usage " + std::to_string((uint8)ItemUsage::ITEM_USAGE_DISENCHANT)) > 0; } // DISABLE_PROFESSIONS_20261104
         virtual bool Execute(Event& event) override;
     };
 
@@ -76,7 +77,7 @@ namespace ai
     {
     public:
         EnchantRandomItemAction(PlayerbotAI* ai) : CastRandomSpellAction(ai, "enchant random item") {}
-        virtual bool isUseful() override { return ai->HasSkill(SKILL_ENCHANTING); }
+        virtual bool isUseful() override { return !disable_professions::Active(ai) && ai->HasSkill(SKILL_ENCHANTING); } // DISABLE_PROFESSIONS_20261104
 
         virtual bool AcceptSpell(const SpellEntry* pSpellInfo) override
         {

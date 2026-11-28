@@ -57,6 +57,9 @@ public:
     static std::list<uint32> specialQuestIds;
     void InitSkills();
     void EnchantEquipment();
+    // Equips newItemId into an equipment slot. The previous item is removed only
+    // after the new item is in that slot. A failed equip leaves the slot unchanged.
+    static Item* ReplaceEquippedItem(Player* bot, uint8 slot, uint16 dest, uint32 newItemId);
     void EquipGear() { InitEquipment(false, false); InitGems(); }
     void EquipGearBest() { return InitEquipment(false, false, false); }
     void EquipGearPartialUpgrade() { return InitEquipment(false, false, true, true); }
@@ -94,7 +97,7 @@ private:
     bool SelectPremadeSpecNo();
     void InitQuests(std::list<uint32>& questMap);
     void InitTaxiNodes();
-    void ClearInventory();
+    void ClearInventory(bool includeEquipment);
     void ClearAllItems();
     void ResetQuests();
     void InitMounts();

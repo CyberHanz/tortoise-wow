@@ -4,6 +4,7 @@
 #include "playerbot/strategy/values/AttackersValue.h"
 #include "PullActions.h"
 #include "playerbot/strategy/values/PositionValue.h"
+#include "playerbot/strategy/values/DeadValues.h" // RESURRECTION_SICKNESS_WAIT_20261121
 
 using namespace ai;
 
@@ -51,6 +52,9 @@ Unit* PullNearestTargetAction::GetTarget(Event& event)
 
 bool PullRequestAction::Execute(Event& event)
 {
+    if (ResurrectionSicknessBlocksActivity(bot))
+        return false;
+
     PullStrategy* strategy = PullStrategy::Get(ai);
     if (!strategy)
     {

@@ -5,9 +5,19 @@
 
 #include "Engine.h"
 #include "playerbot/PlayerbotAIConfig.h"
+#include "GoLootLockDiag.h"
 #include "playerbot/PerformanceMonitor.h"
+#include "BgAiMeasure.h" // AI_BATCH_PROFILE_20261105
 #include "playerbot/BotActionLog.h"
 #include "playerbot/BotDiagnostics.h"
+#include "playerbot/QuestLevelingDiag.h"
+#include "playerbot/DeeprunRequestDiag.h" // DRT_REQ_DIAG_20261127 (TEMP)
+#include "playerbot/AiEngineCostDiag.h" // AI_ENGINE_COST_DIAG_20261108
+#include "playerbot/PartySearchDiag.h"
+#include "PlayerbotPhase0.h" // PLAYERBOT_RUNTIME_V2_PHASE0_20261111
+#include "playerbot/AiValueMemo.h" // AI_ENGINE_VALUE_MEMO_20261108
+#include "playerbot/AiEngineBookkeeping.h" // AI_ENGINE_BOOKKEEPING_20261108
+#include "playerbot/RandomPlayerbotMgr.h" // AI_ENGINE_COST_DIAG_20261108: population
 #include "playerbot/LootObjectStack.h"
 #include "playerbot/GuidPosition.h"
 
@@ -278,6 +288,8 @@ Engine::~Engine(void)
     Reset();
 
     strategies.clear();
+    strategyTypeMask.store(STRATEGY_TYPE_GENERIC, std::memory_order_relaxed);
+    InvalidateActionNodeLookups();
 }
 
 bool Engine::Reset()
@@ -352,11 +364,45 @@ void Engine::Init()
 	}
 }
 
+// AI_ENGINE_COST_DIAG_20261108 -------------------------------------------
+namespace
+{
+    void EngineCostDiagOut(char const* line)
+    {
+        Log::Instance().out(LOG_PERFORMANCE, "%s", line);
+    }
+
+    // Best relevance among the node's own handlers (no allocation; dynamic
+    // handlers from Trigger::getHandlers() are not inspected).
+    float NodeMaxHandlerRelevance(TriggerNode* node, bool& known)
+    {
+        return node->getMaxOwnHandlerRelevance(known);
+    }
+}
+
+uint8 Engine::DiagPopulation()
+{
+    if (diagPopulation < 0)
+    {
+        namespace ecd = ai::engine_cost_diag;
+        Player* const bot = ai->GetBot();
+        WorldSession* const session = bot ? bot->GetSession() : nullptr;
+        if (session && sPlayerbotAIConfig.IsOrganicCreateBotAccount(session->GetAccountId()))
+            diagPopulation = ecd::PopTestbot;
+        else if (bot && sRandomPlayerbotMgr.IsRandomBot(bot))
+            diagPopulation = ecd::PopRndbot;
+        else
+            diagPopulation = ecd::PopOther;
+    }
+    return uint8(diagPopulation);
+}
+
 bool Engine::DoNextAction(Unit* unit, int depth, bool minimal, bool isStunned)
 {
     Player* const bot = ai->GetBot();
     if (!bot || !bot->IsInWorld() || bot->IsBeingTeleported())
         return false;
+    PlayerbotPhase0::EngineScope phase0;
     uint64 const mapGeneration = bot->GetMapWorkGeneration();
     uint32 const transitionGeneration = ai->GetTransitionGeneration();
     LogAction("--- AI Tick ---");
@@ -364,6 +410,21 @@ bool Engine::DoNextAction(Unit* unit, int depth, bool minimal, bool isStunned)
         LogValues();
 
     bool actionExecuted = false;
+    travelPickCandidates.clear();
+    bool const drtWatched = drt_req_diag::Watched(bot); // DRT_REQ_DIAG_20261127 (TEMP)
+    // AI_ENGINE_COST_DIAG_20261108: measures this execution (no-op when off).
+    // AI_ENGINE_VALUE_MEMO_20261108: decision window of this execution; it
+    // closes at the first action execution (ListenAndExecute) or on return.
+    ai::value_memo::Window valueMemoWindow;
+    ai::engine_cost_diag::ExecScope engineCostDiag(
+        ai::engine_cost_diag::IsEnabled() ? DiagPopulation() : uint8(ai::engine_cost_diag::PopOther),
+        &EngineCostDiagOut, minimal);
+
+    // TRAVEL_STEP_DIAG_20261015: logging only, non-combat ticks of the focus
+    // bots only. Records the winner and what happened to "move to travel target".
+    static const std::string kMoveToTravelTarget = "move to travel target";
+    bool const travelDiag = state == BotState::BOT_STATE_NON_COMBAT && QuestLevelingDiag::IsFocusBot(bot->GetGUIDLow());
+    QuestLevelingDiag::TravelTickNote travelNote;
 
     // A strategy change issued from inside an action's Execute() must not drop
     // the queue while we are walking it; Reset() parks the re-init instead and
@@ -374,7 +435,9 @@ bool Engine::DoNextAction(Unit* unit, int depth, bool minimal, bool isStunned)
     time_t currentTime = time(0);
     aiObjectContext->Update();
     RefreshFailureContext();
+    phase0.Mark(PlayerbotPhase0::Triggers);
     ProcessTriggers(minimal);
+    phase0.Mark(PlayerbotPhase0::CandidateBefore);
     PushDefaultActions();
 
     std::vector<Action*> modifiedActions;
@@ -414,7 +477,10 @@ bool Engine::DoNextAction(Unit* unit, int depth, bool minimal, bool isStunned)
                 skipPrerequisites = basket->isSkipPrerequisites();
                 event = basket->getEvent();
                 if (minimal && (relevance < 100))
-                    continue;
+                {
+                    engineCostDiag.MinimalSpin(iterations, iterationsPerTick);
+                    break;
+                }
 
                 // NOTE: queue.Pop() deletes basket
                 actionNode = queue.Pop();
@@ -425,12 +491,16 @@ bool Engine::DoNextAction(Unit* unit, int depth, bool minimal, bool isStunned)
         if (popped)
         {
             Action* action = InitializeAction(actionNode);
+            bool const isMtt = travelDiag && actionNode->getName() == kMoveToTravelTarget; // TRAVEL_STEP_DIAG_20261015
 
-            std::string actionName = (action ? action->getName() : "unknown");
-            if (!event.getSource().empty())
-                actionName += " <" + event.getSource() + ">";
-            
-            auto pmo1 = sPerformanceMonitor.start(PERF_MON_ACTION, actionName, ai);
+            // AI_ENGINE_BOOKKEEPING_20261108: the monitor name is built only when the monitor is on.
+            auto pmo1 = sPerformanceMonitor.startLazy(PERF_MON_ACTION, [&]
+            {
+                std::string actionName = (action ? action->getName() : "unknown");
+                if (!event.getSource().empty())
+                    actionName += " <" + event.getSource() + ">";
+                return actionName;
+            }, ai);
 
             if(action)
                 action->setRelevance(relevance);
@@ -467,6 +537,7 @@ bool Engine::DoNextAction(Unit* unit, int depth, bool minimal, bool isStunned)
                 if (!isStunned || action->isUsefulWhenStunned())
                 {
                     auto pmo2 = sPerformanceMonitor.start(PERF_MON_ACTION, "isUseful", ai);
+                    BgAi::Scope bgActionUseful(BgAi::Cat::Action); // AI_BATCH_PROFILE_20261105
                     isUseful = action->isUseful();
                     pmo2.reset();
                 }
@@ -492,6 +563,8 @@ bool Engine::DoNextAction(Unit* unit, int depth, bool minimal, bool isStunned)
                     ActionBasket* peekAction = queue.Peek();
                     if (relevance < oldRelevance && peekAction && peekAction->getRelevance() > relevance) //Relevance changed. Try again.
                     {
+                        if (isMtt)
+                            travelNote.Mtt(relevance ? QuestLevelingDiag::MttOutcome::Requeued : QuestLevelingDiag::MttOutcome::MultiplierZero, relevance);
                         modifiedActions.push_back(action);
                         PushAgain(actionNode, relevance, event);
                         continue;
@@ -502,12 +575,15 @@ bool Engine::DoNextAction(Unit* unit, int depth, bool minimal, bool isStunned)
                         LogAction("A:%s - PREREQ", action->getName().c_str());
                         if (MultiplyAndPush(actionNode->getPrerequisites(), relevance + 0.02, false, event, "prereq"))
                         {
+                            if (isMtt)
+                                travelNote.Mtt(QuestLevelingDiag::MttOutcome::Prereq, relevance);
                             PushAgain(actionNode, relevance + 0.01, event);
                             continue;
                         }
                     }
 
                     auto pmo3 = sPerformanceMonitor.start(PERF_MON_ACTION, "isPossible", ai);
+                    BgAi::Scope bgActionPossible(BgAi::Cat::Action); // AI_BATCH_PROFILE_20261105
                     bool isPossible = action->isPossible();
                     pmo3.reset();
 
@@ -521,6 +597,10 @@ bool Engine::DoNextAction(Unit* unit, int depth, bool minimal, bool isStunned)
                             ClearFailures(action, event);
                         if (allowRetry && IsFailureBackedOff(action, event, ACTION_RESULT_FAILED))
                         {
+                            if (isMtt)
+                                travelNote.Mtt(QuestLevelingDiag::MttOutcome::Backoff, relevance);
+                            if (drtWatched && drt_req_diag::IsRequestKey(actionNode->getName())) // DRT_REQ_DIAG_20261127 (TEMP)
+                                drt_req_diag::NoteExec(bot, actionNode->getName(), "backoff");
                             suppressedFailedActions.fetch_add(1, std::memory_order_relaxed);
                             MultiplyAndPush(actionNode->getAlternatives(), relevance + 0.03, false, event, "alt");
                             delete actionNode;
@@ -528,7 +608,16 @@ bool Engine::DoNextAction(Unit* unit, int depth, bool minimal, bool isStunned)
                         }
 
                         auto pmo4 = sPerformanceMonitor.start(PERF_MON_ACTION, "Execute", ai);
-                        actionExecuted = ListenAndExecute(action, event);
+                        BgAi::Scope bgActionExec(BgAi::Cat::Action); // AI_BATCH_PROFILE_20261105
+                        phase0.Mark(PlayerbotPhase0::Commit);
+                        ai::engine_cost_diag::BeforeExecute(); // AI_ENGINE_COST_DIAG_20261108
+                        {
+                            // DRT_REQ_DIAG_20261127 (TEMP): names the action for a status change it causes.
+                            drt_req_diag::ByScope drtBy(drtWatched, actionNode->getName());
+                            actionExecuted = ListenAndExecute(action, event);
+                        }
+                        if (drtWatched) // DRT_REQ_DIAG_20261127 (TEMP)
+                            drt_req_diag::NoteExec(bot, actionNode->getName(), actionExecuted ? "ok" : "fail");
                         pmo4.reset();
 
 #ifdef PLAYERBOT_ELUNA
@@ -536,11 +625,25 @@ bool Engine::DoNextAction(Unit* unit, int depth, bool minimal, bool isStunned)
                         if (Eluna* e = ai->GetBot()->GetEluna())
                             e->OnActionExecute(ai, action->getName(), actionExecuted);
 #endif
+                        phase0.Mark(PlayerbotPhase0::CandidateAfter);
 
                         if (actionExecuted)
                         {
+                            engineCostDiag.Executed(relevance); // AI_ENGINE_COST_DIAG_20261108
+                            if (travelDiag)
+                            {
+                                travelNote.executed = true;
+                                travelNote.winner = action->getName();
+                                travelNote.winnerRelevance = relevance;
+                                if (isMtt)
+                                    travelNote.Mtt(QuestLevelingDiag::MttOutcome::ExecutedOk, relevance);
+                            }
                             ClearFailures(action, event);
                             LogAction("A:%s - OK", action->getName().c_str());
+                            if (!travelPickCandidates.empty() &&
+                                actionNode->getName().find("request") == 0 &&
+                                actionNode->getName().find("travel target") != std::string::npos)
+                                QuestLevelingDiag::LogTravelPick(bot, actionNode->getName(), relevance, travelPickCandidates);
                             MultiplyAndPush(actionNode->getContinuers(), 0, false, event, "cont");
                             lastRelevance = relevance;
                             delete actionNode;
@@ -549,6 +652,8 @@ bool Engine::DoNextAction(Unit* unit, int depth, bool minimal, bool isStunned)
                         else
                         {
                             LogAction("A:%s - FAILED", action->getName().c_str());
+                            if (isMtt)
+                                travelNote.Mtt(QuestLevelingDiag::MttOutcome::ExecutedFailed, relevance);
                             if (allowRetry && bot->IsInWorld() && !bot->IsBeingTeleported() &&
                                 bot->GetMapWorkGeneration() == mapGeneration &&
                                 ai->GetTransitionGeneration() == transitionGeneration && !ai->HasPendingTransition())
@@ -582,6 +687,10 @@ bool Engine::DoNextAction(Unit* unit, int depth, bool minimal, bool isStunned)
                             }
                         }
                         LogAction("A:%s - IMPOSSIBLE", action->getName().c_str());
+                        if (drtWatched && drt_req_diag::IsRequestKey(actionNode->getName())) // DRT_REQ_DIAG_20261127 (TEMP)
+                            drt_req_diag::NoteExec(bot, actionNode->getName(), "impossible");
+                        if (isMtt)
+                            travelNote.Mtt(relevance ? QuestLevelingDiag::MttOutcome::Impossible : QuestLevelingDiag::MttOutcome::MultiplierZero, relevance);
                         MultiplyAndPush(actionNode->getAlternatives(), relevance + 0.03, false, event, "alt");
                     }
                 }
@@ -612,12 +721,15 @@ bool Engine::DoNextAction(Unit* unit, int depth, bool minimal, bool isStunned)
                     lastRelevance = relevance;
                     ClearFailures(action, event);
                     LogAction("A:%s - USELESS", action->getName().c_str());
+                    if (isMtt)
+                        travelNote.Mtt(QuestLevelingDiag::MttOutcome::Useless, relevance);
                 }
             }
             delete actionNode;
         }
     }
     while (hasBasket && ++iterations <= iterationsPerTick);
+    phase0.Mark(PlayerbotPhase0::Tail);
 
     /*
     if (!basket)
@@ -638,6 +750,21 @@ bool Engine::DoNextAction(Unit* unit, int depth, bool minimal, bool isStunned)
         }
     } while (basket);*/
 
+    // TRAVEL_STEP_DIAG_20261015: a basket left in the queue lost to the winner.
+    if (travelDiag)
+    {
+        if (!travelNote.mttSeen)
+        {
+            float queuedRelevance = 0.f;
+            if (queue.Find(kMoveToTravelTarget, queuedRelevance))
+            {
+                travelNote.mtt = QuestLevelingDiag::MttOutcome::NotReached;
+                travelNote.mttRelevance = queuedRelevance;
+            }
+        }
+        QuestLevelingDiag::EndTravelTick(bot, travelNote);
+    }
+
     if (time(0) - currentTime > 1) {
         LogAction("too long execution");
     }
@@ -649,6 +776,9 @@ bool Engine::DoNextAction(Unit* unit, int depth, bool minimal, bool isStunned)
     if (bot->GetMapWorkGeneration() != mapGeneration || ai->GetTransitionGeneration() != transitionGeneration || ai->HasPendingTransition())
         reinitPending = true;
 
+    if (drtWatched && state == BotState::BOT_STATE_NON_COMBAT) // DRT_REQ_DIAG_20261127 (TEMP)
+        drt_req_diag::NoteTick(bot, minimal, isStunned, reinitPending, actionExecuted, travelPickCandidates);
+
     inDoNextAction = wasInDoNextAction;
     if (!inDoNextAction && reinitPending)
     {
@@ -659,24 +789,51 @@ bool Engine::DoNextAction(Unit* unit, int depth, bool minimal, bool isStunned)
     return actionExecuted;
 }
 
+void Engine::InvalidateActionNodeLookups()
+{
+    // AI_ACTIONNODE_CACHE_20261108: invalidate before lifecycle callbacks,
+    // including remove/re-add transitions whose final strategy token is equal.
+    ++strategyGeneration;
+    actionNodeLookups.clear();
+}
+
 ActionNode* Engine::CreateActionNode(const std::string& name)
 {
+    ai::engine_cost_diag::SampleTimer diagTimer; // AI_ENGINE_COST_DIAG_20261108
+    uint32 diagScanned = 0;
     ActionNode* actionNode = nullptr;
+    auto cached = actionNodeLookups.find(name);
+    if (cached != actionNodeLookups.end() && cached->second.generation == strategyGeneration)
+    {
+        if (cached->second.strategy)
+            actionNode = cached->second.strategy->GetAction(name);
+        bool const fallback = !actionNode;
+        if (!actionNode)
+            actionNode = new ActionNode(name);
+        ai::engine_cost_diag::OnNodeCreate(cached->second.strategy ? 1 : 0, fallback, diagTimer.Ns(), diagTimer.on);
+        return actionNode;
+    }
+    Strategy* selectedStrategy = nullptr;
     for (std::map<std::string, Strategy*>::iterator i = strategies.begin(); i != strategies.end(); i++)
     {
         Strategy* strategy = i->second;
+        ++diagScanned;
         actionNode = strategy->GetAction(name);
         if (actionNode)
         {
+            selectedStrategy = strategy;
             break;
         }
     }
 
+    bool const diagFallback = !actionNode;
     if (!actionNode)
     {
         actionNode = new ActionNode(name);
     }
 
+    actionNodeLookups[name] = {selectedStrategy, actionNode->getName(), strategyGeneration};
+    ai::engine_cost_diag::OnNodeCreate(diagScanned, diagFallback, diagTimer.Ns(), diagTimer.on);
     return actionNode;
 }
 
@@ -690,7 +847,19 @@ bool Engine::MultiplyAndPush(NextAction** actions, float forceRelevance, bool sk
             NextAction* nextAction = actions[j];
             if (nextAction)
             {
-                ActionNode* actionNode = CreateActionNode(nextAction->getName());
+                ai::engine_cost_diag::OnPush(); // AI_ENGINE_COST_DIAG_20261108
+                // AI_ACTIONNODE_CACHE_20261108: a merged request never uses
+                // the new node's dependencies. Preserve virtual InitializeAction
+                // (including reaction state) using an independent stack node.
+                auto lookup = actionNodeLookups.find(nextAction->getName());
+                float queuedRelevance = 0.0f;
+                bool const duplicate = lookup != actionNodeLookups.end() &&
+                    lookup->second.generation == strategyGeneration &&
+                    queue.Find(lookup->second.nodeName, queuedRelevance);
+                std::optional<ActionNode> duplicateNode;
+                if (duplicate)
+                    duplicateNode.emplace(lookup->second.nodeName);
+                ActionNode* actionNode = duplicate ? &*duplicateNode : CreateActionNode(nextAction->getName());
                 InitializeAction(actionNode);
 
                 bool shouldPush = false;
@@ -717,13 +886,24 @@ bool Engine::MultiplyAndPush(NextAction** actions, float forceRelevance, bool sk
 
                 if (shouldPush)
                 {
-                    LogAction("PUSH:%s - %f (%s)", actionNode->getName().c_str(), k, pushType);
-                    queue.Push(new ActionBasket(actionNode, k, skipPrerequisites, event));
+                    if (LogLineWanted("PUSH:")) // AI_ENGINE_BOOKKEEPING_20261108: no name copy for an unused line
+                        LogAction("PUSH:%s - %f (%s)", actionNode->getName().c_str(), k, pushType);
+                    if (ai->GetBot() && (QuestLevelingDiag::IsFocusBot(ai->GetBot()->GetGUIDLow()) ||
+                            drt_req_diag::Watched(ai->GetBot())) && // DRT_REQ_DIAG_20261127 (TEMP): collection only
+                        strcmp(pushType, "trigger") == 0 &&
+                        actionNode->getName().find("request") == 0 &&
+                        actionNode->getName().find("travel target") != std::string::npos)
+                        travelPickCandidates.emplace_back(actionNode->getName(), k);
+                    if (duplicate)
+                        queue.Merge(actionNode->getName(), k, event);
+                    else
+                        queue.Push(new ActionBasket(actionNode, k, skipPrerequisites, event));
                     pushed = true;
                 }
                 else
                 {
-                    delete actionNode;
+                    if (!duplicate)
+                        delete actionNode;
                 }
 
                 delete nextAction;
@@ -747,12 +927,14 @@ ActionResult Engine::ExecuteAction(const std::string& name, Event& event)
         if (action)
         {
             auto pmo2 = sPerformanceMonitor.start(PERF_MON_ACTION, "isUseful", ai);
+            BgAi::Scope bgActionUseful(BgAi::Cat::Action); // AI_BATCH_PROFILE_20261105
             bool isUseful = action->isUseful();
             pmo2.reset();
             
             if (isUseful)
             {
                 auto pmo3 = sPerformanceMonitor.start(PERF_MON_ACTION, "isPossible", ai);
+                BgAi::Scope bgActionPossible(BgAi::Cat::Action); // AI_BATCH_PROFILE_20261105
                 bool isPossible = action->isPossible();
                 pmo3.reset();
 
@@ -760,6 +942,7 @@ ActionResult Engine::ExecuteAction(const std::string& name, Event& event)
                 {
                     action->MakeVerbose(event.getOwner() != nullptr);
                     auto pmo4 = sPerformanceMonitor.start(PERF_MON_ACTION, "Execute", ai);
+                    BgAi::Scope bgActionExec(BgAi::Cat::Action); // AI_BATCH_PROFILE_20261105
                     bool executionResult = ListenAndExecute(action, event);
                     pmo4.reset();
 
@@ -829,7 +1012,11 @@ void Engine::addStrategy(const std::string& name)
 
         LogAction("S:+%s", strategy->getName().c_str());
         if (strategies.insert(std::make_pair(strategy->getName(), strategy)).second)
+        {
             strategiesHash ^= StrategyNameHash(strategy->getName());
+            strategyTypeMask.fetch_or(strategy->GetType(), std::memory_order_relaxed);
+            InvalidateActionNodeLookups();
+        }
         strategy->OnStrategyAdded(state);
     }
 
@@ -883,6 +1070,12 @@ bool Engine::removeStrategy(const std::string& name, bool init)
     Strategy* const removed = i->second;
     strategiesHash ^= StrategyNameHash(i->first);
     strategies.erase(i);
+    // Multiple strategies can contribute the same type bits.
+    int remainingTypes = STRATEGY_TYPE_GENERIC;
+    for (auto const& entry : strategies)
+        remainingTypes |= entry.second->GetType();
+    strategyTypeMask.store(remainingTypes, std::memory_order_relaxed);
+    InvalidateActionNodeLookups();
 
     if (removed)
         removed->OnStrategyRemoved(state);
@@ -899,6 +1092,8 @@ void Engine::removeAllStrategies()
 {
     strategies.clear();
     strategiesHash = 0;
+    strategyTypeMask.store(STRATEGY_TYPE_GENERIC, std::memory_order_relaxed);
+    InvalidateActionNodeLookups();
     Init();
 }
 
@@ -945,7 +1140,13 @@ void Engine::ProcessTriggers(bool minimal)
         {
             if (minimal && node->getFirstRelevance() < 100)
                 continue;
-            auto pmo = sPerformanceMonitor.start(PERF_MON_TRIGGER, trigger->getName(), ai);
+            auto pmo = sPerformanceMonitor.startLazy(PERF_MON_TRIGGER, [trigger] { return trigger->getName(); }, ai); // AI_ENGINE_BOOKKEEPING_20261108
+            BgAi::Scope bgTrigger(BgAi::Cat::Trigger); // AI_BATCH_PROFILE_20261105
+            // AI_ENGINE_COST_DIAG_20261108: check + handler push, classified
+            // after the execution against the relevance that ran.
+            bool diagKnown = false;
+            float const diagMaxRelevance = ai::engine_cost_diag::Current() ? NodeMaxHandlerRelevance(node, diagKnown) : 0.f;
+            ai::engine_cost_diag::TriggerCheck diagTrigger(diagMaxRelevance, diagKnown);
             Event event = trigger->Check();
 
 #ifdef PLAYERBOT_ELUNA
@@ -957,8 +1158,12 @@ void Engine::ProcessTriggers(bool minimal)
             if (!event)
                 continue;
 
+            diagTrigger.Fired(); // AI_ENGINE_COST_DIAG_20261108
+            if (event.getPacket().GetOpcode() == SMSG_LOOT_RESPONSE)
+                GoLootLockDiag::Packet("trigger_fired", ai->GetBot()->GetObjectGuid(), event.getPacket());
             MultiplyAndPush(node->getHandlers(), 0.0f, false, event, "trigger");
-            LogAction("T:%s", trigger->getName().c_str());
+            if (LogLineWanted("T:")) // AI_ENGINE_BOOKKEEPING_20261108: no name copy for an unused line
+                LogAction("T:%s", trigger->getName().c_str());
         }
     }
 
@@ -1013,13 +1218,18 @@ void Engine::PushAgain(ActionNode* actionNode, float relevance, const Event& eve
 
 bool Engine::ContainsStrategy(StrategyType type)
 {
-	for (std::map<std::string, Strategy*>::iterator i = strategies.begin(); i != strategies.end(); i++)
-	{
-		Strategy* strategy = i->second;
-		if (strategy->GetType() & type)
-			return true;
-	}
-	return false;
+    return FindPreferredStrategyType(type, STRATEGY_TYPE_GENERIC) != STRATEGY_TYPE_GENERIC;
+}
+
+StrategyType Engine::FindPreferredStrategyType(StrategyType preferred, StrategyType fallback)
+{
+    ai::party_search_diag::Timer timing(ai::party_search_diag::EngineContains);
+    int const types = strategyTypeMask.load(std::memory_order_relaxed);
+    if (types & preferred)
+        return preferred;
+    if (types & fallback)
+        return fallback;
+    return STRATEGY_TYPE_GENERIC;
 }
 
 Action* Engine::InitializeAction(ActionNode* actionNode)
@@ -1041,6 +1251,10 @@ Action* Engine::InitializeAction(ActionNode* actionNode)
 
 bool Engine::ListenAndExecute(Action* action, Event& event)
 {
+    auto* const phase0 = PlayerbotPhase0::current;
+    if (phase0)
+        phase0->Attempt();
+    ai::value_memo::OnExecute(); // AI_ENGINE_VALUE_MEMO_20261108: game state may change from here
     bool actionExecuted = false;
     Action* prevExecutedAction = lastExecutedAction;
     if (actionExecutionListeners.Before(action, event))
@@ -1053,6 +1267,9 @@ bool Engine::ListenAndExecute(Action* action, Event& event)
             lastExecutedAction = action;
         }
     }
+
+    if (sPlayerbotAIConfig.partyStallTrace)
+        ai::botdiag::PartyStallNoteAction(ai, action, actionExecuted);
 
     std::string lastActionName = prevExecutedAction ? prevExecutedAction->getName() : "";
     if (sPlayerbotAIConfig.CanLogAction(ai, action->getName(), true, lastActionName))
@@ -1108,26 +1325,69 @@ bool Engine::ListenAndExecute(Action* action, Event& event)
 
     actionExecuted = actionExecutionListeners.OverrideResult(action, actionExecuted, event);
     actionExecutionListeners.After(action, actionExecuted, event);
+    if (phase0 && actionExecuted)
+        phase0->Success();
     return actionExecuted;
+}
+
+// AI_ENGINE_BOOKKEEPING_20261108: decided from the format prefix, before any
+// formatting. "A:" lines always (GetLastAction -> LiveExporter's last "A:.. - OK",
+// the "action" command, the behavior trace). Every other line (PUSH, T, tick,
+// S, multiplier, ...) only when something reads it: EngineFullActionTrace
+// (restores the old full lastAction trace), test mode, or the detail server
+// log / per-bot action log for a bot that passes LogInGroupOnly.
+bool Engine::LogLineWanted(const char* format)
+{
+    if (format[0] == 'A' && format[1] == ':')
+        return true; // fast path, same answer as LineWanted
+    ai::engine_bookkeeping::LineContext c;
+    c.fullTrace = sPlayerbotAIConfig.engineFullActionTrace;
+    c.testMode = testMode;
+    c.logInGroupOnly = sPlayerbotAIConfig.logInGroupOnly;
+    Player* const bot = ai->GetBot();
+    c.inGroup = bot && bot->GetGroup();
+    c.actionLog = sPlayerbotAIConfig.enableActionLog;
+    c.detailLog = sLog.HasLogLevelOrHigher(LOG_LVL_DETAIL);
+    return ai::engine_bookkeeping::LineWanted(format, c);
 }
 
 void Engine::LogAction(const char* format, ...)
 {
+    ai::engine_cost_diag::SampleTimer diagTimer; // AI_ENGINE_COST_DIAG_20261108
+    if (!LogLineWanted(format)) // AI_ENGINE_BOOKKEEPING_20261108: nothing would read it
+    {
+        if (ai::engine_cost_diag::Current())
+            ai::engine_cost_diag::OnLog(false, diagTimer.Ns(), diagTimer.on);
+        return;
+    }
+    struct DiagLogEnd // records on every return path below
+    {
+        Engine* engine; ai::engine_cost_diag::SampleTimer const& timer; char const* buf;
+        ~DiagLogEnd() { if (ai::engine_cost_diag::Current()) ai::engine_cost_diag::OnLog(engine->LogLineNeeded(buf), timer.Ns(), timer.on); }
+    };
     char buf[1024];
 
     va_list ap;
     va_start(ap, format);
     vsprintf(buf, format, ap);
     va_end(ap);
+    DiagLogEnd diagLogEnd{ this, diagTimer, buf };
     if (sPlayerbotAIConfig.behaviorTrace && buf[0] == 'A' && buf[1] == ':' && !strstr(buf, "USELESS"))
         ai::botdiag::TraceBehavior(ai, "action", buf);
-    lastAction += "|";
-    lastAction += buf;
-    if (lastAction.size() > 512)
+    // AI_ENGINE_BOOKKEEPING_20261108: the full trace keeps every line with the
+    // old trim (now in place, identical result, no copies); the compact trace
+    // keeps the "A:" lines - the only ones GetLastAction's readers use.
+    if (sPlayerbotAIConfig.engineFullActionTrace)
     {
-        lastAction = lastAction.substr(512);
-        size_t pos = lastAction.find("|");
-        lastAction = (pos == std::string::npos ? "" : lastAction.substr(pos));
+        lastAction += "|";
+        lastAction += buf;
+        ai::engine_bookkeeping::TrimLastAction(lastAction);
+    }
+    else if (buf[0] == 'A' && buf[1] == ':')
+    {
+        lastAction += "|";
+        lastAction += buf;
+        ai::engine_bookkeeping::TrimCompact(lastAction);
     }
 
     if (testMode)
@@ -1158,6 +1418,23 @@ void Engine::LogAction(const char* format, ...)
         else if (strncmp(buf, "no actions", 10) == 0)  tag = "NO_ACTION";
         ai::botdiag::BotActionLog::Write(ai, tag, "%s", buf);
     }
+}
+
+// AI_ENGINE_COST_DIAG_20261108: would any consumer have used this line?
+// "A:" lines feed GetLastAction (LiveExporter, "action" command) and the
+// behavior trace; every other line only matters for test mode, the per-bot
+// action log or the detail server log (bots outside a group excluded when
+// LogInGroupOnly). Diagnostics only: LogAction itself is unchanged.
+bool Engine::LogLineNeeded(char const* buf)
+{
+    if (buf[0] == 'A' && buf[1] == ':')
+        return true;
+    if (testMode)
+        return true;
+    Player* const bot = ai->GetBot();
+    if (sPlayerbotAIConfig.logInGroupOnly && (!bot || !bot->GetGroup()))
+        return false;
+    return sPlayerbotAIConfig.enableActionLog || sLog.HasLogLevelOrHigher(LOG_LVL_DETAIL);
 }
 
 void Engine::ChangeStrategy(const std::string& names)

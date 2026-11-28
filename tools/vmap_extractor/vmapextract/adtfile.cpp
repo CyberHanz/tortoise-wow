@@ -20,6 +20,7 @@
 #include "adtfile.h"
 
 #include <algorithm>
+#include <vector>
 #include <cstdio>
 
 #ifdef _WIN32
@@ -168,11 +169,14 @@ bool ADTFile::init(uint32 map_num, uint32 tileX, uint32 tileY, StringSet& failed
                 while (p < buf + size)
                 {
                     string path(p);
-                    char* s = GetPlainName(p);
-                    fixnamen(s, strlen(s));
-                    fixname2(s, strlen(s));
+                    // WMO_NAME_COLLISION_FIX_20261105: same raw name as ExtractSingleWmo.
+                    std::string local = GetWmoLocalName(path);
+                    std::vector<char> s(local.begin(), local.end());
+                    s.push_back(0);
+                    fixnamen(&s[0], strlen(&s[0]));
+                    fixname2(&s[0], strlen(&s[0]));
                     p = p + strlen(p) + 1;
-                    WmoInstansName[q++] = s;
+                    WmoInstansName[q++] = &s[0];
                 }
                 delete[] buf;
             }

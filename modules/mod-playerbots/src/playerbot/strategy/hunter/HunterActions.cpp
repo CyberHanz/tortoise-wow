@@ -19,7 +19,16 @@ bool FeedPetAction::Execute(Event& event)
 {
     Pet* pet = bot->GetPet();
     if (pet && pet->getPetType() == HUNTER_PET && pet->GetHappinessState() != HAPPY)
-        pet->SetPower(POWER_HAPPINESS, HAPPINESS_LEVEL_SIZE * 2);
+    {
+        // TRAVEL_DEADLOCK_RECOVERY_20261024: fill happiness to the maximum.
+        // 2 * HAPPINESS_LEVEL_SIZE is exactly the HAPPY threshold, so the next
+        // happiness loss (Pet::LooseHappiness, every 7.5 s) made the pet
+        // unhappy again and "feed pet" (relevance 11) won every non-combat
+        // tick, starving travel (Malurith 2026-10-24, 15398 feed_pet wins).
+        uint32 const maxHappiness = pet->GetMaxPower(POWER_HAPPINESS);
+        uint32 const happiness = maxHappiness > uint32(HAPPINESS_LEVEL_SIZE * 2) ? maxHappiness : uint32(HAPPINESS_LEVEL_SIZE * 2);
+        pet->SetPower(POWER_HAPPINESS, happiness);
+    }
 
     return true;
 }

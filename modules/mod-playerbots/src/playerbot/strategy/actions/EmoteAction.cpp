@@ -5,15 +5,21 @@
 
 #include "playerbot/PlayerbotAIConfig.h"
 #include "playerbot/ServerFacade.h"
+
+#include <mutex>
+#include <utility>
+
 using namespace ai;
 
-std::map<std::string, uint32> EmoteActionBase::emotes;
-std::map<std::string, uint32> EmoteActionBase::textEmotes;
+static std::map<std::string, uint32> emotes;
+static std::map<std::string, uint32> textEmotes;
 char *strstri(const char *haystack, const char *needle);
 
 EmoteActionBase::EmoteActionBase(PlayerbotAI* ai, std::string name) : Action(ai, name)
 {
-    if (emotes.empty()) InitEmotes();
+    // EMOTE_INIT_RACE_FIX_20261115: Publish both tables before any action can read them.
+    static std::once_flag emotesInit;
+    std::call_once(emotesInit, &EmoteActionBase::InitEmotes);
 }
 
 EmoteAction::EmoteAction(PlayerbotAI* ai) : EmoteActionBase(ai, "emote"), Qualified()
@@ -630,7 +636,21 @@ bool EmoteActionBase::ReceiveEmote(Player* requester, Player* source, uint32 emo
             bot->Say(emoteText, (bot->GetTeam() == ALLIANCE ? LANG_COMMON : LANG_ORCISH));
 
         if (emoteYell.size())
-            bot->Yell(emoteYell, (bot->GetTeam() == ALLIANCE ? LANG_COMMON : LANG_ORCISH));
+        {
+            // NO_BOT_YELL_20261018: emote reaction counts as a reply; by
+            // default it is said instead of yelled. See BotYell.h.
+            switch (ai::bot_yell::Decide(sPlayerbotAIConfig.botYellMode, ai::bot_yell::Origin::REPLY))
+            {
+            case ai::bot_yell::Outcome::YELL:
+                bot->Yell(emoteYell, (bot->GetTeam() == ALLIANCE ? LANG_COMMON : LANG_ORCISH));
+                break;
+            case ai::bot_yell::Outcome::SAY:
+                bot->Say(emoteYell, (bot->GetTeam() == ALLIANCE ? LANG_COMMON : LANG_ORCISH));
+                break;
+            default:
+                break;
+            }
+        }
     }
 
     if (textEmote)
@@ -793,29 +813,32 @@ bool EmoteAction::Execute(Event& event)
         return ai->PlaySound(atoi(param.substr(5).c_str()));
     }
 
-    if (!param.empty() && textEmotes.find(param) != textEmotes.end())
+    auto const animation = std::as_const(emotes).find(param);
+    auto const text = std::as_const(textEmotes).find(param);
+    if (!param.empty() && text != textEmotes.cend())
     {
+        uint32 const textEmote = text->second;
         WorldPacket data(SMSG_TEXT_EMOTE);
-        data << textEmotes[param];
-        data << urand(0, GetNumberOfEmoteVariants((TextEmotes)textEmotes[param], bot->getRace(), bot->getGender()) - 1);
+        data << textEmote;
+        data << urand(0, GetNumberOfEmoteVariants((TextEmotes)textEmote, bot->getRace(), bot->getGender()) - 1);
         data << ((bot->GetSelectionGuid() && urand(0, 1)) ? bot->GetSelectionGuid() : ObjectGuid());
         bot->GetSession()->HandleTextEmoteOpcode(data);
 
-        if (emotes.find(param) != emotes.end())
-            bot->HandleEmoteCommand(emotes[param]);
+        if (animation != emotes.cend())
+            bot->HandleEmoteCommand(animation->second);
 
         return true;
     }
 
-    if (param.empty() || emotes.find(param) == emotes.end())
+    if (param.empty() || animation == emotes.cend())
     {
         int index = rand() % emotes.size();
-        for (std::map<std::string, uint32>::iterator i = emotes.begin(); i != emotes.end() && index; ++i, --index)
+        for (auto i = emotes.cbegin(); i != emotes.cend() && index; ++i, --index)
             emote = i->second;
     }
     else
     {
-        emote = emotes[param];
+        emote = animation->second;
     }
 
     if (param.find("text") == 0)

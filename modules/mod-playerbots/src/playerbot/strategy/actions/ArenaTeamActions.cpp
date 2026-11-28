@@ -42,9 +42,9 @@ bool ArenaTeamAcceptAction::Execute(Event& event)
 
     if (accept)
     {
+        // DISABLE_INVITE_THANKS_20261115: Accept arena team invites silently.
         WorldPacket data(CMSG_ARENA_TEAM_ACCEPT);
         bot->GetSession()->HandleArenaTeamAcceptOpcode(data);
-        bot->Say("Thanks for the invite!", LANG_UNIVERSAL);
         sLog.outDetail("Bot #%d <%s> accepts Arena Team invite", bot->GetGUIDLow(), bot->GetName());
         return true;
     }

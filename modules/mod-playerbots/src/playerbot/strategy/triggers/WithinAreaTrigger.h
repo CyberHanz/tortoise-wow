@@ -1,6 +1,8 @@
 #pragma once
+#include "Database/DBCStores.h"
 #include "playerbot/strategy/Trigger.h"
 #include "playerbot/strategy/values/LastMovementValue.h"
+#include "playerbot/DeeprunTransitionDiag.h" // TEMP DRT-DIAG
 
 namespace ai
 {
@@ -24,53 +26,22 @@ namespace ai
             if (!at)
                 return false;
 
-            return IsPointInAreaTriggerZone(atEntry, bot->GetMapId(), bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ(), 0.5f);
-        }
+            // Match the travel path's pending area-trigger handoff.
+            bool const inZone = ::IsPointInAreaTriggerZone(atEntry, bot->GetMapId(), bot->GetPositionX(), bot->GetPositionY(), bot->GetPositionZ(), 0.5f);
 
-    private:
-        bool IsPointInAreaTriggerZone(AreaTriggerEntry const* atEntry, uint32 mapid, float x, float y, float z, float delta)
-        {
-            if (mapid != atEntry->mapid)
-                return false;
-
-            if (atEntry->radius > 0)
+            // TEMP DRT-DIAG: observation only.
+            // Inactive while "last area trigger" is set: the bot is outside the
+            // 0.5 zone, so the trigger action is not started.
+            if (drtdiag::Active(bot) &&
+                drtdiag::Allow(bot, drtdiag::EV_TRIGGER_CHECK, drtdiag::STEADY_INTERVAL_MS, inZone ? 1 : 2))
             {
-                // if we have radius check it
-                float dist2 = (x - atEntry->x) * (x - atEntry->x) + (y - atEntry->y) * (y - atEntry->y) + (z - atEntry->z) * (z - atEntry->z);
-                if (dist2 > (atEntry->radius + delta) * (atEntry->radius + delta))
-                    return false;
-            }
-            else
-            {
-                // we have only extent
-
-                // rotate the players position instead of rotating the whole cube, that way we can make a simplified
-                // is-in-cube check and we have to calculate only one point instead of 4
-
-                // 2PI = 360, keep in mind that ingame orientation is counter-clockwise
-                double rotation = 2 * M_PI - atEntry->box_orientation;
-                double sinVal = sin(rotation);
-                double cosVal = cos(rotation);
-
-                float playerBoxDistX = x - atEntry->x;
-                float playerBoxDistY = y - atEntry->y;
-
-                float rotPlayerX = float(atEntry->x + playerBoxDistX * cosVal - playerBoxDistY * sinVal);
-                float rotPlayerY = float(atEntry->y + playerBoxDistY * cosVal + playerBoxDistX * sinVal);
-
-                // box edges are parallel to coordiante axis, so we can treat every dimension independently :D
-                float dz = z - atEntry->z;
-                float dx = rotPlayerX - atEntry->x;
-                float dy = rotPlayerY - atEntry->y;
-                if ((fabs(dx) > atEntry->box_x / 2 + delta) ||
-                        (fabs(dy) > atEntry->box_y / 2 + delta) ||
-                        (fabs(dz) > atEntry->box_z / 2 + delta))
-                {
-                    return false;
-                }
+                drtdiag::ZoneState const z = drtdiag::Zone(movement.lastAreaTrigger, bot);
+                drtdiag::Out(bot, "trigger_check", inZone ? "TRIGGER_ACTIVE" : "TRIGGER_NOT_REACHED",
+                    "trigger=%u active=%u in05=%u in50=%u dist=%.2f",
+                    movement.lastAreaTrigger, unsigned(inZone), unsigned(z.in05), unsigned(z.in50), z.dist);
             }
 
-            return true;
+            return inZone;
         }
     };
 }

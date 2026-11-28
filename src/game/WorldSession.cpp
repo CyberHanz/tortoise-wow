@@ -502,6 +502,8 @@ void WorldSession::ProcessPackets(PacketFilter& updater, bool botPackets, uint32
         auto packetAllowed = botPackets ? PacketAllowResult::Allowed : AllowPacket(packet->GetOpcode(), timeNow);
         if (packetAllowed == PacketAllowResult::Denied)
         {
+            if (opcodeTable[packet->GetOpcode()].packetProcessing == PACKET_PROCESS_MOVEMENT)
+                LogRealPlayerMovementDiag("reject", "session_antiflood_denied", packet); // TEMP REAL_PLAYER_MOVEMENT_DIAG_20261108
             delete packet;
             break;
         }
@@ -523,6 +525,8 @@ void WorldSession::ProcessPackets(PacketFilter& updater, bool botPackets, uint32
 
             if (handledByScript)
             {
+                if (opHandle.packetProcessing == PACKET_PROCESS_MOVEMENT)
+                    LogRealPlayerMovementDiag("reject", "server_script_receive_veto", packet); // TEMP REAL_PLAYER_MOVEMENT_DIAG_20261108
                 delete packet;
                 continue;
             }
@@ -552,6 +556,8 @@ void WorldSession::ProcessPackets(PacketFilter& updater, bool botPackets, uint32
                             script->OnPacketHandled(this, *packet);
                         });
                     }
+                    else if (opHandle.packetProcessing == PACKET_PROCESS_MOVEMENT)
+                        LogRealPlayerMovementDiag("reject", "player_not_in_world", packet); // TEMP REAL_PLAYER_MOVEMENT_DIAG_20261108
 
                     // lag can cause STATUS_LOGGEDIN opcodes to arrive after the player started a transfer
                     break;
@@ -640,6 +646,8 @@ void WorldSession::ProcessPackets(PacketFilter& updater, bool botPackets, uint32
         }
         catch (ByteBufferException &)
         {
+            if (opHandle.packetProcessing == PACKET_PROCESS_MOVEMENT)
+                LogRealPlayerMovementDiag("reject", "malformed_movement_packet", packet); // TEMP REAL_PLAYER_MOVEMENT_DIAG_20261108
             sLog.outError("WorldSession::Update ByteBufferException occured while parsing a packet (opcode:0x%x) from client %s, accountid=%i.",
                           packet->GetOpcode(), GetRemoteAddress().c_str(), GetAccountId());
             if (sLog.HasLogLevelOrHigher(LOG_LVL_DEBUG))

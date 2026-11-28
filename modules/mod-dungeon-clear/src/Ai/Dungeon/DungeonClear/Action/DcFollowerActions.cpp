@@ -8,6 +8,7 @@
 #include "BoundedBotThrottle.h"
 #include "ArchitectureDiagnostics.h"
 #include "Ai/Dungeon/DungeonClear/Util/DcLeaderSignal.h"
+#include "Ai/Dungeon/DungeonClear/Util/DcSameInstance.h"
 #include "Ai/Dungeon/DungeonClear/DcPullContext.h"
 
 #include <algorithm>
@@ -1120,7 +1121,7 @@ namespace
                 Player* m = ref->GetSource();
                 if (!m || m == bot || !m->IsAlive() || !m->IsInCombat())
                     continue;
-                if (m->GetMapId() != bot->GetMapId())
+                if (!DcSameInstance(bot, m))
                     continue;
                 if (leader && m->GetExactDist2d(leader) > reach)
                     continue;  // keep it the tank's fight, not a far straggler's
@@ -1680,7 +1681,7 @@ bool DungeonClearLeaderAssistAction::Execute(Event& /*event*/)
         Player* member = ref->GetSource();
         if (!member || member == bot || !member->IsAlive())
             continue;
-        if (member->GetMapId() != bot->GetMapId() || !member->IsInCombat())
+        if (!DcSameInstance(bot, member) || !member->IsInCombat())
             continue;
 
         float const md = bot->GetExactDist2d(member);
@@ -1812,7 +1813,7 @@ bool DungeonClearRezPartyAction::Execute(Event& /*event*/)
         return false;  // election guarantees a rez class; belt-and-braces
 
     Player* target = ObjectAccessor::FindPlayer(plan.target);
-    if (!target || !target->isDead() || target->GetMapId() != bot->GetMapId())
+    if (!target || !DcSameInstance(bot, target) || !target->isDead())
         return false;  // vanished between trigger and action — re-elect next tick
 
     // FINISH THE REZ WE ALREADY LANDED.

@@ -24,12 +24,22 @@
 #include "playerbot/RandomPlayerbotFactory.h"
 #include "playerbot/PlayerbotAIConfig.h"
 #include "playerbot/AiFactory.h"
+#include "playerbot/PlayerbotInteractionWake.h"
 #include "playerbot/strategy/actions/ChangeTalentsAction.h"
 #include "ahbot/AhBot.h"
 #include "BotDiagnostics.h"
 #include "playerbot/BotSlots.h"
 #include "DetailedWorkDiagnostics.h"
 #include "ExecutionWatch.h"
+#include "playerbot/LiveExporter.h"
+#include "playerbot/TravelMgr.h" // TRAVEL_LIFECYCLE_20261122
+
+// TEMP REAL_PLAYER_MOVEMENT_DIAG_20261108: exact PlayerbotAI presence for
+// the core's read-only probe; never creates or changes module slots.
+bool RealPlayerMovementDiagHasPlayerbotAI(Player const* player)
+{
+    return GetBotAI(player) != nullptr;
+}
 
 class PlayerbotWorldScript : public WorldScript
 {
@@ -43,6 +53,9 @@ class PlayerbotWorldScript : public WorldScript
         {
             if (!sPlayerbotAIConfig.enabled)
                 return;
+            // Adds missing TESTBOT accounts and characters up to
+            // TestbotCharacterCount. Startup never deletes characters,
+            // accounts, name reservations or testbot_wave rows.
             RandomPlayerbotFactory::CreateRandomBots();
             auctionbot.Init();
         }
@@ -63,6 +76,13 @@ class PlayerbotWorldScript : public WorldScript
             DetailedWork::Scope auctionWork(DetailedWork::Auctions);
             ExecutionWatch::Scope auctionWatch(ExecutionWatch::BotAuctions);
             auctionbot.Update();
+        }
+
+        // Stops and joins the live TESTBOT exporter's writer thread before the
+        // world is torn down. Safe when the exporter was never enabled.
+        void OnShutdown() override
+        {
+            ai::LiveExporter::Instance().Shutdown();
         }
 };
 
@@ -93,6 +113,27 @@ class PlayerbotServerScript : public ServerScript
             if (!ai)
                 return true;
 
+            // TEMP REAL_PLAYER_MOVEMENT_DIAG_20261108. Record only packets
+            // this existing hook will consume. No extra AI dispatch or send.
+            if (session->GetSocket() && player->GetName() == std::string("Karo"))
+            {
+                std::string const name = LookupOpcodeName(packet.GetOpcode());
+                if (name.find("MSG_MOVE_") == 0 || name.find("SMSG_MOVE_") == 0 ||
+                    name.find("SMSG_MONSTER_MOVE") == 0 || name == "SMSG_COMPRESSED_MOVES" ||
+                    name.find("SMSG_FORCE_") == 0 || name.find("SMSG_SPLINE_") == 0 ||
+                    name.find("TELEPORT") != std::string::npos ||
+                    name == "SMSG_CLIENT_CONTROL_UPDATE" || name == "SMSG_NEW_WORLD" ||
+                    name.find("SMSG_TRANSFER_") == 0)
+                {
+                    // This hook can run on a sender's thread. Do not inspect
+                    // Karo's mutable movement state or map-owned sampler here.
+                    sLog.outInfo("REAL_PLAYER_MOVEMENT_DIAG_20261108 event=outgoing_intercept "
+                        "reason=PlayerbotScripts_CanPacketSend_false player=%s player_guid=%s "
+                        "opcode=%s bytes=%u playerbot_ai=1 socket=1",
+                        player->GetName(), player->GetGuidStr().c_str(), name.c_str(), unsigned(packet.size()));
+                }
+            }
+
             ai->HandleBotOutgoingPacket(packet);
             return false;
         }
@@ -117,6 +158,18 @@ class PlayerbotPlayerScript : public PlayerScript
 {
     public:
         PlayerbotPlayerScript() : PlayerScript("PlayerbotPlayerScript") {}
+
+        void OnPlayerCompleteQuest(Player* player, Quest const* quest) override
+        {
+            // Native CompleteQuest already set COMPLETE. This runs on the
+            // player's owner; no queued packet/action or reward shortcut.
+            PlayerbotAI* ai = player ? GetBotAI(player) : nullptr;
+            if (!ai || !quest)
+                return;
+            TravelTarget* target = ai->GetAiObjectContext()->GetValue<TravelTarget*>("travel target")->Get();
+            if (target)
+                target->ReleaseCompletedObjective("native_complete", quest->GetQuestId());
+        }
 
         bool IsAIControlled(Player const* player) override
         {
@@ -258,7 +311,7 @@ class PlayerbotPlayerScript : public PlayerScript
             if (!ai)
                 return false;
 
-            if (const_cast<Player*>(player)->GetGroupInvite() || ai->HasPlayerDirectedWake())
+            if (PlayerbotInteractionWake::ShouldForceUpdate(const_cast<Player*>(player), ai))
                 return true;
 
             float const playerInterestRange = WorldPosition(const_cast<Player*>(player)).getVisibilityDistance() +
@@ -289,6 +342,10 @@ class PlayerbotPlayerScript : public PlayerScript
             if (!player || !sPlayerbotAIConfig.enabled)
                 return;
 
+            if (player->GetLootGuid().IsGameObject())
+                if (PlayerbotAI* ai = GetBotAI(player))
+                    ai->FinishConsumableLootResponse();
+
             if (PlayerbotMgr* mgr = GetBotMgr(player))
             {
                 SC_PHASE("Player::UpdatePlayerbotHooks/mgr.UpdateAI", player->GetName());
@@ -306,7 +363,7 @@ class PlayerbotPlayerScript : public PlayerScript
                 // Due work leaves the remaining delay for UpdateAI to consume.
                 if (ai->HasPendingTransition() || ai->GetAIInternalUpdateDelay() <= diff)
                     return true;
-                if (player->GetGroupInvite() || ai->HasPlayerDirectedWake())
+                if (PlayerbotInteractionWake::ShouldForceUpdate(player, ai))
                     return true;
                 ai->AdvanceMinimalUpdateDelay(diff);
                 return false;

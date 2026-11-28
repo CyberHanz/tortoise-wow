@@ -100,6 +100,9 @@ void WaypointMovementGenerator<Creature>::Finalize(Creature &creature)
 
 void WaypointMovementGenerator<Creature>::Interrupt(Creature &creature)
 {
+    // WAYPOINT_ZERO_DIST_20261025: a pending zero-distance arrival is stale once
+    // another generator takes over; Reset()/StartMove() re-evaluates it.
+    m_zeroDistArrivalPending = false;
     creature.ClearUnitState(UNIT_STAT_ROAMING | UNIT_STAT_ROAMING_MOVE);
     creature.SetWalk(!creature.HasUnitState(UNIT_STAT_RUNNING), false);
 }
@@ -214,14 +217,56 @@ void WaypointMovementGenerator<Creature>::StartMove(Creature &creature)
     creature.AddUnitState(UNIT_STAT_ROAMING_MOVE);
 
     WaypointNode const& nextNode = currPoint->second;
+
+    // WAYPOINT_ZERO_DIST_20261025: a node at the creature's own position (e.g.
+    // two consecutive identical waypoints, quest 1273 path 49830 points 11->12)
+    // produces a spline without displacement. MoveSplineInit::Launch rejects
+    // that and stops the unit, so the spline never finalizes, OnArrived() never
+    // fires and Update() keeps retrying every STOP_TIME_FOR_PLAYER. Such a node
+    // is reached as normal instead: Update() calls OnArrived() on the next tick
+    // (script_id, MovementInform, wait time, node advance), exactly once.
+    // A node with a facing (orientation + wait) still launches its facing
+    // spline, which MoveSplineInit accepts; that path is unchanged.
+    bool const wantFacing = nextNode.orientation != 100 && nextNode.delay != 0;
+    m_zeroDistArrivalPending = false;
+    if (!wantFacing && creature.movespline->Finalized())
+    {
+        float const dx = creature.GetPositionX() - nextNode.x;
+        float const dy = creature.GetPositionY() - nextNode.y;
+        float const dz = creature.GetPositionZ() - nextNode.z;
+        if (dx * dx + dy * dy + dz * dz <= WAYPOINT_ZERO_DIST_SQ)
+        {
+            m_zeroDistArrivalPending = true;
+            return;
+        }
+    }
+
     Movement::MoveSplineInit init(creature, "WaypointMovementGenerator<Creature>::StartMove");
     init.MoveTo(nextNode.x, nextNode.y, nextNode.z, (m_PathOrigin == PATH_FROM_SPECIAL) ? MOVE_STRAIGHT_PATH : MOVE_PATHFINDING);
 
-    if (nextNode.orientation != 100 && nextNode.delay != 0)
+    if (wantFacing) // WAYPOINT_ZERO_DIST_20261025: same condition as before, now named
         init.SetFacing(nextNode.orientation);
 
     creature.SetWalk(!creature.HasUnitState(UNIT_STAT_RUNNING) && !creature.IsLevitating(), false);
-    init.Launch();
+    // WAYPOINT_ZERO_DIST_20261025: Launch() returns 0 when it refused the spline.
+    // If the target duplicates the last reached node (pathfinding may have put
+    // the creature a little off the DB z, so the pre-check above missed it) and
+    // the refusal left no spline running, reach the node as above instead of
+    // falling into the 30 s retry. Any other refusal keeps the old behaviour.
+    if (init.Launch())
+        m_zeroDistChain = 0;
+    else if (!wantFacing && creature.movespline->Finalized())
+    {
+        WaypointPath::const_iterator lastPoint = i_path->find(m_lastReachedWaypoint);
+        if (lastPoint != i_path->end())
+        {
+            float const dx = lastPoint->second.x - nextNode.x;
+            float const dy = lastPoint->second.y - nextNode.y;
+            float const dz = lastPoint->second.z - nextNode.z;
+            if (dx * dx + dy * dy + dz * dz <= WAYPOINT_ZERO_DIST_SQ)
+                m_zeroDistArrivalPending = true;
+        }
+    }
 }
 
 bool WaypointMovementGenerator<Creature>::Update(Creature &creature, const uint32 &diff)
@@ -246,6 +291,31 @@ bool WaypointMovementGenerator<Creature>::Update(Creature &creature, const uint3
     }
     else
     {
+        // WAYPOINT_ZERO_DIST_20261025: node reached without a spline (see
+        // StartMove). Consumed once, before the IsStopped() retry branch, and
+        // at most one such arrival per Update() tick (no recursion/tight loop).
+        if (m_zeroDistArrivalPending)
+        {
+            // A full lap of zero-distance arrivals without any real move or
+            // wait time (degenerate repeating path): pause instead of firing
+            // the path's scripts every tick. Pending stays set; StartMove()
+            // re-evaluates it after the pause.
+            if (m_zeroDistChain >= i_path->size())
+            {
+                m_zeroDistChain = 0;
+                Stop(WAYPOINT_ZERO_DIST_LAP_PAUSE);
+                return true;
+            }
+
+            m_zeroDistArrivalPending = false;
+            ++m_zeroDistChain;
+            if (OnArrived(creature)) // Fire script events, same as a finalized spline
+                StartMove(creature);
+            else
+                m_zeroDistChain = 0; // wait time (or wander) at this node
+            return true;
+        }
+
         if (creature.IsStopped())
             Stop(STOP_TIME_FOR_PLAYER);
         else if (creature.movespline->Finalized())
@@ -291,6 +361,7 @@ bool WaypointMovementGenerator<Creature>::SetNextWaypoint(uint32 pointId)
     // If this function is called while PAUSED, it will move properly when unpaused.
     i_nextMoveTime.Reset(1);
     m_isArrivalDone = false;
+    m_zeroDistArrivalPending = false; // WAYPOINT_ZERO_DIST_20261025: new target, re-evaluated by StartMove
 
     // Set the point
     i_currentNode = pointId;

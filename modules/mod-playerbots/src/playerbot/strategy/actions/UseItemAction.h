@@ -39,6 +39,30 @@ namespace ai
         // Used when this action is executed as a reaction
         virtual bool ShouldReactionInterruptCast() const override { return true; }
 
+        // Existing item cast. A quest-item action uses this so spell checks,
+        // reagents and target rules stay the ones UseItem already applies.
+        bool UseCarriedItem(Player* requester, uint32 itemId, Unit* unit, GameObject* go)
+        {
+            if (go)
+                return UseItem(requester, itemId, go);
+            return UseItem(requester, itemId, unit);
+        }
+
+        // QUEST_ITEM_CAST_STOP_20261122: what the last UseItemInternal call
+        // ran into, so a caller can tell waiting (cooldown, cast running,
+        // moving) from a real failure. castResult = first SpellCastResult the
+        // core returned (-1 = no cast tried), castMs = cast time of the
+        // started spell, spellId = that spell.
+        struct ItemUseOutcome
+        {
+            bool itemCooldown = false;
+            int32 castResult = -1;
+            uint32 castMs = 0;
+            uint32 spellId = 0;
+        };
+        ItemUseOutcome const& LastItemUseOutcome() const { return lastItemUse; }
+        bool ItemOnCooldown(uint32 itemId) const { return HasItemCooldown(itemId); }
+
     protected:
         virtual bool Execute(Event& event) override;
         bool UseItem(Player* requester, uint32 itemId, Unit* target = nullptr);
@@ -51,6 +75,7 @@ namespace ai
         bool HasItemCooldown(uint32 itemId) const;
 
     private:
+        ItemUseOutcome lastItemUse;
         bool UseItemInternal(Player* requester, uint32 itemId, Unit* target, GameObject* gameObjectTarget, Item* itemTarget);
         bool UseQuestGiverItem(Player* requester, Item* item);
         bool OpenItem(Player* requester, Item* item);

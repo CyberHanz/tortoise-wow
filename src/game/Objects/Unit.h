@@ -578,7 +578,13 @@ class Unit : public WorldObject
     public:
         void AddUnitState(uint32 f) { m_stateFlags |= f; }
         bool HasUnitState(uint32 f) const { return m_stateFlags & f; }
-        void ClearUnitState(uint32 f) { m_stateFlags &= ~f; }
+        void ClearUnitState(uint32 f)
+        {
+            // A block may be removed before the next Unit::Update begins.
+            if (IsCreature() && (m_stateFlags & f & (UNIT_STAT_CAN_NOT_MOVE | UNIT_STAT_DISTRACTED)))
+                InvalidateMotionTime();
+            m_stateFlags &= ~f;
+        }
         uint32 GetUnitState() const { return m_stateFlags; }
         void SetInvincibilityHpThreshold(uint32 hp) { m_invincibilityHpThreshold = hp; }
         uint32 GetInvincibilityHpThreshold() const { return m_invincibilityHpThreshold; }
@@ -1612,10 +1618,22 @@ class Unit : public WorldObject
         float m_casterChaseDistance;
         float m_speed_rate[MAX_MOVE_TYPE];
         float m_jumpInitialSpeed = 0;
-        void UpdateSplineMovement(uint32 t_diff);
+        uint32 m_motionRealDiff = 0;
+        int32 m_splineArrivalIdleMs = -1;
+        // Direct MotionMaster callers retain their explicit diff outside this scope.
+        bool m_hasMotionRealDiff = false;
+        void BeginMotionUpdate(uint32 update_diff, uint32 logicalDiff);
+        void EndMotionUpdate();
+        void UpdateSplineMovement();
     protected:
         MotionMaster i_motionMaster;
     public:
+        uint32 GetMotionRealDiff() const { return m_motionRealDiff; }
+        int32 GetSplineArrivalIdleMs() const { return m_splineArrivalIdleMs; }
+        bool HasMotionRealDiff() const { return m_hasMotionRealDiff; }
+        void ClearSplineArrivalIdle() { m_splineArrivalIdleMs = -1; }
+        void InvalidateMotionTime();
+        void BuildSplineMovementUpdate(UpdateData* data) const;
         void SendMovementPacket(uint16 opcode, bool includingSelf = true);
         
         void SetRooted(bool apply);

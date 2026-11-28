@@ -89,6 +89,7 @@ Group::Group() : m_Id(0), m_leaderLastOnline(0), m_groupType(GROUPTYPE_NORMAL),
 
 Group::~Group()
 {
+    std::atomic_store(&m_routeRoster->current, std::shared_ptr<RouteRoster const>());
     if (m_bgGroup)
     {
         DEBUG_LOG("Group::~Group: battleground group being deleted.");
@@ -205,6 +206,16 @@ bool Group::LoadGroupFromDB(Field* fields)
     return true;
 }
 
+void Group::PublishRouteRoster()
+{
+    auto roster = std::make_shared<RouteRoster>();
+    roster->leader = m_leaderGuid;
+    roster->members.reserve(m_memberSlots.size());
+    for (auto const& slot : m_memberSlots)
+        roster->members.push_back(slot.guid);
+    std::atomic_store(&m_routeRoster->current, std::shared_ptr<RouteRoster const>(std::move(roster)));
+}
+
 bool Group::LoadMemberFromDB(uint32 guidLow, uint8 subgroup, bool assistant)
 {
     // skip nonexistent member
@@ -218,6 +229,7 @@ bool Group::LoadMemberFromDB(uint32 guidLow, uint8 subgroup, bool assistant)
     member.group     = subgroup;
     member.assistant = assistant;
     m_memberSlots.push_back(member);
+    PublishRouteRoster();
 
     SubGroupCounterIncrease(subgroup);
 
@@ -627,6 +639,7 @@ void Group::Disband(bool hideDestroy, ObjectGuid initiator)
     for (auto itr = RollId.begin(); itr != RollId.end(); itr = RollId.begin())
         CountTheRoll(itr);
     m_memberSlots.clear();
+    PublishRouteRoster();
 
     RemoveAllInvites();
 
@@ -1608,6 +1621,7 @@ bool Group::_addMember(ObjectGuid guid, const char* name, bool isAssistant, uint
     member.group     = group;
     member.assistant = isAssistant;
     m_memberSlots.push_back(member);
+    PublishRouteRoster();
 
     SubGroupCounterIncrease(group);
 
@@ -1678,9 +1692,11 @@ bool Group::_removeMember(ObjectGuid guid)
     {
         _updateLeaderFlag(true);
         _chooseLeader();
+        PublishRouteRoster();
         return true;
     }
 
+    PublishRouteRoster();
     return false;
 }
 
@@ -1786,6 +1802,7 @@ void Group::_setLeader(ObjectGuid guid)
 
     _updateLeaderFlag(true);
     m_leaderGuid = slot->guid;
+    PublishRouteRoster();
     m_leaderName = slot->name;
     m_leaderLastOnline = time(nullptr);
     _updateLeaderFlag();

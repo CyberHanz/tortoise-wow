@@ -261,13 +261,19 @@ bool Pet::LoadPetFromDB(Player* owner, uint32 petentry, uint32 petnumber, bool c
         m_loading = false;
         return false;
     }
-    if (owner->GetTransport() && GetTransport())
+
+    // map->Add registers the current cell. UpdatePassengerPosition relocates
+    // through that cell, so it runs only after the pet is in the grid.
+    auto updateTransportPosition = [&]()
     {
-        m_movementInfo.t_pos.x = owner->m_movementInfo.t_pos.x;
-        m_movementInfo.t_pos.y = owner->m_movementInfo.t_pos.y;
-        m_movementInfo.t_pos.z = owner->m_movementInfo.t_pos.z;
-        GetTransport()->UpdatePassengerPosition(this);
-    }
+        if (owner->GetTransport() && GetTransport())
+        {
+            m_movementInfo.t_pos.x = owner->m_movementInfo.t_pos.x;
+            m_movementInfo.t_pos.y = owner->m_movementInfo.t_pos.y;
+            m_movementInfo.t_pos.z = owner->m_movementInfo.t_pos.z;
+            GetTransport()->UpdatePassengerPosition(this);
+        }
+    };
 
     setPetType(pet_type);
     SetFactionTemplateId(owner->GetFactionTemplateId());
@@ -281,6 +287,7 @@ bool Pet::LoadPetFromDB(Player* owner, uint32 petentry, uint32 petnumber, bool c
         m_pTmpCache = nullptr;
         m_loading = false;
         map->Add((Creature*)this);
+        updateTransportPosition();
         return true;
     }
 
@@ -395,6 +402,7 @@ bool Pet::LoadPetFromDB(Player* owner, uint32 petentry, uint32 petnumber, bool c
 
     AIM_Initialize();
     map->Add((Creature*)this);
+    updateTransportPosition();
 
     // Spells should be loaded after pet is added to map, because in CheckCast is check on it
     _LoadSpells();

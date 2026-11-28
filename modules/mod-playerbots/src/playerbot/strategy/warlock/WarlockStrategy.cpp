@@ -67,9 +67,9 @@ void WarlockStrategy::InitNonCombatTriggers(std::list<TriggerNode*>& triggers)
 {
     ClassStrategy::InitNonCombatTriggers(triggers);
 
-    triggers.push_back(new TriggerNode(
-        "often",
-        NextAction::array(0, new NextAction("initialize pet", ACTION_NORMAL + 1), NULL)));
+    // WARLOCK_PET_AUTOCAST_FIX_20261120: no "often" -> "initialize pet" in
+    // vanilla. It could only teach free pet ranks (removed) and otherwise
+    // polled for nothing; autocast is handled on SMSG_PET_SPELLS.
 
     triggers.push_back(new TriggerNode(
         "no healthstone",
@@ -1425,9 +1425,11 @@ void WarlockManualPetStrategy::InitNonCombatTriggers(std::list<TriggerNode*>& tr
         triggerName,
         NextAction::array(0, new NextAction(actionName, ACTION_HIGH), NULL)));
 
+#ifndef MANGOSBOT_ZERO // WARLOCK_PET_AUTOCAST_FIX_20261120: see WarlockStrategy (vanilla)
     triggers.push_back(new TriggerNode(
         "often",
         NextAction::array(0, new NextAction("initialize pet", ACTION_NORMAL + 1), NULL)));
+#endif
 }
 
 void WarlockManualCurseStrategy::InitCombatTriggers(std::list<TriggerNode*>& triggers)

@@ -16,6 +16,12 @@ PerformanceMonitor::~PerformanceMonitor()
 {
 }
 
+// AI_ENGINE_BOOKKEEPING_20261108: the same switch both start() overloads test first.
+bool PerformanceMonitor::IsEnabled()
+{
+    return sPlayerbotAIConfig.perfMonEnabled;
+}
+
 std::unique_ptr<PerformanceMonitorOperation> PerformanceMonitor::start(PerformanceMetric metric, std::string_view name, PerformanceStack* stack, uint32 mapId, uint32 instanceId)
 {
     if (!sPlayerbotAIConfig.perfMonEnabled)

@@ -1,5 +1,7 @@
 #pragma once
 #include "playerbot/strategy/Value.h"
+#include "playerbot/DeathLoopGuard.h"
+#include "playerbot/TestbotLeveling.h" // TESTBOT_LEVELING_V1_20261031
 
 class Unit;
 
@@ -38,16 +40,6 @@ namespace ai
     public:
         PetIsDeadValue(PlayerbotAI* ai, std::string name = "pet dead") : BoolCalculatedValue(ai, name) {}
         virtual bool Calculate() override;
-        void Reset() override
-        {
-            petDbCached = false;
-            BoolCalculatedValue::Reset();
-        }
-    private:
-        // Cache only the DB fallback; live pet state keeps the native cadence.
-        bool petDbCached = false;
-        bool hasStoredPet = false;
-        uint32 lastPetDbCheckMs = 0;
     };
 
     class PetIsHappyValue : public BoolCalculatedValue
@@ -218,6 +210,43 @@ namespace ai
         virtual std::string Format() override
         {
             std::ostringstream out; out << (int)this->value;
+            return out.str();
+        }
+    };
+
+    // Death loop guard memory (DeathLoopGuard.h). Kept in memory for the
+    // bot's session, like "death count", but separate from it: XpGainAction
+    // does not touch it and an AI reset leaves it as it is (Reset() hands
+    // back the same object).
+    class DeathLoopValue : public ManualSetValue<DeathLoopState*>
+    {
+    public:
+        DeathLoopValue(PlayerbotAI* ai, std::string name = "death loop") : ManualSetValue<DeathLoopState*>(ai, new DeathLoopState(), name) {}
+        ~DeathLoopValue() override { delete value; }
+
+        virtual std::string Format() override
+        {
+            std::ostringstream out; out << "cluster " << this->value->GetClusterCount()
+                << (this->value->HasActiveZone(time(nullptr)) ? ", zone active" : "");
+            return out.str();
+        }
+    };
+
+    // TESTBOT_LEVELING_V1_20261031 (TestbotLeveling.h): watchdog, blacklist,
+    // deaths per hour and log limiter of an organic TESTBOT. Session memory
+    // like "death loop"; an AI reset hands back the same object.
+    class TestbotLevelingValue : public ManualSetValue<testbot_leveling::State*>
+    {
+    public:
+        TestbotLevelingValue(PlayerbotAI* ai, std::string name = "testbot leveling") :
+            ManualSetValue<testbot_leveling::State*>(ai, new testbot_leveling::State(), name) {}
+        ~TestbotLevelingValue() override { delete value; }
+
+        virtual std::string Format() override
+        {
+            std::time_t const now = time(nullptr);
+            std::ostringstream out; out << "deaths/h " << this->value->DeathsWithin(now, 3600)
+                << (this->value->IsCautious(now) ? ", cautious" : "");
             return out.str();
         }
     };

@@ -60,6 +60,8 @@ namespace Movement
             MoveSplineFlag  splineflags;
 
             int32           time_passed;
+            uint32          m_lastUpdateMs;
+            float           m_velocity;
             int32           point_Idx;
             int32           last_point_sent_Idx;
             int32           point_Idx_offset;
@@ -86,6 +88,9 @@ namespace Movement
             void _Interrupt() { splineflags.done = true;}
 
             void Initialize(const MoveSplineInitArgs&);
+            // -1 unless this call naturally completes a noncyclic spline;
+            // otherwise the scaled idle time after arrival, saturated to int32.
+            int32 UpdateFromTime(uint32 now, float timeRate);
             bool Initialized() const { return !spline.empty();}
 
             explicit MoveSpline();
@@ -109,6 +114,8 @@ namespace Movement
             Location ComputePosition() const;
 
             uint32 GetId() const { return m_Id;}
+            float GetVelocity() const { return m_velocity; }
+            MoveSplineFlag GetFlags() const { return splineflags; }
             bool Finalized() const { return splineflags.done; }
             bool isCyclic() const { return splineflags.cyclic;}
             bool IsUninterruptible() const { return m_uninterruptible; }

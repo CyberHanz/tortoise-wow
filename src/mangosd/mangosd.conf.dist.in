@@ -345,6 +345,55 @@ MapUpdate.ReduceVisDist.Tick = 190
 MapUpdate.IncreaseVisDist.Tick = 130
 MapUpdate.MinVisibilityDistance = 55
 
+# MapUpdate.ActiveCreatureSmallRadius.Enable
+#     Continents only. Active non-player creatures (spawn flag active, formation,
+#     large AOI, ...) normally mark the full GridActivationDistance around them
+#     for updates, like a player. When enabled, a creature that is alive, not in
+#     combat/casting, has no viewer/owner/controlled units/transport, no script
+#     reason or creature-linking trigger, and moves idle/random/waypoint without
+#     any waypoint node script_id, marks only a small radius instead. Its own
+#     activation (grid loading/crossing, unload protection, visibility modifier)
+#     is unchanged; game objects are never affected.
+#     Also eligible (TD20b): a plain EventAI creature whose events are all
+#     combat-only (no spawn or out-of-combat events), and a formation follower
+#     (patrol movement) while its formation leader is in world and alive.
+#     Default: 0 (disabled). TD20/TD20b diagnostics report eligibility/savings
+#     while off.
+MapUpdate.ActiveCreatureSmallRadius.Enable = 0
+
+# MapUpdate.ActiveCreatureSmallRadius.MinRadius
+#     Minimum small radius in yards (0..533). The effective radius is the
+#     largest of this value, MaxCreaturesAttackRadius * Rate.Creature.Aggro,
+#     CreatureFamilyAssistanceRadius, CreatureFamilyFleeAssistanceRadius and the
+#     creature template call_for_help_range/detection_range, and never exceeds
+#     the current GridActivationDistance.
+#     Default: 40
+MapUpdate.ActiveCreatureSmallRadius.MinRadius = 40
+
+# MapUpdate.ActiveCreatureSafeScriptSmallRadius.Enable
+#     Requires MapUpdate.ActiveCreatureSmallRadius.Enable = 1. Lets SPAWN_FLAG_ACTIVE
+#     creatures whose C++ script was audited as having no out-of-combat logic
+#     beyond the small radius pass the "scripted" test only: generic_spell_ai,
+#     npc_klinfran, npc_artorius, npc_solenor, npc_guard_didier,
+#     npc_caravan_mule, npc_chicken_cluck. Every other small-radius test (dead,
+#     combat/casting, controlled, motion, waypoint node scripts) and the radius
+#     are unchanged. Escort, world boss, zone script, linking triggers, Eluna AI
+#     and all other scripts keep the full area.
+#     Default: 0 (disabled). TD25 diagnostics report candidates/savings while off.
+MapUpdate.ActiveCreatureSafeScriptSmallRadius.Enable = 0
+
+# MapUpdate.ForceActiveGameObjectSelfOnly.Enable
+#     Continents only. Doors/flags (doorflag) and "large" game objects (largego)
+#     are active only through Visibility.ForceActiveObjects and normally mark the
+#     full GridActivationDistance around them for updates. When enabled, such a
+#     game object with no runtime logic that may act on neighbours (TD21 class
+#     SAFE: no GameObjectAI, no Eluna AI-update binding, no zone script, not a
+#     capture point, no owner/spell, no Eluna map events, no gameobject_scripts
+#     row, no event script, no linked GO) marks only its own cell. Its active
+#     state, visibility, grid loading and unload protection are unchanged.
+#     Default: 0 (disabled). TD22 diagnostics report eligibility/savings while off.
+MapUpdate.ForceActiveGameObjectSelfOnly.Enable = 0
+
 # MapUpdate.Empty.UpdateTime
 # Maps with no player for more than $UpdateTime (Milliseconds) will no longer be updated.
 
@@ -361,6 +410,24 @@ AdaptiveLoad.BackgroundBotMinUpdates = 16
 # Promote old due work without an unlimited catch-up burst. Not a latency SLA.
 AdaptiveLoad.BackgroundBotMaxDeferralMs = 15000
 AdaptiveLoad.BotRecoveryTicks = 20
+# AdaptiveLoad.FairIdleCursor
+#     Kept so older conf files still load. The idle-AI cursor always moves to
+#     the furthest bot the batch actually ran, including when pass 1 alone
+#     uses BotBudgetMs. The value is not read. Budget, minimum, batch size
+#     and activity gating are unchanged.
+AdaptiveLoad.FairIdleCursor = 0
+# AdaptiveLoad.SlackBudgetMaxMs
+#     Extra background-AI batch budget (ms) for a continent that finishes its
+#     map update before the slowest map of the same world tick. The grant is
+#     the measured idle time minus SlackBudgetMarginMs, never more than this
+#     value, never for the slowest map, and 0 while the average world diff is
+#     >= 250 ms. It only lengthens the existing AdaptiveLoad.BotBudgetMs batch
+#     on the map's own joined hand-off; no extra concurrent AI on a map.
+#     Default: 0 (off)
+# AdaptiveLoad.SlackBudgetMarginMs
+#     Room kept between a continent and the slowest map. Default: 10
+AdaptiveLoad.SlackBudgetMaxMs = 0
+AdaptiveLoad.SlackBudgetMarginMs = 10
 # Optional process-memory admission guard, MB. 0 disables each threshold.
 # Soft halves background login batches; hard pauses new background logins.
 # Recovery must be below hard; invalid/zero recovery uses soft or 90% of hard.
@@ -685,6 +752,21 @@ RareLootsLogFile = "rareloot.log"
 # Log file for level ups.
 
 LevelupLogFile = "levelup.log"
+
+# BotDiagLogFile. Temporary playerbot diagnostics ([TravelPick], [QuestTurnIn],
+# [Relocate], [TurnInResult], [FactoryLevel], [XpGate], TRANSPORT_*_DIAG).
+# Written to this file only, never to the console. Empty disables it.
+# Default when the key is missing: "botdiag.log".
+
+BotDiagLogFile = "botdiag.log"
+
+# GO_LOOT_LOCK_DIAG_20261115. Temporary file-only trace for all spawns of one GO entry.
+# Time starts at the first matching event. See doc/TURTLE_DIAGNOSTICS.md.
+GoLootLockDiag.Enable = 0
+GoLootLockDiag.Entry = 3290
+GoLootLockDiag.File = "go-loot-lock.log"
+GoLootLockDiag.Seconds = 600
+GoLootLockDiag.MaxLines = 500
 
 # Log file for trades.
 
@@ -2271,6 +2353,25 @@ DynamicRespawn.AffectRespawnTimeBelow = 900
 DynamicRespawn.AffectLevelBelow = 60
 DynamicRespawn.PlayersThreshold = 4
 DynamicRespawn.PlayersMaxLevelDiff = 5
+
+# DynamicExtraSpawn. Temporary copies of ordinary nearby mobs when a local
+# area is crowded by real players and PlayerBots. Does not change respawn
+# timers. Off by default. Log: 0 silent, 1 summary when something changes,
+# 2 also one line per spawn and retire.
+DynamicExtraSpawn.Enable = 0
+DynamicExtraSpawn.Log = 0
+DynamicExtraSpawn.ContinentOnly = 1
+DynamicExtraSpawn.CheckIntervalMs = 10000
+DynamicExtraSpawn.Range = 80
+DynamicExtraSpawn.SpawnRadius = 12
+DynamicExtraSpawn.PlayersThreshold = 4
+DynamicExtraSpawn.PlayersMaxLevelDiff = 5
+DynamicExtraSpawn.ExtraPerPlayer = 1
+DynamicExtraSpawn.MaxPerArea = 6
+DynamicExtraSpawn.MaxPerMap = 30
+DynamicExtraSpawn.MaxLevel = 60
+DynamicExtraSpawn.LifetimeMs = 180000
+DynamicExtraSpawn.MaxPerPass = 8
 
 Spells.CCDelay = 200
 

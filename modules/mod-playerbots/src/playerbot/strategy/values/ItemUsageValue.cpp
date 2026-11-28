@@ -1,6 +1,12 @@
 
 #include "playerbot/playerbot.h"
 #include "ItemUsageValue.h"
+
+#include <algorithm>
+#include <array>
+#include <mutex>
+#include <unordered_map>
+#include <unordered_set>
 #include "CraftValues.h"
 #include "MountValues.h"
 #include "BudgetValues.h"
@@ -8,6 +14,11 @@
 
 #include "playerbot/RandomItemMgr.h"
 #include "playerbot/ServerFacade.h"
+#include "playerbot/QuestChainGuards.h" // QUEST_ITEM_PROTECT_20261024
+#include "playerbot/QuestChainFix.h" // QUEST_CHAIN_FIX_20261102
+#include "playerbot/GearProgress.h" // GEAR_PROGRESS_W1_20261026
+#include "playerbot/strategy/ItemVisitors.h"
+#include "QuestValues.h" // QUEST_ITEM_USE_20261122
 
 using namespace ai;
 
@@ -72,6 +83,519 @@ uint32 ItemQualifier::GemId(Item* item, uint8 gemSlot)
 
     return enchantId;
 #endif
+}
+
+namespace
+{
+    // FUTURE_GEAR_20261022: one kept armor or weapon the bot can wear within
+    // this many levels, when it is a real upgrade for its class and spec.
+    uint32 const FUTURE_GEAR_LEVELS = 5;
+
+    struct FutureScore
+    {
+        bool present = false;
+        int64 stat = 0;
+        int32 phys = 0;
+        int32 quality = 0;
+        int32 itemLevel = 0;
+        uint32 guid = 0;
+    };
+
+    int32 FuturePhys(ItemPrototype const* proto)
+    {
+        if (!proto)
+            return 0;
+        if (proto->Class == ITEM_CLASS_WEAPON && proto->Delay)
+            return int32(100.0f * (proto->Damage[0].DamageMin + proto->Damage[0].DamageMax) / 2.0f / (proto->Delay / 1000.0f) + 0.5f);
+        return int32(proto->Armor) + int32(proto->Block);
+    }
+
+    FutureScore ScoreItem(Player* bot, ItemPrototype const* proto, uint32 guid)
+    {
+        FutureScore score;
+        score.present = true;
+        ItemQualifier qualifier(proto->ItemId);
+        score.stat = int64(sRandomItemMgr.ItemStatWeight(bot, qualifier));
+        score.phys = FuturePhys(proto);
+        score.quality = int32(proto->Quality);
+        score.itemLevel = int32(proto->ItemLevel);
+        score.guid = guid;
+        return score;
+    }
+
+    // Total order. A bag item beats an identical item that is only being
+    // looted (guid 0), so the result does not depend on which one is judged first.
+    bool ScoreBetter(FutureScore const& a, FutureScore const& b)
+    {
+        if (a.stat != b.stat)
+            return a.stat > b.stat;
+        if (a.phys != b.phys)
+            return a.phys > b.phys;
+        if (a.quality != b.quality)
+            return a.quality > b.quality;
+        if (a.itemLevel != b.itemLevel)
+            return a.itemLevel > b.itemLevel;
+        if (a.guid == 0)
+            return false;
+        if (b.guid == 0)
+            return true;
+        return a.guid < b.guid;
+    }
+
+    bool ImprovesOn(FutureScore const& candidate, FutureScore const& equipped)
+    {
+        if (!equipped.present)
+            return candidate.stat > 0 || candidate.phys > 0;
+        return ScoreBetter(candidate, equipped);
+    }
+
+    void FutureSlots(Player* bot, ItemPrototype const* proto, std::vector<uint8>& slots)
+    {
+        switch (proto->InventoryType)
+        {
+            case INVTYPE_HEAD: slots.push_back(EQUIPMENT_SLOT_HEAD); break;
+            case INVTYPE_NECK: slots.push_back(EQUIPMENT_SLOT_NECK); break;
+            case INVTYPE_SHOULDERS: slots.push_back(EQUIPMENT_SLOT_SHOULDERS); break;
+            case INVTYPE_CHEST:
+            case INVTYPE_ROBE: slots.push_back(EQUIPMENT_SLOT_CHEST); break;
+            case INVTYPE_WAIST: slots.push_back(EQUIPMENT_SLOT_WAIST); break;
+            case INVTYPE_LEGS: slots.push_back(EQUIPMENT_SLOT_LEGS); break;
+            case INVTYPE_FEET: slots.push_back(EQUIPMENT_SLOT_FEET); break;
+            case INVTYPE_WRISTS: slots.push_back(EQUIPMENT_SLOT_WRISTS); break;
+            case INVTYPE_HANDS: slots.push_back(EQUIPMENT_SLOT_HANDS); break;
+            case INVTYPE_FINGER:
+                slots.push_back(EQUIPMENT_SLOT_FINGER1);
+                slots.push_back(EQUIPMENT_SLOT_FINGER2);
+                break;
+            case INVTYPE_TRINKET:
+                slots.push_back(EQUIPMENT_SLOT_TRINKET1);
+                slots.push_back(EQUIPMENT_SLOT_TRINKET2);
+                break;
+            case INVTYPE_CLOAK: slots.push_back(EQUIPMENT_SLOT_BACK); break;
+            case INVTYPE_WEAPON:
+                slots.push_back(EQUIPMENT_SLOT_MAINHAND);
+                if (bot->CanDualWield())
+                    slots.push_back(EQUIPMENT_SLOT_OFFHAND);
+                break;
+            case INVTYPE_2HWEAPON:
+            case INVTYPE_WEAPONMAINHAND:
+                slots.push_back(EQUIPMENT_SLOT_MAINHAND);
+                break;
+            case INVTYPE_SHIELD:
+            case INVTYPE_WEAPONOFFHAND:
+            case INVTYPE_HOLDABLE:
+                slots.push_back(EQUIPMENT_SLOT_OFFHAND);
+                break;
+            case INVTYPE_RANGED:
+            case INVTYPE_THROWN:
+            case INVTYPE_RANGEDRIGHT:
+            case INVTYPE_RELIC:
+                slots.push_back(EQUIPMENT_SLOT_RANGED);
+                break;
+            default:
+                break;
+        }
+    }
+
+    bool IsFutureCandidate(Player* bot, ItemPrototype const* proto, FutureScore& score)
+    {
+        if (!bot || !proto)
+            return false;
+        if (proto->Class != ITEM_CLASS_ARMOR && proto->Class != ITEM_CLASS_WEAPON)
+            return false;
+
+        uint32 const level = bot->GetLevel();
+        if (proto->RequiredLevel <= level || proto->RequiredLevel > level + FUTURE_GEAR_LEVELS)
+            return false;
+
+        // Class, race and skill still apply. Only the level failure is deferred.
+        if (bot->CanUseItem(proto) != EQUIP_ERR_CANT_EQUIP_LEVEL_I)
+            return false;
+
+        std::vector<uint8> slots;
+        FutureSlots(bot, proto, slots);
+        if (slots.empty())
+            return false;
+
+        uint32 const specId = sRandomItemMgr.GetPlayerSpecId(bot);
+        bool const shield = proto->InventoryType == INVTYPE_SHIELD || proto->SubClass == ITEM_SUBCLASS_ARMOR_SHIELD;
+        if (proto->Class == ITEM_CLASS_ARMOR && !shield)
+        {
+            if (!sRandomItemMgr.CanEquipArmor(bot->getClass(), uint8(specId), proto->RequiredLevel, proto))
+                return false;
+            if (specId && !sRandomItemMgr.ShouldEquipArmorForSpec(bot->getClass(), uint8(specId), proto))
+                return false;
+        }
+        else
+        {
+            bool const talentsSpent = bot->CalculateTalentsPoints() > bot->GetFreeTalentPoints();
+            if (specId && proto->RequiredLevel >= 10 && talentsSpent &&
+                !sRandomItemMgr.ShouldEquipWeaponForSpec(bot->getClass(), uint8(specId), proto))
+                return false;
+        }
+
+        score = ScoreItem(bot, proto, 0);
+        return score.stat > 0 || score.phys > 0;
+    }
+
+    struct ScoredFutureItem
+    {
+        uint32 guid = 0;
+        uint32 itemId = 0;
+        std::string qualifier;
+        FutureScore score;
+        std::vector<uint8> slots;
+    };
+
+    struct FutureKeeper
+    {
+        uint8 slot = 0;
+        uint32 guid = 0;
+        uint32 itemId = 0;
+        std::string qualifier;
+        FutureScore score;
+    };
+
+    struct FutureCache
+    {
+        uint32 level = 0;
+        uint32 specId = 0;
+        uint32 talentPoints = 0;
+        uint32 freeTalents = 0;
+        uint32 epoch = 0;
+        bool ready = false;
+        bool building = false;
+        std::array<FutureScore, EQUIPMENT_SLOT_END> equipped{};
+        std::array<uint32, EQUIPMENT_SLOT_END> equippedGuid{};
+        std::vector<ScoredFutureItem> bagItems;
+        std::vector<FutureKeeper> keepers;
+    };
+
+    struct FutureSnapshot
+    {
+        std::vector<FutureKeeper> keepers;
+        std::array<FutureScore, EQUIPMENT_SLOT_END> equipped{};
+        std::unordered_set<uint32> candidateIds;
+    };
+
+    std::mutex g_futureGearMutex;
+    std::unordered_map<uint32, FutureCache> g_futureGear;
+    // Bumped when the bags or the level change. A cache hit compares this and does not walk the bags.
+    std::unordered_map<uint32, uint32> g_futureEpoch;
+
+    int PickFutureSlot(std::vector<uint8> const& slots, FutureScore const& score, std::array<bool, EQUIPMENT_SLOT_END> const& taken, std::array<FutureScore, EQUIPMENT_SLOT_END> const& equipped)
+    {
+        int best = -1;
+        for (uint8 slot : slots)
+        {
+            if (slot >= EQUIPMENT_SLOT_END || taken[slot])
+                continue;
+            if (!ImprovesOn(score, equipped[slot]))
+                continue;
+            if (best < 0 || (equipped[best].present && (!equipped[slot].present || ScoreBetter(equipped[best], equipped[slot]))))
+                best = int(slot);
+        }
+        return best;
+    }
+
+    FutureSnapshot SnapshotOf(FutureCache const& cache)
+    {
+        FutureSnapshot snapshot;
+        snapshot.keepers = cache.keepers;
+        snapshot.equipped = cache.equipped;
+        for (ScoredFutureItem const& item : cache.bagItems)
+            snapshot.candidateIds.insert(item.itemId);
+        return snapshot;
+    }
+
+    void AddKeeperKey(std::unordered_set<std::string>& keys, FutureKeeper const& keeper)
+    {
+        if (!keeper.qualifier.empty())
+            keys.insert(keeper.qualifier);
+        keys.insert(std::to_string(keeper.itemId));
+    }
+
+    bool KeepsItemId(FutureSnapshot const& snapshot, uint32 itemId)
+    {
+        for (FutureKeeper const& keeper : snapshot.keepers)
+            if (keeper.itemId == itemId)
+                return true;
+        return false;
+    }
+
+    bool WouldTakeFutureSlot(FutureSnapshot const& snapshot, Player* bot, ItemPrototype const* proto, FutureScore const& score)
+    {
+        std::vector<uint8> slots;
+        FutureSlots(bot, proto, slots);
+        std::array<bool, EQUIPMENT_SLOT_END> taken{};
+        for (FutureKeeper const& keeper : snapshot.keepers)
+        {
+            if (keeper.slot >= EQUIPMENT_SLOT_END)
+                continue;
+            if (!ScoreBetter(score, keeper.score))
+                taken[keeper.slot] = true;
+        }
+        return PickFutureSlot(slots, score, taken, snapshot.equipped) >= 0;
+    }
+
+    FutureSnapshot EnsureFutureGear(Player* bot, AiObjectContext* context, std::string const& currentQualifier)
+    {
+        uint32 const botGuid = bot->GetGUIDLow();
+        uint32 const level = bot->GetLevel();
+        uint32 const specId = sRandomItemMgr.GetPlayerSpecId(bot);
+        uint32 const talentPoints = bot->CalculateTalentsPoints();
+        uint32 const freeTalents = bot->GetFreeTalentPoints();
+
+        std::unique_lock<std::mutex> lock(g_futureGearMutex);
+        auto epochIt = g_futureEpoch.find(botGuid);
+        if (epochIt == g_futureEpoch.end())
+            epochIt = g_futureEpoch.emplace(botGuid, 0).first;
+        uint32 const epoch = epochIt->second;
+
+        FutureCache& cache = g_futureGear[botGuid];
+        if (cache.building)
+            return SnapshotOf(cache);
+
+        bool const sameState = cache.ready && cache.epoch == epoch && cache.level == level && cache.specId == specId &&
+            cache.talentPoints == talentPoints && cache.freeTalents == freeTalents;
+        if (sameState)
+            return SnapshotOf(cache);
+
+        // Level, spec and talents change the scores. An inventory bump keeps the scores of guids that are still there.
+        bool const rescoreAll = cache.level != level || cache.specId != specId ||
+            cache.talentPoints != talentPoints || cache.freeTalents != freeTalents;
+        std::vector<ScoredFutureItem> previousItems = rescoreAll ? std::vector<ScoredFutureItem>() : cache.bagItems;
+        std::array<FutureScore, EQUIPMENT_SLOT_END> previousEquipped = cache.equipped;
+        std::array<uint32, EQUIPMENT_SLOT_END> previousEquippedGuid = cache.equippedGuid;
+        std::vector<FutureKeeper> previousKeepers = cache.keepers;
+        cache.building = true;
+        lock.unlock();
+
+        struct ClearBuilding
+        {
+            uint32 guid = 0;
+            bool dismiss = false;
+            ~ClearBuilding()
+            {
+                if (dismiss)
+                    return;
+                std::lock_guard<std::mutex> guard(g_futureGearMutex);
+                auto found = g_futureGear.find(guid);
+                if (found != g_futureGear.end())
+                    found->second.building = false;
+            }
+        } clearBuilding{ botGuid };
+
+        std::unordered_map<uint32, ScoredFutureItem> previousByGuid;
+        for (ScoredFutureItem const& item : previousItems)
+            previousByGuid[item.guid] = item;
+
+        std::vector<ScoredFutureItem> bagItems;
+        auto consider = [&](Item* item)
+        {
+            if (!item || !item->GetProto())
+                return;
+            uint32 const itemGuid = item->GetGUIDLow();
+            uint32 const itemId = item->GetProto()->ItemId;
+            auto previous = previousByGuid.find(itemGuid);
+            if (previous != previousByGuid.end() && previous->second.itemId == itemId)
+            {
+                bagItems.push_back(previous->second);
+                return;
+            }
+
+            FutureScore score;
+            if (!IsFutureCandidate(bot, item->GetProto(), score))
+                return;
+            score.guid = itemGuid;
+
+            ScoredFutureItem scored;
+            scored.guid = itemGuid;
+            scored.itemId = itemId;
+            scored.qualifier = ItemQualifier(item).GetQualifier();
+            scored.score = score;
+            FutureSlots(bot, item->GetProto(), scored.slots);
+            bagItems.push_back(std::move(scored));
+        };
+
+        for (uint8 slot = INVENTORY_SLOT_ITEM_START; slot < INVENTORY_SLOT_ITEM_END; ++slot)
+            consider(bot->GetItemByPos(INVENTORY_SLOT_BAG_0, slot));
+
+        for (uint8 bagSlot = INVENTORY_SLOT_BAG_START; bagSlot < INVENTORY_SLOT_BAG_END; ++bagSlot)
+            if (Bag* bag = (Bag*)bot->GetItemByPos(INVENTORY_SLOT_BAG_0, bagSlot))
+                for (uint32 j = 0; j < bag->GetBagSize(); ++j)
+                    consider(bag->GetItemByPos(j));
+
+        std::array<FutureScore, EQUIPMENT_SLOT_END> equipped{};
+        std::array<uint32, EQUIPMENT_SLOT_END> equippedGuid{};
+        for (uint8 slot = EQUIPMENT_SLOT_START; slot < EQUIPMENT_SLOT_END; ++slot)
+        {
+            Item* item = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
+            if (!item || !item->GetProto())
+                continue;
+            uint32 const itemGuid = item->GetGUIDLow();
+            equippedGuid[slot] = itemGuid;
+            if (!rescoreAll && previousEquippedGuid[slot] == itemGuid && previousEquipped[slot].present)
+                equipped[slot] = previousEquipped[slot];
+            else
+                equipped[slot] = ScoreItem(bot, item->GetProto(), itemGuid);
+        }
+
+        std::vector<uint32> order(bagItems.size());
+        for (uint32 i = 0; i < order.size(); ++i)
+            order[i] = i;
+        std::sort(order.begin(), order.end(), [&](uint32 a, uint32 b) { return ScoreBetter(bagItems[a].score, bagItems[b].score); });
+
+        std::array<bool, EQUIPMENT_SLOT_END> taken{};
+        std::vector<FutureKeeper> keepers;
+        for (uint32 index : order)
+        {
+            ScoredFutureItem const& candidate = bagItems[index];
+            int const best = PickFutureSlot(candidate.slots, candidate.score, taken, equipped);
+            if (best < 0)
+                continue;
+            taken[best] = true;
+            FutureKeeper keeper;
+            keeper.slot = uint8(best);
+            keeper.guid = candidate.guid;
+            keeper.itemId = candidate.itemId;
+            keeper.qualifier = candidate.qualifier;
+            keeper.score = candidate.score;
+            keepers.push_back(std::move(keeper));
+        }
+
+        std::unordered_set<std::string> oldKeys;
+        std::unordered_set<std::string> newKeys;
+        for (FutureKeeper const& keeper : previousKeepers)
+            AddKeeperKey(oldKeys, keeper);
+        for (FutureKeeper const& keeper : keepers)
+            AddKeeperKey(newKeys, keeper);
+
+        std::vector<std::string> resetQualifiers;
+        for (std::string const& key : oldKeys)
+            if (!key.empty() && key != currentQualifier && newKeys.find(key) == newKeys.end())
+                resetQualifiers.push_back(key);
+        for (std::string const& key : newKeys)
+            if (!key.empty() && key != currentQualifier && oldKeys.find(key) == oldKeys.end())
+                resetQualifiers.push_back(key);
+
+        lock.lock();
+        auto epochNow = g_futureEpoch.find(botGuid);
+        if (epochNow == g_futureEpoch.end() || epochNow->second != epoch)
+        {
+            // Logout removed the entry, or an inventory change landed while this build ran.
+            auto live = g_futureGear.find(botGuid);
+            if (epochNow == g_futureEpoch.end())
+                g_futureGear.erase(botGuid);
+            else if (live != g_futureGear.end())
+            {
+                live->second.building = false;
+                live->second.ready = false;
+            }
+            clearBuilding.dismiss = true;
+            lock.unlock();
+            return FutureSnapshot();
+        }
+
+        FutureCache& stored = g_futureGear[botGuid];
+        stored.level = level;
+        stored.specId = specId;
+        stored.talentPoints = talentPoints;
+        stored.freeTalents = freeTalents;
+        stored.epoch = epoch;
+        stored.equipped = equipped;
+        stored.equippedGuid = equippedGuid;
+        stored.bagItems = std::move(bagItems);
+        stored.keepers = std::move(keepers);
+        stored.ready = true;
+        stored.building = false;
+        clearBuilding.dismiss = true;
+        FutureSnapshot snapshot = SnapshotOf(stored);
+        lock.unlock();
+
+        // Reset dirties the cached usage. It does not calculate, so this cannot recurse.
+        if (context)
+            for (std::string const& qualifier : resetQualifiers)
+                if (context->HasValue("item usage", qualifier))
+                    if (Value<ItemUsage>* value = context->GetValue<ItemUsage>("item usage", qualifier))
+                        value->Reset();
+
+        return snapshot;
+    }
+
+    ItemUsage FutureGearUsage(Player* bot, AiObjectContext* context, ItemPrototype const* proto, std::string const& currentQualifier)
+    {
+        FutureScore subject;
+        if (!IsFutureCandidate(bot, proto, subject))
+            return ItemUsage::ITEM_USAGE_NONE;
+
+        FutureSnapshot const snapshot = EnsureFutureGear(bot, context, currentQualifier);
+        if (KeepsItemId(snapshot, proto->ItemId))
+            return ItemUsage::ITEM_USAGE_FUTURE;
+
+        // Already in the bags and not selected. Another copy of a kept id is handled above.
+        if (snapshot.candidateIds.find(proto->ItemId) != snapshot.candidateIds.end())
+            return ItemUsage::ITEM_USAGE_NONE;
+
+        subject.guid = 0;
+        if (WouldTakeFutureSlot(snapshot, bot, proto, subject))
+            return ItemUsage::ITEM_USAGE_FUTURE;
+
+        return ItemUsage::ITEM_USAGE_NONE;
+    }
+}
+
+bool ItemUsageValue::IsFutureGearKeeper(PlayerbotAI* ai, Item* item)
+{
+    if (!ai || !item || !item->GetProto())
+        return false;
+    Player* bot = ai->GetBot();
+    if (!bot)
+        return false;
+
+    FutureSnapshot const snapshot = EnsureFutureGear(bot, ai->GetAiObjectContext(), "");
+    uint32 const guid = item->GetGUIDLow();
+    for (FutureKeeper const& keeper : snapshot.keepers)
+        if (keeper.guid == guid)
+            return true;
+    return false;
+}
+
+bool ItemUsageValue::FutureGearWantsAnother(PlayerbotAI* ai, uint32 itemId)
+{
+    if (!ai || !itemId)
+        return false;
+    Player* bot = ai->GetBot();
+    if (!bot)
+        return false;
+
+    ItemPrototype const* proto = sObjectMgr.GetItemPrototype(itemId);
+    FutureScore subject;
+    if (!IsFutureCandidate(bot, proto, subject))
+        return false;
+
+    FutureSnapshot const snapshot = EnsureFutureGear(bot, ai->GetAiObjectContext(), std::to_string(itemId));
+    subject.guid = 0;
+    return WouldTakeFutureSlot(snapshot, bot, proto, subject);
+}
+
+void ItemUsageValue::ClearFutureGearCache(uint32 botGuid)
+{
+    std::lock_guard<std::mutex> lock(g_futureGearMutex);
+    g_futureGear.erase(botGuid);
+    g_futureEpoch.erase(botGuid);
+}
+
+void ItemUsageValue::InvalidateFutureGearCache(uint32 botGuid)
+{
+    if (!botGuid)
+        return;
+
+    std::lock_guard<std::mutex> lock(g_futureGearMutex);
+    ++g_futureEpoch[botGuid];
+    auto found = g_futureGear.find(botGuid);
+    if (found != g_futureGear.end())
+        found->second.ready = false;
 }
 
 ItemUsage ItemUsageValue::Calculate()
@@ -306,6 +830,14 @@ ItemUsage ItemUsageValue::Calculate()
     if (equip != ItemUsage::ITEM_USAGE_NONE)
         return equip;
 
+    // FUTURE_GEAR_20261022: too high to wear, but worth keeping for a few levels.
+    // Quest items keep their own usage so turn-ins are unchanged.
+    // QUEST_ITEM_PROTECT_20261024: also for a COMPLETE quest that still has to be turned in;
+    // a FUTURE duplicate may be dropped by the loot trash pass.
+    if (!IsQuestItemReserved(bot, itemId))
+        if (ItemUsage future = FutureGearUsage(bot, context, proto, itemQualifier.GetQualifier()); future == ItemUsage::ITEM_USAGE_FUTURE)
+            return future;
+
 #ifdef MANGOSBOT_TWO
     if (proto->Class == ITEM_CLASS_GLYPH)
         if (!ai->HasCheat(BotCheatMask::glyph) && AI_VALUE2(bool, "glyph is upgrade", itemId))
@@ -316,8 +848,9 @@ ItemUsage ItemUsageValue::Calculate()
         return ItemUsage::ITEM_USAGE_KEEP;
 
     //DISENCHANT
+    // QUEST_ITEM_PROTECT_20261024: never disenchant an item a quest in the log still needs.
     if ((proto->Class == ITEM_CLASS_ARMOR || proto->Class == ITEM_CLASS_WEAPON) && proto->Bonding != BIND_WHEN_PICKED_UP &&
-        ai->HasSkill(SKILL_ENCHANTING) && proto->Quality >= ITEM_QUALITY_UNCOMMON)
+        ai->HasSkill(SKILL_ENCHANTING) && proto->Quality >= ITEM_QUALITY_UNCOMMON && !IsQuestItemReserved(bot, itemId))
     {
         if (proto->DisenchantID)
         {
@@ -345,12 +878,24 @@ ItemUsage ItemUsageValue::Calculate()
     {
         if (IsNeededForQuest(bot, itemId))
             return ItemUsage::ITEM_USAGE_QUEST;
-        else if (IsNeededForQuest(bot, itemId, true) && CurrentStacks(ai, proto) < 2) //Do not sell quest items unless selling a full stack will stil keep enough in inventory.
+        // QUEST_ITEM_PROTECT_20261024: enough collected, or the quest is already COMPLETE.
+        // The old check (IsNeededForQuest(.., true) && CurrentStacks < 2) only covered
+        // INCOMPLETE quests, so a finished quest's items fell through to VENDOR/NONE and were
+        // sold or destroyed before turn-in. KEEP is never sold, AH'd or destroyed.
+        else if (IsQuestItemReserved(bot, itemId))
             return ItemUsage::ITEM_USAGE_KEEP;
     }
 
     // AMMO
-if ((proto->Class == ITEM_CLASS_PROJECTILE || 
+    // GEAR_PROGRESS_W1_20261026 B1: organic TESTBOTs judge a thrown weapon only as a
+    // ranged-slot weapon (QueryItemUsageForEquip above compares it with the worn
+    // one). The branch below compares thrown weapons with PLAYER_AMMO_ID, which is
+    // always 0 for thrown, so each one came back EQUIP and was bought, equipped and
+    // sold again. Arrows and bullets, and every other bot, keep the branch.
+    bool const organicThrownIsWeapon = gear_progress::ThrownIsWeaponNotAmmo(IsOrganicGearBot(bot),
+        proto->Class, proto->SubClass, ITEM_CLASS_WEAPON, ITEM_SUBCLASS_WEAPON_THROWN);
+if (!organicThrownIsWeapon &&
+    (proto->Class == ITEM_CLASS_PROJECTILE || 
      (proto->Class == ITEM_CLASS_WEAPON && proto->SubClass == ITEM_SUBCLASS_WEAPON_THROWN)) &&
     bot->CanUseItem(proto) == EQUIP_ERR_OK)
 {
@@ -530,33 +1075,238 @@ if ((proto->Class == ITEM_CLASS_PROJECTILE ||
     return ItemUsage::ITEM_USAGE_NONE;
 }
 
+// GEAR_PIPELINE_W1_20261124: one native-validated destination and hand-set
+// comparison for loot, rewards, vendors, auctions and actual bag instances.
+namespace
+{
+    bool IsHandSlot(uint8 slot)
+    {
+        return slot == EQUIPMENT_SLOT_MAINHAND || slot == EQUIPMENT_SLOT_OFFHAND;
+    }
+
+    bool BrokenGear(Item* item)
+    {
+        return item && item->GetUInt32Value(ITEM_FIELD_MAXDURABILITY) &&
+            !item->GetUInt32Value(ITEM_FIELD_DURABILITY);
+    }
+
+    gear_pipeline::Score GearScore(Player* bot, ItemQualifier qualifier, uint32 spec)
+    {
+        ItemPrototype const* proto = qualifier.GetProto();
+        return { sRandomItemMgr.ItemStatWeight(bot, qualifier, spec), proto->Quality, proto->ItemLevel };
+    }
+
+    gear_pipeline::Score WornScore(Player* bot, Item* item, uint32 spec)
+    {
+        return !item || BrokenGear(item) ? gear_pipeline::Score{} : GearScore(bot, ItemQualifier(item), spec);
+    }
+
+    bool BetterGearGain(GearEquipPlan const& a, GearEquipPlan const& b)
+    {
+        int64 const aw = int64(a.after.weight) - int64(a.before.weight);
+        int64 const bw = int64(b.after.weight) - int64(b.before.weight);
+        if (aw != bw) return aw > bw;
+        int64 const aq = int64(a.after.quality) - int64(a.before.quality);
+        int64 const bq = int64(b.after.quality) - int64(b.before.quality);
+        if (aq != bq) return aq > bq;
+        return int64(a.after.level) - a.before.level > int64(b.after.level) - b.before.level;
+    }
+}
+
+GearEquipPlan ItemUsageValue::GetEquipPlan(ItemQualifier& qualifier, Player* bot, Item* item,
+    std::list<Item*> const* handItems)
+{
+    GearEquipPlan best;
+    ItemPrototype const* proto = qualifier.GetProto();
+    PlayerbotAI* ai = GetBotAI(bot);
+    if (!proto || !ai || ai->IsRealPlayer() ||
+        (proto->Class != ITEM_CLASS_ARMOR && proto->Class != ITEM_CLASS_WEAPON) ||
+        proto->InventoryType == INVTYPE_NON_EQUIP || proto->InventoryType == INVTYPE_AMMO)
+        return best;
+    AiObjectContext* context = ai->GetAiObjectContext();
+    if (bot->CanUseItem(proto) != EQUIP_ERR_OK)
+        return best;
+
+    std::list<Item*> localHands;
+    bool handsLoaded = false;
+    bool const handType = proto->InventoryType == INVTYPE_WEAPON || proto->InventoryType == INVTYPE_2HWEAPON ||
+        proto->InventoryType == INVTYPE_WEAPONMAINHAND || proto->InventoryType == INVTYPE_WEAPONOFFHAND ||
+        proto->InventoryType == INVTYPE_SHIELD || proto->InventoryType == INVTYPE_HOLDABLE;
+    // Match the physical qualifier, not the first item sharing its template.
+    // A hand acquisition reuses this same lookup as its partner snapshot.
+    if (!item)
+    {
+        std::string const lookup = handType ? "inventory" : ChatHelper::formatItem(qualifier);
+        std::list<Item*> const ownedItems = AI_VALUE2(std::list<Item*>, "inventory items", lookup);
+        if (handType && !handItems)
+        {
+            localHands = ownedItems;
+            handItems = &localHands;
+            handsLoaded = true;
+        }
+        for (Item* owned : ownedItems)
+            if (ItemQualifier(owned) == qualifier && !owned->IsEquipped())
+            {
+                item = owned;
+                break;
+            }
+    }
+    if (item && item->IsEquipped())
+        return best;
+
+    uint32 const spec = sRandomItemMgr.GetPlayerSpecId(bot);
+    bool const forcedNew = AI_VALUE2_EXISTS(ForceItemUsage, "force item usage", proto->ItemId,
+        ForceItemUsage::FORCE_USAGE_NONE) == ForceItemUsage::FORCE_USAGE_EQUIP;
+    bool const questNew = MustEquipForQuest(proto, bot);
+    bool const realSpec = bot->GetLevel() >= 10 && bot->CalculateTalentsPoints() > bot->GetFreeTalentPoints();
+    auto suitable = [&](ItemPrototype const* p)
+    {
+        if (realSpec && (p->Class == ITEM_CLASS_WEAPON || p->InventoryType == INVTYPE_SHIELD || p->InventoryType == INVTYPE_HOLDABLE))
+            return sRandomItemMgr.ShouldEquipWeaponForSpec(bot->getClass(), spec, p);
+        switch (p->InventoryType)
+        {
+            case INVTYPE_HEAD: case INVTYPE_SHOULDERS: case INVTYPE_CHEST: case INVTYPE_ROBE:
+            case INVTYPE_WAIST: case INVTYPE_LEGS: case INVTYPE_FEET: case INVTYPE_WRISTS: case INVTYPE_HANDS:
+                return sRandomItemMgr.ShouldEquipArmorForSpec(bot->getClass(), spec, p);
+            default: return true; // jewelry, cloak, relic and shield are not body armor types
+        }
+    };
+    auto locked = [&](Item* worn)
+    {
+        return worn && (MustEquipForQuest(worn->GetProto(), bot) ||
+            AI_VALUE2_EXISTS(ForceItemUsage, "force item usage", worn->GetEntry(), ForceItemUsage::FORCE_USAGE_NONE) == ForceItemUsage::FORCE_USAGE_EQUIP);
+    };
+    auto valid = [&](ItemPrototype const* p, Item* physical, uint8 slot)
+    {
+        uint16 dest = 0;
+        return bot->CanEquipItem(slot, dest, p, physical, true, true, true) == EQUIP_ERR_OK && (dest & 255) == slot;
+    };
+    gear_pipeline::Score const score = GearScore(bot, qualifier, spec);
+    bool const contributes = score.weight || proto->Armor || proto->Block || proto->Damage[0].DamageMax > 0 || proto->Spells[0].SpellId;
+    if (!contributes && !forcedNew && !questNew &&
+        proto->InventoryType != INVTYPE_BODY && proto->InventoryType != INVTYPE_TABARD)
+        return best;
+
+    std::vector<uint8> slots;
+    FutureSlots(bot, proto, slots); // native validation below remains authoritative
+    if (proto->InventoryType == INVTYPE_BODY) slots.push_back(EQUIPMENT_SLOT_BODY);
+    if (proto->InventoryType == INVTYPE_TABARD) slots.push_back(EQUIPMENT_SLOT_TABARD);
+    Item* mh = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND);
+    Item* oh = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_OFFHAND);
+    bool const twoHandWorn = mh && mh->GetProto()->InventoryType == INVTYPE_2HWEAPON;
+
+    for (uint8 slot : slots)
+    {
+        if (!valid(proto, item, slot)) continue;
+        Item* old = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
+        bool const hand = IsHandSlot(slot);
+        bool const replacesBoth = hand && (twoHandWorn || proto->InventoryType == INVTYPE_2HWEAPON);
+        if (locked(old) || (replacesBoth && (locked(mh) || locked(oh)))) continue;
+        bool const fitsSpec = suitable(proto);
+        // GEAR_WARRIOR_W2_20261026 F2: retain the organic empty-slot promotion.
+        bool const leveling = gear_progress::LevelingEquipRuleApplies(IsOrganicGearBot(bot), bot->GetLevel());
+        // Preserve organic W2 low-level borrowing and the established empty
+        // BAD_EQUIP fallback. Occupied slots otherwise retain spec suitability.
+        bool const borrowArmor = leveling && score.weight && !(realSpec && proto->Class == ITEM_CLASS_WEAPON);
+        if (!forcedNew && !questNew && !fitsSpec && (old || replacesBoth) && !borrowArmor) continue;
+        if (!forcedNew && !questNew && realSpec && proto->Class == ITEM_CLASS_WEAPON && !fitsSpec && (old || replacesBoth)) continue;
+
+        auto consider = [&](Item* partner)
+        {
+            GearEquipPlan plan;
+            plan.slot = slot;
+            plan.partner = partner;
+            plan.before = hand ? gear_pipeline::Add(WornScore(bot, mh, spec), WornScore(bot, oh, spec)) : WornScore(bot, old, spec);
+            plan.after = score;
+            if (hand && proto->InventoryType != INVTYPE_2HWEAPON)
+            {
+                Item* other = partner ? partner : (slot == EQUIPMENT_SLOT_MAINHAND ? oh : mh);
+                if (other == item || (other && other->GetProto()->InventoryType == INVTYPE_2HWEAPON))
+                {
+                    if (slot == EQUIPMENT_SLOT_OFFHAND) return; // needs a planned 1H mainhand
+                    other = nullptr;
+                }
+                if (partner)
+                {
+                    if (locked(slot == EQUIPMENT_SLOT_MAINHAND ? oh : mh)) return;
+                    ForceItemUsage const partnerForce = AI_VALUE2_EXISTS(ForceItemUsage, "force item usage", partner->GetEntry(), ForceItemUsage::FORCE_USAGE_NONE);
+                    if (partnerForce == ForceItemUsage::FORCE_USAGE_BAG || partnerForce == ForceItemUsage::FORCE_USAGE_GREED ||
+                        partnerForce == ForceItemUsage::FORCE_USAGE_NEED) return;
+                    if (bot->GetGuildId())
+                        for (GuildShareItemEntry const& entry : AI_VALUE(std::vector<GuildShareItemEntry>, "guild share list"))
+                            if (entry.itemId == partner->GetEntry()) return;
+                    uint8 const otherSlot = slot == EQUIPMENT_SLOT_MAINHAND ? EQUIPMENT_SLOT_OFFHAND : EQUIPMENT_SLOT_MAINHAND;
+                    if (partner == item || BrokenGear(partner) || !suitable(partner->GetProto()) ||
+                        partner->GetProto()->InventoryType == INVTYPE_2HWEAPON || !valid(partner->GetProto(), partner, otherSlot)) return;
+                    // Native per-slot checks see the worn set; also enforce a
+                    // unique-equipped restriction between the two planned items.
+                    if (partner->GetEntry() == proto->ItemId && (proto->Flags & ITEM_FLAG_UNIQUE_EQUIPPED)) return;
+                }
+                if (other) plan.after = gear_pipeline::Add(plan.after, WornScore(bot, other, spec));
+            }
+            bool const questEquip = questNew;
+            plan.priority = questEquip ? 2 : (forcedNew ? 1 : 0);
+            bool const tabardChange = proto->InventoryType == INVTYPE_TABARD && old && old->GetEntry() != proto->ItemId;
+            if (gear_pipeline::Compare(plan.after, plan.before) <= 0 && !questEquip && !forcedNew && !tabardChange) return;
+            bool const shouldEquip = score.weight && fitsSpec;
+            bool const promoted = gear_progress::EmptySlotShouldEquip(shouldEquip, leveling, score.weight > 0,
+                realSpec && proto->Class == ITEM_CLASS_WEAPON);
+            plan.usage = BrokenGear(item) ? ItemUsage::ITEM_USAGE_BROKEN_EQUIP :
+                (shouldEquip || (!old && promoted) || (old && borrowArmor) || questEquip || forcedNew || tabardChange ? ItemUsage::ITEM_USAGE_EQUIP : ItemUsage::ITEM_USAGE_BAD_EQUIP);
+            if (best.slot == NULL_SLOT || BetterGearGain(plan, best)) best = plan;
+        };
+        consider(nullptr);
+        // Compare available pairs as well as single-slot changes. The normal
+        // equip event passes its one existing snapshot; no periodic scan/cache.
+        if (hand && proto->InventoryType != INVTYPE_2HWEAPON)
+        {
+            if (!handItems && !handsLoaded)
+            {
+                FindAllItemVisitor visitor;
+                ai->InventoryIterateItems(&visitor, IterateItemsMask::ITERATE_ITEMS_IN_BAGS);
+                localHands = visitor.GetResult();
+                handsLoaded = true;
+            }
+            for (Item* partner : handItems ? *handItems : localHands)
+                consider(partner);
+        }
+    }
+    return best;
+}
+
+bool ItemUsageValue::IsProtectedGear(Player* bot, Item* item)
+{
+    if (!item || item->IsEquipped()) return false;
+    ItemQualifier qualifier(item);
+    ItemUsage const usage = GetEquipPlan(qualifier, bot, item).usage;
+    return usage == ItemUsage::ITEM_USAGE_EQUIP || usage == ItemUsage::ITEM_USAGE_BAD_EQUIP || usage == ItemUsage::ITEM_USAGE_BROKEN_EQUIP;
+}
+
+void ItemUsageValue::GearInventoryChanged(PlayerbotAI* ai)
+{
+    AiObjectContext* context = ai->GetAiObjectContext();
+    if (AI_VALUE2_EXISTS(bool, "manual bool", "gear equip pending", false))
+        SET_AI_VALUE2(bool, "manual bool", "gear equip retry", true);
+}
+
 ItemUsage ItemUsageValue::QueryItemUsageForEquip(ItemQualifier& itemQualifier, Player* bot)
 {
-    PlayerbotAI* ai = GetBotAI(bot);
-    AiObjectContext* context = ai->GetAiObjectContext();
-    ChatHelper* chat = ai->GetChatHelper();
     ItemPrototype const* itemProto = itemQualifier.GetProto();
-
-    if (bot->CanUseItem(itemProto) != EQUIP_ERR_OK)
-        return ItemUsage::ITEM_USAGE_NONE;
-
-    if (itemProto->InventoryType == INVTYPE_NON_EQUIP)
-        return ItemUsage::ITEM_USAGE_NONE;
-
-    uint16 dest;
-
-    std::list<Item*> items = AI_VALUE2(std::list<Item*>, "inventory items", chat->formatItem(itemQualifier));
-    InventoryResult result;
-    if (!items.empty())
-    {
-        result = bot->CanEquipItem(NULL_SLOT, dest, items.front(), true, false);
-    }
-    else
-    {
-        result = RandomPlayerbotMgr::CanEquipUnseenItem(bot, NULL_SLOT, dest, itemProto->ItemId);
-    }
-
-    if (result != EQUIP_ERR_OK)
+    if (!itemProto) return ItemUsage::ITEM_USAGE_NONE;
+    // Preserve the existing cosmetic tabard preference; it is not a combat
+    // upgrade and must not participate in hand/armor score ordering.
+    if (itemProto->InventoryType == INVTYPE_TABARD)
+        if (Item* old = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_TABARD))
+        {
+            if (itemProto->ItemId == old->GetEntry()) return ItemUsage::ITEM_USAGE_KEEP;
+            if (CurrentStacks(GetBotAI(bot), itemProto))
+                return urand(1, 100) <= 10 ? ItemUsage::ITEM_USAGE_EQUIP : ItemUsage::ITEM_USAGE_KEEP;
+        }
+    if (itemProto->Class == ITEM_CLASS_ARMOR || itemProto->Class == ITEM_CLASS_WEAPON)
+        return GetEquipPlan(itemQualifier, bot).usage;
+    if (bot->CanUseItem(itemProto) != EQUIP_ERR_OK) return ItemUsage::ITEM_USAGE_NONE;
+    uint16 dest = 0;
+    if (bot->CanEquipItem(NULL_SLOT, dest, itemProto, nullptr, true, true, true) != EQUIP_ERR_OK)
         return ItemUsage::ITEM_USAGE_NONE;
 
     if (itemProto->Class == ITEM_CLASS_QUIVER)
@@ -620,149 +1370,6 @@ ItemUsage ItemUsageValue::QueryItemUsageForEquip(ItemQualifier& itemQualifier, P
 
         return ItemUsage::ITEM_USAGE_EQUIP;
     }
-
-    bool shouldEquip = false;
-
-    uint32 specId = sRandomItemMgr.GetPlayerSpecId(bot);
-
-    uint32 statWeight = sRandomItemMgr.ItemStatWeight(bot, itemQualifier);
-    if (statWeight)
-        shouldEquip = true;
-
-    if (itemProto->Class == ITEM_CLASS_WEAPON && !sRandomItemMgr.ShouldEquipWeaponForSpec(bot->getClass(), specId, itemProto))
-        shouldEquip = false;
-    if (itemProto->Class == ITEM_CLASS_ARMOR && !sRandomItemMgr.ShouldEquipArmorForSpec(bot->getClass(), specId, itemProto))
-        shouldEquip = false;
-
-    Item* oldItem = bot->GetItemByPos(dest);
-    uint8 slot = dest & 255;
-
-    ai->TellDebug(ai->GetMaster(), "Checking equip: " + chat->formatItem(itemProto) + " to " + chat->formatSlot(slot) + " vs " + (oldItem ? chat->formatItem(oldItem->GetProto()) : "empty"), "debug equip");
-
-    if (itemProto->Class == ITEM_CLASS_WEAPON &&
-        !sRandomItemMgr.ShouldEquipWeaponForSpec(bot->getClass(), specId, itemProto))
-    {
-        if (oldItem)
-            return ItemUsage::ITEM_USAGE_NONE;
-    }
-
-
-    // An item with no stats, no armour, no weapon damage and no spell does
-    // nothing for the bot. Without this it falls through to BAD_EQUIP below,
-    // which bots without a real player master happily put on - that is how 74
-    // of them ended up wearing a Forever-Lovely Rose on their head and another
-    // 34 a rabbit headband or a carnival mask. Shirt and tabard are cosmetic
-    // slots and stay exempt.
-    if (!statWeight && slot != EQUIPMENT_SLOT_BODY && slot != EQUIPMENT_SLOT_TABARD)
-    {
-        bool const contributes = itemProto->Armor > 0
-            || itemProto->Block > 0
-            || itemProto->Damage[0].DamageMax > 0.0f
-            || itemProto->Spells[0].SpellId > 0;
-
-        if (!contributes)
-            return ItemUsage::ITEM_USAGE_NONE;
-    }
-
-    //No item equiped
-    if (!oldItem)
-    {
-        if (shouldEquip)
-            return ItemUsage::ITEM_USAGE_EQUIP;
-        else
-            return ItemUsage::ITEM_USAGE_BAD_EQUIP;
-    }
-
-    const ItemPrototype* oldItemProto = oldItem->GetProto();
-
-    if(MustEquipForQuest(itemProto, bot) && !MustEquipForQuest(oldItemProto, bot))
-        return ItemUsage::ITEM_USAGE_EQUIP;
-
-    if (MustEquipForQuest(oldItemProto, bot))
-        return ItemUsage::ITEM_USAGE_KEEP;
-
-    if (itemProto->Class == ITEM_CLASS_ARMOR && itemProto->InventoryType == INVTYPE_TABARD)
-    {
-        uint32 currentStacks = CurrentStacks(ai, itemProto);
-
-        if (currentStacks > 0)
-        {
-            if (itemProto->ItemId != oldItemProto->ItemId && urand(1, 100) <= 10) //Not equiped. Random 10% equip it.
-                return ItemUsage::ITEM_USAGE_EQUIP;
-
-            return ItemUsage::ITEM_USAGE_KEEP;
-        }
-
-        return ItemUsage::ITEM_USAGE_EQUIP; //Do not have it yet. Buy/get it.
-    }
-
-    if (AI_VALUE2_EXISTS(ForceItemUsage, "force item usage", oldItemProto->ItemId, ForceItemUsage::FORCE_USAGE_NONE) == ForceItemUsage::FORCE_USAGE_EQUIP) //Current equip is forced. Do not unequip.
-    {
-        if (AI_VALUE2_EXISTS(ForceItemUsage, "force item usage", itemProto->ItemId, ForceItemUsage::FORCE_USAGE_NONE) == ForceItemUsage::FORCE_USAGE_EQUIP)
-            return ItemUsage::ITEM_USAGE_KEEP;
-        else
-            return ItemUsage::ITEM_USAGE_NONE;
-    }
-
-    uint32 oldStatWeight = sRandomItemMgr.ItemStatWeight(bot, oldItem);
-    if (statWeight && oldStatWeight)
-    {
-        shouldEquip = statWeight >= oldStatWeight;
-    }
-    else
-    {
-        shouldEquip = itemProto->Quality >= oldItemProto->Quality && itemProto->ItemLevel > oldItemProto->ItemLevel;
-    }
-
-    if (AI_VALUE2_EXISTS(ForceItemUsage, "force item usage", itemProto->ItemId, ForceItemUsage::FORCE_USAGE_NONE) == ForceItemUsage::FORCE_USAGE_EQUIP) //New item is forced. Always equip it.
-        return ItemUsage::ITEM_USAGE_EQUIP;
-
-    bool existingShouldEquip = true;
-    if (oldItemProto->Class == ITEM_CLASS_WEAPON && !oldStatWeight)
-        existingShouldEquip = false;
-    if (oldItemProto->Class == ITEM_CLASS_ARMOR && !oldStatWeight)
-        existingShouldEquip = false;
-
-    //Compare items based on item level, quality.
-    bool isBetter = false;
-    if (statWeight > oldStatWeight)
-        isBetter = true;
-    else if (statWeight == oldStatWeight && itemProto->Quality > oldItemProto->Quality)
-        isBetter = true;
-    else if (statWeight == oldStatWeight && itemProto->Quality == oldItemProto->Quality && itemProto->ItemLevel > oldItemProto->ItemLevel)
-        isBetter = true;
-
-    Item* item = CurrentItem(itemProto, bot);
-    bool itemIsBroken = item && item->GetUInt32Value(ITEM_FIELD_DURABILITY) == 0 && item->GetUInt32Value(ITEM_FIELD_MAXDURABILITY) > 0;
-    bool oldItemIsBroken = oldItem->GetUInt32Value(ITEM_FIELD_DURABILITY) == 0 && oldItem->GetUInt32Value(ITEM_FIELD_MAXDURABILITY) > 0;
-    if (itemProto->ItemId != oldItemProto->ItemId && (shouldEquip || !existingShouldEquip) && isBetter)
-    {
-        switch (itemProto->Class)
-        {
-        case ITEM_CLASS_ARMOR:
-            if (oldItemProto->SubClass <= itemProto->SubClass) {
-                if (itemIsBroken && !oldItemIsBroken)
-                    return ItemUsage::ITEM_USAGE_BROKEN_EQUIP;
-                else
-                    if (shouldEquip)
-                        return ItemUsage::ITEM_USAGE_EQUIP;
-                    else
-                        return ItemUsage::ITEM_USAGE_BAD_EQUIP;
-            }
-            break;
-        default:
-            if (itemIsBroken && !oldItemIsBroken)
-                return ItemUsage::ITEM_USAGE_BROKEN_EQUIP;
-            else
-                if (shouldEquip)
-                    return ItemUsage::ITEM_USAGE_EQUIP;
-                else
-                    return ItemUsage::ITEM_USAGE_BAD_EQUIP;
-        }
-    }
-    //Item is not better but current item is broken and new one is not.
-    if (oldItemIsBroken && !itemIsBroken)
-        return ItemUsage::ITEM_USAGE_EQUIP;
 
     return ItemUsage::ITEM_USAGE_NONE;
 }
@@ -847,6 +1454,8 @@ std::string ItemUsageValue::ReasonForNeed(ItemUsage usage, ItemQualifier qualifi
     case ItemUsage::ITEM_USAGE_FORCE_NEED:
     case ItemUsage::ITEM_USAGE_FORCE_GREED:
         return BOT_TEXT2("because I was told to get this item.", placeholders);
+    case ItemUsage::ITEM_USAGE_FUTURE:
+        return BOT_TEXT2("to equip when I reach its required level.", placeholders);
     }
 
     return "";
@@ -918,7 +1527,131 @@ bool ItemUsageValue::IsNeededForQuest(Player* player, uint32 itemId, bool ignore
         }
     }
 
+    // QUEST_CHAIN_FIX_20261102: required item of an auto-complete chain step
+    // (never in the log), bots without a real master. The general route to
+    // ITEM_USAGE_QUEST, so BuyAction / "vendor has useful item" buy it.
+    if (ignoreInventory ? quest_chain_fix::AutoStepUsesItem(player, itemId)
+                        : quest_chain_fix::AutoStepItemStillNeeded(player, itemId) > 0)
+        return true;
+
     return false;
+}
+
+// QUEST_ITEM_PROTECT_20261024
+static_assert(size_t(QUEST_ITEM_OBJECTIVES_COUNT) == ai::questchain::kItemObjectives, "quest item objective count");
+static_assert(size_t(QUEST_SOURCE_ITEM_IDS_COUNT) == ai::questchain::kSourceItems, "quest source item count");
+
+bool ItemUsageValue::IsQuestItemReserved(Player* player, uint32 itemId)
+{
+    if (!player || !itemId)
+        return false;
+
+    // QUEST_CHAIN_FIX_20261102: kept for an auto-complete chain step (not in
+    // the log) that still requires it; bots without a real master.
+    if (quest_chain_fix::AutoStepUsesItem(player, itemId))
+        return true;
+
+    QuestStatusMap& statusMap = player->getQuestStatusMap();
+
+    for (uint8 slot = 0; slot < MAX_QUEST_LOG_SIZE; ++slot)
+    {
+        uint32 const questId = player->GetQuestSlotQuestId(slot);
+        if (!questId)
+            continue;
+
+        Quest const* quest = sObjectMgr.GetQuestTemplate(questId);
+        if (!quest)
+            continue;
+
+        // find(), not operator[]: a read must not add status entries.
+        QuestStatusMap::const_iterator status = statusMap.find(questId);
+        if (status == statusMap.end())
+            continue;
+
+        questchain::LogQuestState state = questchain::LogQuestState::Other;
+        if (status->second.m_status == QUEST_STATUS_INCOMPLETE)
+            state = questchain::LogQuestState::Incomplete;
+        else if (status->second.m_status == QUEST_STATUS_COMPLETE)
+            state = questchain::LogQuestState::Complete;
+
+        // GetQuestRewardStatus ignores m_rewarded for repeatable quests, which keep it set after
+        // the first reward; a repeatable quest taken again must still hold its items.
+        if (!questchain::QuestHoldsItems(state, player->GetQuestRewardStatus(questId)))
+            continue;
+
+        questchain::QuestItemRefs refs;
+        refs.srcItemId = quest->GetSrcItemId();
+        for (size_t i = 0; i < questchain::kItemObjectives; ++i)
+        {
+            refs.reqItemId[i] = quest->ReqItemId[i];
+            refs.reqItemCount[i] = quest->ReqItemCount[i];
+            refs.reqItemMadeFrom[i] = quest->ReqItemCount[i] ? ItemCreatedFrom(quest->ReqItemId[i]) : 0;
+        }
+        for (size_t i = 0; i < questchain::kSourceItems; ++i)
+            refs.reqSourceId[i] = quest->ReqSourceId[i];
+
+        if (questchain::QuestReferencesItem(refs, itemId))
+            return true;
+    }
+
+    // QUEST_ITEM_USE_20261122: a quest start item whose quest is still ahead,
+    // or an item whose spell a quest in the log needs (spell_script_target).
+    if (ai::QuestUseItemReserved(player, itemId))
+        return true;
+
+    return false;
+}
+
+// QUEST_ITEM_PROTECT_20261102
+bool ItemUsageValue::IsQuestItemProtectedFromUse(Player* player, uint32 itemId)
+{
+    if (!player || !itemId || !quest_chain_fix::IsAutonomous(player) || !IsQuestItemReserved(player, itemId))
+        return false;
+
+    uint32 required = 0;
+    QuestStatusMap& statusMap = player->getQuestStatusMap();
+    for (uint8 slot = 0; slot < MAX_QUEST_LOG_SIZE; ++slot)
+    {
+        uint32 const questId = player->GetQuestSlotQuestId(slot);
+        Quest const* quest = questId ? sObjectMgr.GetQuestTemplate(questId) : nullptr;
+        if (!quest)
+            continue;
+
+        QuestStatusMap::const_iterator status = statusMap.find(questId);
+        if (status == statusMap.end())
+            continue;
+
+        questchain::LogQuestState state = questchain::LogQuestState::Other;
+        if (status->second.m_status == QUEST_STATUS_INCOMPLETE)
+            state = questchain::LogQuestState::Incomplete;
+        else if (status->second.m_status == QUEST_STATUS_COMPLETE)
+            state = questchain::LogQuestState::Complete;
+        if (!questchain::QuestHoldsItems(state, player->GetQuestRewardStatus(questId)))
+            continue;
+
+        for (int i = 0; i < QUEST_ITEM_OBJECTIVES_COUNT; ++i)
+            if (quest->ReqItemId[i] == itemId)
+                required = std::max(required, quest->ReqItemCount[i]);
+        for (int i = 0; i < QUEST_SOURCE_ITEM_IDS_COUNT; ++i)
+            if (quest->ReqSourceId[i] == itemId)
+                required = std::max(required, std::max(quest->ReqSourceCount[i], 1u));
+        if (quest->GetSrcItemId() == itemId)
+            required = std::max(required, std::max(quest->GetSrcItemCount(), 1u));
+    }
+
+    quest_chain_fix::ForEachOpenAutoStep(player, [&](Quest const* quest)
+    {
+        for (int i = 0; i < QUEST_ITEM_OBJECTIVES_COUNT; ++i)
+            if (quest->ReqItemId[i] == itemId)
+                required = std::max(required, quest->ReqItemCount[i]);
+        return false;
+    });
+
+    // Reserved only as a made-from item: keep it.
+    if (!required)
+        return true;
+
+    return player->GetItemCount(itemId, false) <= required;
 }
 
 bool ItemUsageValue::IsItemNeededForSkill(ItemPrototype const* proto)
@@ -1104,15 +1837,10 @@ Item* ItemUsageValue::CurrentItem(ItemPrototype const* proto, Player* bot)
 
 Item* ItemUsageValue::CurrentItemInSlot(ItemPrototype const* proto, Player* bot)
 {
-    uint16 dest;
-
-    InventoryResult result;
-    result = RandomPlayerbotMgr::CanEquipUnseenItem(bot, NULL_SLOT, dest, proto->ItemId);
-
-    if (result != EQUIP_ERR_OK)
-        return nullptr;
-
-    return bot->GetItemByPos(dest);    
+    ItemQualifier qualifier(proto->ItemId);
+    GearEquipPlan const plan = GetEquipPlan(qualifier, bot);
+    uint8 const slot = plan.slot != NULL_SLOT ? plan.slot : bot->FindEquipSlot(proto, NULL_SLOT, true);
+    return slot == NULL_SLOT ? nullptr : bot->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
 }
 
 float ItemUsageValue::CurrentStacks(PlayerbotAI* ai, ItemPrototype const* proto)
@@ -1211,12 +1939,41 @@ bool ItemUsageValue::IsManaFoodOrDrink(ItemPrototype const* proto)
             || proto->SubClass == ItemSubclassConsumable::ITEM_SUBCLASS_FOOD
             || proto->SubClass == ItemSubclassConsumable::ITEM_SUBCLASS_CONSUMABLE_OTHER))
     {
+        // QUEST_CHAIN_FIX2_20261102: the drink category (59) alone is not
+        // enough; alcohol (e.g. Weak Alcohol, effect INEBRIATE) shares it.
+        // Only a spell that restores mana counts: an aura MOD_POWER_REGEN /
+        // OBS_MOD_MANA / PERIODIC_ENERGIZE on mana (as the real "Drink"
+        // spells), directly or via one triggered spell.
+        auto restoresMana = [](SpellEntry const* info) -> bool
+        {
+            if (!info)
+                return false;
+            for (int i = 0; i < MAX_EFFECT_INDEX; ++i)
+            {
+                if (info->Effect[i] != SPELL_EFFECT_APPLY_AURA)
+                    continue;
+                uint32 const aura = info->EffectApplyAuraName[i];
+                if ((aura == SPELL_AURA_MOD_POWER_REGEN || aura == SPELL_AURA_OBS_MOD_MANA ||
+                     aura == SPELL_AURA_PERIODIC_ENERGIZE) && info->EffectMiscValue[i] == int32(POWER_MANA))
+                    return true;
+            }
+            return false;
+        };
+
         for (auto spell : proto->Spells)
         {
-            if (spell.SpellCategory == 59)
-            {
+            if (spell.SpellCategory != 59 || !spell.SpellId)
+                continue;
+
+            SpellEntry const* info = sServerFacade.LookupSpellInfo(spell.SpellId);
+            if (!info)
+                continue;
+            if (restoresMana(info))
                 return true;
-            }
+            for (int i = 0; i < MAX_EFFECT_INDEX; ++i)
+                if (info->Effect[i] == SPELL_EFFECT_TRIGGER_SPELL && info->EffectTriggerSpell[i] &&
+                    restoresMana(sServerFacade.LookupSpellInfo(info->EffectTriggerSpell[i])))
+                    return true;
         }
     }
 

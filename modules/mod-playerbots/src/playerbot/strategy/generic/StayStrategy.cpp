@@ -17,7 +17,8 @@ ai::NextAction** StayStrategy::GetDefaultCombatActions()
 
 void StayStrategy::OnStrategyAdded(BotState state)
 {
-    if (state == ai->GetState() && ai->GetBot()->GetMotionMaster()->GetCurrentMovementGeneratorType() != IDLE_MOTION_TYPE)
+    if (ai->GetBot()->IsAlive() && !ai->GetBot()->HasFlag(PLAYER_FLAGS, PLAYER_FLAGS_GHOST) &&
+        state == ai->GetState() && ai->GetBot()->GetMotionMaster()->GetCurrentMovementGeneratorType() != IDLE_MOTION_TYPE)
     {
         ai->StopMoving();
     }

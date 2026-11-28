@@ -119,6 +119,7 @@ namespace ai
             creators["item count"] = [](PlayerbotAI* ai) { return new TellItemCountAction(ai); };
             creators["equip"] = [](PlayerbotAI* ai) { return new EquipAction(ai); };
             creators["equip upgrades"] = [](PlayerbotAI* ai) { return new EquipUpgradesAction(ai); };
+            creators["refresh gear on levelup"] = [](PlayerbotAI* ai) { return new RefreshGearOnLevelAction(ai); };
             creators["unequip"] = [](PlayerbotAI* ai) { return new UnequipAction(ai); };
             creators["keep"] = [](PlayerbotAI* ai) { return new KeepItemAction(ai); };
             creators["sell"] = [](PlayerbotAI* ai) { return new SellAction(ai); };

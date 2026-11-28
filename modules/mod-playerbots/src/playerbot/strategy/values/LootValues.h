@@ -44,6 +44,10 @@ namespace ai
         explicit LootAccess(Loot* l) : loot(l) {}
 
         std::vector<LootItem*> GetLootContentFor(Player* player) const;
+        // QUEST_LOOT_VISIBLE_20261024: unlooted quest drops (Loot::m_questItems) this player may
+        // still take. The core keeps them out of Loot::items, so CanLoot/items never see them.
+        std::vector<LootItem const*> QuestLootFor(Player const* player) const;
+        bool HasQuestLootFor(Player const* player) const;
         uint32 GetLootStatusFor(Player const* player) const;
         bool IsLootedFor(Player const* player) const;
         bool IsLootedForAll() const;
@@ -153,6 +157,52 @@ namespace ai
         }
         virtual std::vector<std::string> GetUsedValues() { return { }; }
 #endif 
+    };
+
+    // TEMPLATE_RANGE_C1_20261025: drop pairs that only exist above the legacy
+    // RNDBOT threshold (creatures/items >= 100000, gameobjects >= 200000, and
+    // item-sourced drops through them). Kept apart from "drop map" so the
+    // legacy value, used by every RNDBOT, stays exactly as before.
+    class DropMapExtensionValue : public SingleCalculatedValue<DropMap*>
+    {
+    public:
+        DropMapExtensionValue(PlayerbotAI* ai) : SingleCalculatedValue(ai, "drop map extension") {}
+        virtual ~DropMapExtensionValue() { delete value; }
+        virtual DropMap* Calculate() override;
+#ifdef GenerateBotHelp
+        virtual std::string GetHelpName() { return "drop map extension"; } //Must equal iternal name
+        virtual std::string GetHelpTypeName() { return "loot"; }
+        virtual std::string GetHelpDescription() { return "This value returns the drops of templates above the legacy id range (organic bots only)."; }
+        virtual std::vector<std::string> GetUsedValues() { return { "drop map", "item drop map" }; }
+#endif
+    };
+
+    // TEMPLATE_RANGE_C1_20261025: "item drop list" + extension (organic TESTBOTs).
+    class ItemDropListFullValue : public SingleCalculatedValue<std::list<int32>>, public Qualified
+    {
+    public:
+        ItemDropListFullValue(PlayerbotAI* ai) : SingleCalculatedValue(ai, "item drop list full"), Qualified() {}
+        virtual std::list<int32> Calculate() override;
+#ifdef GenerateBotHelp
+        virtual std::string GetHelpName() { return "item drop list full"; } //Must equal iternal name
+        virtual std::string GetHelpTypeName() { return "loot"; }
+        virtual std::string GetHelpDescription() { return "This value returns all creatures or game objects that drop a specific item, including templates above the legacy id range."; }
+        virtual std::vector<std::string> GetUsedValues() { return { "item drop list", "drop map extension" }; }
+#endif
+    };
+
+    // TEMPLATE_RANGE_C1_20261025: "entry loot list" + extension (organic TESTBOTs).
+    class EntryLootListFullValue : public SingleCalculatedValue<std::list<uint32>>, public Qualified
+    {
+    public:
+        EntryLootListFullValue(PlayerbotAI* ai) : SingleCalculatedValue(ai, "entry loot list full"), Qualified() {}
+        virtual std::list<uint32> Calculate() override;
+#ifdef GenerateBotHelp
+        virtual std::string GetHelpName() { return "entry loot list full"; } //Must equal iternal name
+        virtual std::string GetHelpTypeName() { return "loot"; }
+        virtual std::string GetHelpDescription() { return "This value returns all the items dropped by a specific creature or game object, including templates above the legacy id range."; }
+        virtual std::vector<std::string> GetUsedValues() { return { "entry loot list", "drop map extension" }; }
+#endif
     };
 
     class LootChanceValue : public SingleCalculatedValue<float>, public Qualified

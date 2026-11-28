@@ -58,6 +58,7 @@
 #include "VMapFactory.h"
 #include "GameEventMgr.h"
 #include "PoolManager.h"
+#include "DynamicExtraSpawn.h"
 #include "Database/DatabaseImpl.h"
 #include "GridNotifiersImpl.h"
 #include "CellImpl.h"
@@ -1325,6 +1326,13 @@ void World::LoadConfigSettingsFromFile(bool reload)
     setConfigMinMax(CONFIG_UINT32_MAP_IDLE_AI_ADVANCE, "MapUpdate.IdleBotMaxTimerAdvanceMs", 250, 1, 5000);
     setConfigMinMax(CONFIG_UINT32_MAP_IDLE_AI_MAX_DEFERRAL, "AdaptiveLoad.BackgroundBotMaxDeferralMs", 15000, 1000, 300000);
     setConfigMinMax(CONFIG_UINT32_MAP_IDLE_AI_RECOVERY, "AdaptiveLoad.BotRecoveryTicks", 20, 1, 1000);
+    // Accepted so an existing conf file still loads. The idle-AI cursor always
+    // advances; this value is not read by the scheduler.
+    setConfigMinMax(CONFIG_UINT32_MAP_IDLE_AI_FAIR_CURSOR, "AdaptiveLoad.FairIdleCursor", 0, 0, 1);
+    // AI_MAP_SLACK_BUDGET_20261106: extra idle-AI batch budget for a continent
+    // that finishes its update phase before the slowest map (0 = off).
+    setConfigMinMax(CONFIG_UINT32_MAP_IDLE_AI_SLACK_MAX, "AdaptiveLoad.SlackBudgetMaxMs", 0, 0, 200);
+    setConfigMinMax(CONFIG_UINT32_MAP_IDLE_AI_SLACK_MARGIN, "AdaptiveLoad.SlackBudgetMarginMs", 10, 0, 100);
     setConfigMinMax(CONFIG_UINT32_ADAPTIVE_MEMORY_SOFT, "AdaptiveLoad.MemorySoftMB", 0, 0, 1048576);
     setConfigMinMax(CONFIG_UINT32_ADAPTIVE_MEMORY_HARD, "AdaptiveLoad.MemoryHardMB", 0, 0, 1048576);
     setConfigMinMax(CONFIG_UINT32_ADAPTIVE_MEMORY_RECOVER, "AdaptiveLoad.MemoryRecoverMB", 0, 0, 1048576);
@@ -1343,6 +1351,10 @@ void World::LoadConfigSettingsFromFile(bool reload)
     setConfigMinMax(CONFIG_UINT32_MAP_CELL_MAX_WAIT, "MapUpdate.CellMaxWaitMs", 75, 1, 10000);
     setConfigMinMax(CONFIG_UINT32_MAP_CELL_FALLBACK_SECONDS, "MapUpdate.CellFallbackSeconds", 30, 1, 3600);
     setConfigMinMax(CONFIG_UINT32_MAP_BACKGROUND_OBJECT_SKIP, "MapUpdate.BackgroundObjects.MaxSkip", 20, 1, 100);
+    setConfig(CONFIG_BOOL_MAP_ACTIVE_CREATURE_SMALL_RADIUS, "MapUpdate.ActiveCreatureSmallRadius.Enable", false);
+    setConfigMinMax(CONFIG_FLOAT_MAP_ACTIVE_CREATURE_SMALL_RADIUS_MIN, "MapUpdate.ActiveCreatureSmallRadius.MinRadius", 40.0f, 0.0f, 533.0f);
+    setConfig(CONFIG_BOOL_MAP_FORCE_ACTIVE_GO_SELF_ONLY, "MapUpdate.ForceActiveGameObjectSelfOnly.Enable", false);
+    setConfig(CONFIG_BOOL_MAP_ACTIVE_CREATURE_SAFE_SCRIPT_SMALL_RADIUS, "MapUpdate.ActiveCreatureSafeScriptSmallRadius.Enable", false);
     // Legacy striped concurrent gameplay is superseded by read-only discovery.
     setConfigMinMax(CONFIG_UINT32_MTCELLS_THREADS, "MapUpdate.Continents.MTCells.Threads", 0, 0, 20);
     setConfigMinMax(CONFIG_UINT32_MTCELLS_SAFEDISTANCE, "MapUpdate.Continents.MTCells.SafeDistance", 1066, 0, 34112);
@@ -1403,6 +1415,21 @@ void World::LoadConfigSettingsFromFile(bool reload)
     setConfig(CONFIG_UINT32_DYN_RESPAWN_AFFECT_LEVEL_BELOW, "DynamicRespawn.AffectLevelBelow", 0);
     setConfig(CONFIG_UINT32_DYN_RESPAWN_PLAYERS_THRESHOLD, "DynamicRespawn.PlayersThreshold", 0);
     setConfig(CONFIG_UINT32_DYN_RESPAWN_PLAYERS_LEVELDIFF, "DynamicRespawn.PlayersMaxLevelDiff", 0);
+
+    setConfig(CONFIG_BOOL_DYNAMIC_EXTRA_SPAWN_ENABLE, "DynamicExtraSpawn.Enable", false);
+    setConfig(CONFIG_BOOL_DYNAMIC_EXTRA_SPAWN_CONTINENT_ONLY, "DynamicExtraSpawn.ContinentOnly", true);
+    setConfigMinMax(CONFIG_UINT32_DYNAMIC_EXTRA_SPAWN_LOG, "DynamicExtraSpawn.Log", 0, 0, 2);
+    setConfigMinMax(CONFIG_UINT32_DYNAMIC_EXTRA_SPAWN_INTERVAL_MS, "DynamicExtraSpawn.CheckIntervalMs", 10000, 1000, 300000);
+    setConfigMinMax(CONFIG_FLOAT_DYNAMIC_EXTRA_SPAWN_RANGE, "DynamicExtraSpawn.Range", 80.0f, 10.0f, 200.0f);
+    setConfigMinMax(CONFIG_FLOAT_DYNAMIC_EXTRA_SPAWN_SPAWN_RADIUS, "DynamicExtraSpawn.SpawnRadius", 12.0f, 4.0f, 40.0f);
+    setConfigMinMax(CONFIG_UINT32_DYNAMIC_EXTRA_SPAWN_PLAYERS_THRESHOLD, "DynamicExtraSpawn.PlayersThreshold", 4, 1, 100);
+    setConfigMinMax(CONFIG_UINT32_DYNAMIC_EXTRA_SPAWN_PLAYERS_LEVELDIFF, "DynamicExtraSpawn.PlayersMaxLevelDiff", 5, 0, 60);
+    setConfigMinMax(CONFIG_UINT32_DYNAMIC_EXTRA_SPAWN_EXTRA_PER_PLAYER, "DynamicExtraSpawn.ExtraPerPlayer", 1, 0, 10);
+    setConfigMinMax(CONFIG_UINT32_DYNAMIC_EXTRA_SPAWN_MAX_PER_AREA, "DynamicExtraSpawn.MaxPerArea", 6, 0, 200);
+    setConfigMinMax(CONFIG_UINT32_DYNAMIC_EXTRA_SPAWN_MAX_PER_MAP, "DynamicExtraSpawn.MaxPerMap", 30, 0, 2000);
+    setConfigMinMax(CONFIG_UINT32_DYNAMIC_EXTRA_SPAWN_MAX_LEVEL, "DynamicExtraSpawn.MaxLevel", 60, 0, 255);
+    setConfigMinMax(CONFIG_UINT32_DYNAMIC_EXTRA_SPAWN_LIFETIME_MS, "DynamicExtraSpawn.LifetimeMs", 180000, 0, 3600000);
+    setConfigMinMax(CONFIG_UINT32_DYNAMIC_EXTRA_SPAWN_MAX_PER_PASS, "DynamicExtraSpawn.MaxPerPass", 8, 1, 50);
 
     setConfig(CONFIG_UINT32_CHANNEL_INVITE_MIN_LEVEL, "ChannelInvite.MinLevel", 10);
     setConfig(CONFIG_BOOL_WHISPER_RESTRICTION, "WhisperRestriction", false);
@@ -2114,6 +2141,8 @@ void LoadPlayerEggLoot();
     sObjectMgr.LoadGameobjectInfo();
     sLog.outString("Loading transport templates...");
     sTransportMgr.LoadTransportTemplates();
+    sLog.outString("Loading transport animations...");
+    sTransportMgr.LoadTransportAnimationAndRotation();
     sLog.outString("Loading spell chains...");
     sSpellMgr.LoadSpellChains();
     sLog.outString("Loading spell elixirs...");
@@ -2163,6 +2192,7 @@ void LoadPlayerEggLoot();
     sObjectMgr.LoadPetCreateSpells();
     sLog.outString("Loading creatures...");
     sObjectMgr.LoadCreatures();
+    BuildDynamicExtraSpawnCache();
     sLog.outString("Loading creature addons...");
     sObjectMgr.LoadCreatureAddons();                        // must be after LoadCreatureTemplates() and LoadCreatures()
     sCreatureGroupsManager.Load();
@@ -2733,6 +2763,9 @@ void World::Update(uint32 diff)
     static TurtleDiagnostics::Summary worldDiagnostics;
     static uint64 diagnosticTick = 0;
     TurtleDiagnostics::Frame diagnosticFrame(worldDiagnostics, UINT32_MAX, 0, ++diagnosticTick);
+    // PLAYERBOT_RUNTIME_V2_PHASE0_20261111: use the existing world histogram
+    // in both the control and probe runs, with no extra clock read.
+    TurtleDiagnostics::Record(TurtleDiagnostics::WorldTickDiff, uint64(diff) * 1000);
     TurtleDiagnostics::Scope diagnosticPrelude(TurtleDiagnostics::WorldPrelude);
     ExecutionWatch::ResetOnExit watchScope;
     ExecutionWatch::Set(ExecutionWatch::WorldStart);

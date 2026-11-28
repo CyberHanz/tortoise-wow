@@ -23,6 +23,8 @@
 
 #include "Common.h"
 #include "ArchitectureDiagnostics.h"
+#include "AiSchedDiag.h" // AI_SCHED_DIAG_20261019
+#include "AiSlackBudget.h" // AI_MAP_SLACK_BUDGET_20261106
 #include "Platform/Define.h"
 #include "Policies/ThreadingModel.h"
 
@@ -312,6 +314,7 @@ struct ScriptedEvent
 };
 
 class ThreadPool;
+class DynamicExtraSpawn;
 
 class Map : public GridRefManager<NGridType>
 {
@@ -349,6 +352,8 @@ class Map : public GridRefManager<NGridType>
         uint64 GetDiagnosticTick() const { return m_archTick; }
         void UpdateDiscoveredCells(uint32 now, uint32 diff);
         inline void MarkCellsAroundObject(WorldObject const* object);
+        inline void MarkCellsAroundObject(WorldObject const* object, float radius);
+        inline bool MarkOwnCell(CellPair const& pair); // TD22 self-only marking
         inline void UpdateCells(uint32 diff);
         void MarkScheduledPlayerCells(std::vector<ObjectGuid> const& players, uint32 stride);
         bool ShouldUpdateBotCells(Player const* player) const;
@@ -356,6 +361,26 @@ class Map : public GridRefManager<NGridType>
         void UpdatePlayers(bool responsiveOnly = false);
         void UpdatePlayerAI(bool responsiveOnly = false);
         void DoUpdate(uint32 maxDiff);
+        // AI_MAP_SLACK_BUDGET_20261106 (AiSlackBudget.h). Ownership: the map
+        // job writes the finish time and DoUpdate/its idle batch the extra time
+        // (read by the world thread only after the phase join); the world
+        // thread writes the grant and the EWMAs only between phases.
+        void NoteAiSlackPhaseFinish(uint64 finishUs) { m_aiSlackFinishUs = finishUs; }
+        void FillAiSlackSample(AiSlackBudget::MapSample& sample) const
+        {
+            sample.finishUs = m_aiSlackFinishUs;
+            sample.extraUs = m_aiSlackExtraUs;
+            sample.eligible = IsContinent();
+            sample.ownEwmaUs = m_aiSlackOwnEwmaUs;
+            sample.haveEwma = m_aiSlackHaveEwma;
+        }
+        void ApplyAiSlackSample(AiSlackBudget::MapSample const& sample, uint64 critEwmaUs)
+        {
+            m_aiSlackOwnEwmaUs = sample.ownEwmaUs;
+            m_aiSlackHaveEwma = sample.haveEwma;
+            m_aiSlackGrantMs = sample.grantMs;
+            m_aiSlackCritEwmaUs = critEwmaUs;
+        }
         virtual void Update(uint32);
         void UpdateSessionsMovementAndSpellsIfNeeded();
         void ProcessSessionPackets(PacketProcessing type);
@@ -380,6 +405,7 @@ class Map : public GridRefManager<NGridType>
         // Used at extrapolation.
         void DoPlayerGridRelocation(Player*, float x, float y, float z, float angl);
         void CreatureRelocation(Creature *creature, float x, float y, float z, float orientation);
+        void GameObjectCellRelocation(GameObject* object, float x, float y);
 
         template<class T, class CONTAINER> void Visit(const Cell& cell, TypeContainerVisitor<T, CONTAINER> &visitor);
 
@@ -885,17 +911,29 @@ class Map : public GridRefManager<NGridType>
         // Custom
         uint32 _lastMapUpdate = 0;
         uint32 _lastPlayerLeftTime = 0;
-        uint32 _lastPlayersUpdate;
-        uint32 m_lastAIUpdate = 0;
+        uint32 _lastPlayersUpdate; // PLAYER_UPDATE_SCHEDULER_FIX_20261103: last player pass of either kind (responsive gate, logical diff)
+        uint32 _lastFullPlayersUpdate = 0; // PLAYER_UPDATE_SCHEDULER_FIX_20261103: own gate of the full pass
+        uint32 m_lastAIUpdate = 0; // ADAPTIVE_AI_SCHEDULER_FIX_20261103: last AI pass of either kind (responsive-only gate)
+        uint32 m_lastFullAIUpdate = 0; // ADAPTIVE_AI_SCHEDULER_FIX_20261103: own gate of the full pass
         uint32 m_idleAICursorGuid = 0;
         uint32 m_idleAIBudgetPercent = 100, m_idleAIRecoveryStreak = 0;
         uint64 m_aiUpdates = 0, m_aiDeferred = 0, m_aiStale = 0;
+        AiSchedDiag m_aiSchedDiag; // AI_SCHED_DIAG_20261019: diagnostics only
+        // AI_MAP_SLACK_BUDGET_20261106: see NoteAiSlackPhaseFinish.
+        uint64 m_aiSlackFinishUs = 0;    // this phase: start -> DoUpdate returned
+        uint64 m_aiSlackExtraUs = 0;     // this phase: batch time charged to the grant
+        uint64 m_aiSlackOwnEwmaUs = 0;   // EWMA of finish - extra
+        uint64 m_aiSlackCritEwmaUs = 0;  // copy of the manager's critical-path EWMA (diag)
+        uint32 m_aiSlackGrantMs = 0;     // extra batch budget for the next phase
+        bool m_aiSlackHaveEwma = false;
         std::bitset<TOTAL_NUMBER_OF_CELLS_PER_MAP*TOTAL_NUMBER_OF_CELLS_PER_MAP> m_realPlayerCells;
         uint64 _playerUpdateSequence = 0;
         uint64 _botCellUpdateSequence = 0;
         uint32 _lastCellsUpdate;
 
         void RefreshRealPlayerActivity();
+        void UpdateDynamicExtraSpawns(uint32 diff);
+        std::unique_ptr<DynamicExtraSpawn> m_dynamicExtraSpawn;
         bool IsMachineDrivenPlayer(Player const* player) const;
         bool IsResponsivePlayer(Player const* player) const;
         bool IsAutonomousActivePlayer(Player const* player) const;

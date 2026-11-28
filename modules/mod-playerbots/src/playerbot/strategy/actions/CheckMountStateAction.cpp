@@ -6,6 +6,7 @@
 #include "playerbot/strategy/values/MountValues.h"
 #include "Battlegrounds/BattleGroundWS.h"
 #include "playerbot/TravelMgr.h"
+#include "Transports/Transport.h"
 
 using namespace ai;
 
@@ -393,6 +394,31 @@ float CheckMountStateAction::GetAttackDistance() const
 
 bool CheckMountStateAction::Mount(Player* requester, bool limitSpeedToGroup)
 {
+    // Aboard a boat/zeppelin the core refuses every SPELL_AURA_MOUNTED spell
+    // (Spell::CheckCast -> SPELL_FAILED_NO_MOUNTS_ALLOWED), but the "mount
+    // list" also holds Travel Form (783) and Ghost Wolf (2645), which are
+    // shapeshifts and do get through. Mount() walks that list fastest-first,
+    // so a druid/shaman with a real mount alternates every tick:
+    //   in form (39) < real mount -> "already mounted" -> UnMount() strips form
+    //   next tick: real mount fails -> falls through -> form recast
+    // and RemoveShapeshift() below also strips e.g. Moonkin each attempt.
+    // There is nowhere to travel to on the deck, so do not mount/shift for
+    // movement at all. Combat forms, UnMount() and every other action are
+    // untouched; off-transport behaviour is unchanged.
+    // The same holds in an elevator or tram car (GAMEOBJECT_TYPE_TRANSPORT),
+    // which bots now ride as passengers too.
+    if (GenericTransport* transport = bot->GetTransport())
+    {
+        if (transport->GetGOInfo() && (transport->GetGOInfo()->type == GAMEOBJECT_TYPE_MO_TRANSPORT ||
+            transport->GetGOInfo()->type == GAMEOBJECT_TYPE_TRANSPORT))
+        {
+            if (ai->HasStrategy("debug mount", BotState::BOT_STATE_NON_COMBAT))
+                ai->TellPlayerNoFacing(requester, "Not mounting: on a boat/zeppelin/elevator.");
+
+            return false;
+        }
+    }
+
     bool canFly = CanFly();   
 
     uint32 currentSpeed = AI_VALUE2(uint32, "current mount speed", "self target");

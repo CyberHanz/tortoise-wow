@@ -1,6 +1,7 @@
 
 #include "playerbot/playerbot.h"
 #include "PartyMemberWithoutAuraValue.h"
+#include "playerbot/PartySearchDiag.h"
 
 #include "playerbot/ServerFacade.h"
 using namespace ai;
@@ -10,8 +11,11 @@ extern std::vector<std::string> split(const std::string &s, char delim);
 class PlayerWithoutAuraPredicate : public FindPlayerPredicate, public PlayerbotAIAware
 {
 public:
-    PlayerWithoutAuraPredicate(PlayerbotAI* ai, std::string aura) :
+    PlayerWithoutAuraPredicate(PlayerbotAI* ai, const std::string& aura) :
         PlayerbotAIAware(ai), FindPlayerPredicate(), auras(split(aura, ',')) {}
+
+    PlayerWithoutAuraPredicate(PlayerbotAI* ai, std::vector<std::string> auras) :
+        PlayerbotAIAware(ai), FindPlayerPredicate(), auras(std::move(auras)) {}
 
 public:
     virtual bool Check(Unit* unit) override
@@ -48,18 +52,26 @@ private:
 
 Unit* FriendlyUnitWithoutAuraValue::Calculate()
 {
-    bool ignoreTank = false;
-    std::string auras = qualifier;
-    
-    size_t paramPos = qualifier.find("-");
+    party_search_diag::Scope profile(*bot, "friendly_unit_without_aura");
+    const size_t paramPos = qualifier.find('-');
     if (paramPos != std::string::npos)
     {
-        auras = qualifier.substr(0, paramPos);
-        ignoreTank = std::stoi(qualifier.substr(paramPos + 1, paramPos + 2));
+        const std::string auras = qualifier.substr(0, paramPos);
+        const bool ignoreTank = std::stoi(qualifier.substr(paramPos + 1, paramPos + 2));
+        PlayerWithoutAuraPredicate predicate(ai, auras);
+        return FindPartyMember(predicate, false, ignoreTank);
     }
 
-    PlayerWithoutAuraPredicate predicate(ai, auras);
-    return FindPartyMember(predicate, false, ignoreTank);
+    // AI_VALUE_RECALC_OPT_20261109: a single aura needs no stream split.
+    // Keep target selection live because it reads and refreshes activity state.
+    std::vector<std::string> auras;
+    if (qualifier.find(',') != std::string::npos)
+        auras = split(qualifier, ',');
+    else if (!qualifier.empty())
+        auras.push_back(qualifier);
+
+    PlayerWithoutAuraPredicate predicate(ai, std::move(auras));
+    return FindPartyMember(predicate, false, false);
 }
 
 Unit* PartyMemberWithoutAuraValue::Calculate()

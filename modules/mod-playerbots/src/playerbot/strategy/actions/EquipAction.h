@@ -10,7 +10,10 @@ namespace ai
         virtual bool Execute(Event& event) override;
         void EquipItems(Player* requester, ItemIds ids);
         void EquipItemsToSlot(Player* requester, ItemIds ids, uint8 targetSlot);
-        static void EquipItem(PlayerbotAI* ai, Player* requester, Item* item, bool silent = false);
+        // GEAR_PROGRESS_W1_20261026 B2, generalized by GEAR_PIPELINE_W1_20261124:
+        // confirm landing for every bot. restore suppresses the intermediate log
+        // during a paired transition; targetSlot is the evaluated destination.
+        static bool EquipItem(PlayerbotAI* ai, Player* requester, Item* item, bool silent = false, bool restore = false, uint8 targetSlot = NULL_SLOT);
         void EquipItemToSlot(Player* requester, Item* item, uint8 targetSlot);
         virtual bool isUsefulWhenStunned() override { return true; }
 
@@ -50,5 +53,15 @@ namespace ai
         virtual std::vector<std::string> GetUsedActions() { return {}; }
         virtual std::vector<std::string> GetUsedValues() { return {}; }
 #endif 
+    };
+
+    // FUTURE_GEAR_20261022: level-up packet. Clears cached item usage, then
+    // the existing equip pass. A kept piece whose required level is now met
+    // becomes EQUIP or BAD_EQUIP and is put on.
+    class RefreshGearOnLevelAction : public EquipUpgradesAction
+    {
+    public:
+        RefreshGearOnLevelAction(PlayerbotAI* ai) : EquipUpgradesAction(ai, "refresh gear on levelup") {}
+        virtual bool Execute(Event& event) override;
     };
 }

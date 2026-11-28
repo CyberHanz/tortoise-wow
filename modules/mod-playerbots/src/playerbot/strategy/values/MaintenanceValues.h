@@ -5,13 +5,36 @@
 
 namespace ai
 {
+    // MAP_AWARE_DISTANCE_20261127: the unit (normally the group master) is in
+    // the world on another map or instance than the bot. Following cannot
+    // close that gap; only a trip (a group copy of the leader's target) can.
+    inline bool UnitOnOtherMap(Player* bot, Unit* unit)
+    {
+        return bot && unit && unit != bot && unit->IsInWorld() &&
+            (unit->GetMapId() != bot->GetMapId() || unit->GetInstanceId() != bot->GetInstanceId());
+    }
+
+    // MAP_AWARE_DISTANCE_20261127: the wander leash ("too far from the master,
+    // follow first") only holds a bot back while following can bring it back:
+    // the master is on the bot's own map instance. Pure rule.
+    inline bool WanderLeashBlocks(bool hasWander, bool masterOnOtherMap, float distanceToMaster, float wanderMax)
+    {
+        return hasWander && !masterOnOtherMap && distanceToMaster > wanderMax;
+    }
+
     class CanMoveAroundValue : public BoolCalculatedValue
     {
     public:
         CanMoveAroundValue(PlayerbotAI* ai) : BoolCalculatedValue(ai, "can move around", 2) {}
-        virtual bool Calculate() override
+
+        // Trade, group readiness and a crafting cast hold every voluntary move.
+        // GROUP_TRAVEL_SHARE_20261127: also used by "choose group travel
+        // target", which copies the leader's own trip and so is not held back
+        // by the wander leash below.
+        static bool BaseAllows(PlayerbotAI* ai)
         {
-            if (bot->GetTradeData())
+            AiObjectContext* context = ai->GetAiObjectContext();
+            if (ai->GetBot()->GetTradeData())
                 return false;
 
             if (!AI_VALUE(bool, "group ready"))
@@ -20,12 +43,20 @@ namespace ai
             if (AI_VALUE2(bool, "trigger active", "castnc"))
                 return false;
 
+            return true;
+        }
+
+        virtual bool Calculate() override
+        {
+            if (!BaseAllows(ai))
+                return false;
+
             if (ai->HasStrategy("wander", BotState::BOT_STATE_NON_COMBAT))
             {
                 float dist = AI_VALUE2(float, "distance", "master target");
-                bool wanderTooFar = dist > ai->GetRange("wandermax");
-
-                if (wanderTooFar)
+                // MAP_AWARE_DISTANCE_20261127: no leash towards a master on
+                // another map (it used to block this bot for good).
+                if (WanderLeashBlocks(true, UnitOnOtherMap(bot, AI_VALUE(Unit*, "master target")), dist, ai->GetRange("wandermax")))
                     return false;
             }
 
@@ -80,7 +111,9 @@ namespace ai
     {
     public:
         CanBuyValue(PlayerbotAI* ai) : BoolCalculatedValue(ai, "can buy", 2) {}
-        virtual bool Calculate() override { return ai->HasStrategy("rpg vendor", BotState::BOT_STATE_NON_COMBAT) && !AI_VALUE(bool, "should repair") && AI_VALUE(uint8, "bag space") < 90 && !AI_VALUE(bool, "can get mail") && (AI_VALUE2(uint32, "free money for", (uint32)NeedMoneyFor::ammo) || AI_VALUE2(uint32, "free money for", (uint32)NeedMoneyFor::consumables) || AI_VALUE2(uint32, "free money for", (uint32)NeedMoneyFor::gear) || AI_VALUE2(uint32, "free money for", (uint32)NeedMoneyFor::tradeskill)); };
+        virtual bool Calculate() override { return ai->HasStrategy("rpg vendor", BotState::BOT_STATE_NON_COMBAT) && !AI_VALUE(bool, "should repair") && AI_VALUE(uint8, "bag space") < 90 && !AI_VALUE(bool, "can get mail") && (AI_VALUE2(uint32, "free money for", (uint32)NeedMoneyFor::ammo) || AI_VALUE2(uint32, "free money for", (uint32)NeedMoneyFor::consumables) || AI_VALUE2(uint32, "free money for", (uint32)NeedMoneyFor::gear) || AI_VALUE2(uint32, "free money for", (uint32)NeedMoneyFor::tradeskill)
+            // QUEST_VENDOR_BUY_C2_20261025: organic TESTBOTs only; evaluated last, so only when every reserve check above is 0.
+            || OrganicHasAffordableQuestVendorItem(bot)); };
     };
 
     class ShouldAHSellValue : public ShouldSellValue

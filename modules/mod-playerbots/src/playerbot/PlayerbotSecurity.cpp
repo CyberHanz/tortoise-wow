@@ -14,7 +14,7 @@ PlayerbotSecurity::PlayerbotSecurity(Player* const bot) : bot(bot), account(0)
     }
 }
 
-PlayerbotSecurityLevel PlayerbotSecurity::LevelFor(Player* from, DenyReason* reason, bool ignoreGroup)
+PlayerbotSecurityLevel PlayerbotSecurity::LevelFor(Player* from, DenyReason* reason, bool ignoreGroup, bool playerLedInvite)
 {
 
     // Allow everything if request is from gm account
@@ -49,7 +49,7 @@ PlayerbotSecurityLevel PlayerbotSecurity::LevelFor(Player* from, DenyReason* rea
             return PlayerbotSecurityLevel::PLAYERBOT_SECURITY_DENY_ALL;
         }
 
-        if ((int)bot->GetLevel() - (int)from->GetLevel() > sPlayerbotAIConfig.levelCheck)
+        if (!playerLedInvite && (int)bot->GetLevel() - (int)from->GetLevel() > sPlayerbotAIConfig.levelCheck)
         {
             if (!bot->GetGuildId() || bot->GetGuildId() != from->GetGuildId())
             {
@@ -151,7 +151,12 @@ PlayerbotSecurityLevel PlayerbotSecurity::LevelFor(Player* from, DenyReason* rea
 bool PlayerbotSecurity::CheckLevelFor(PlayerbotSecurityLevel level, bool silent, Player* from, bool ignoreGroup)
 {
     DenyReason reason = DenyReason::PLAYERBOT_DENY_NONE;
-    PlayerbotSecurityLevel realLevel = LevelFor(from, &reason, ignoreGroup);
+    Group* const invitation = bot->GetGroupInvite();
+    // The first accepted invite creates the party that a player can convert
+    // to a raid. Keep this exception limited to that leader's actual invite.
+    bool const playerLedInvite = level == PlayerbotSecurityLevel::PLAYERBOT_SECURITY_INVITE && from &&
+        invitation && invitation->IsLeader(from->GetObjectGuid()) && IsRealPlayer(from);
+    PlayerbotSecurityLevel realLevel = LevelFor(from, &reason, ignoreGroup, playerLedInvite);
     if (realLevel >= level || from == bot)
         return true;
 

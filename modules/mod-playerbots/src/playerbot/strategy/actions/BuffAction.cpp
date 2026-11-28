@@ -3,6 +3,7 @@
 #include "BuffAction.h"
 
 #include "playerbot/strategy/values/ItemCountValue.h"
+#include "playerbot/strategy/values/ItemUsageValue.h"
 
 using namespace ai;
 
@@ -28,6 +29,9 @@ public:
             proto->SubClass != ITEM_SUBCLASS_FOOD &&
             proto->SubClass != ITEM_SUBCLASS_CONSUMABLE_OTHER &&
             proto->SubClass != ITEM_SUBCLASS_ITEM_ENHANCEMENT)
+            return true;
+
+        if (ItemUsageValue::IsQuestItemProtectedFromUse(bot, proto->ItemId)) // QUEST_ITEM_PROTECT_20261102
             return true;
 
         for (int i=0; i<MAX_ITEM_PROTO_SPELLS; i++)

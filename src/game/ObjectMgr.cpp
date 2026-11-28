@@ -5338,6 +5338,14 @@ void ObjectMgr::LoadGraveyardZones()
     while (result->NextRow());
 }
 
+// GRAVEYARD_SAFETY_FIX_20261115: shared by native resurrection and bot planning.
+// A null destination means the player revives at the interaction position.
+WorldSafeLocsEntry const* ObjectMgr::GetSpiritResurrectionDestination(WorldSafeLocsEntry const* corpseGrave,
+    float x, float y, float z, uint32 mapId, Team team)
+{
+    return corpseGrave && corpseGrave != GetClosestGraveYard(x, y, z, mapId, team) ? corpseGrave : nullptr;
+}
+
 WorldSafeLocsEntry const *ObjectMgr::GetClosestGraveYard(float x, float y, float z, uint32 MapId, Team team)
 {
     // search for zone associated closest graveyard

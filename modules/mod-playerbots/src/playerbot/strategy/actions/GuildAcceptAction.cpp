@@ -66,17 +66,10 @@ bool GuildAcceptAction::Execute(Event& event)
         accept = false;
     }
 
-    if (accept && sPlayerbotAIConfig.inviteChat && sServerFacade.GetDistance2d(bot, inviter) < sPlayerbotAIConfig.spellDistance * 1.5 && GetBotAI(inviter) && (sRandomPlayerbotMgr.IsFreeBot(bot) || !ai->HasActivePlayerMaster()))
-    {
-        if (urand(0, 3))
-            bot->Say(BOT_TEXT2("Sounds good %name sign me up!", placeholders), (bot->GetTeam() == ALLIANCE ? LANG_COMMON : LANG_ORCISH));
-        else
-            bot->Say(BOT_TEXT2("I would love to join!", placeholders), (bot->GetTeam() == ALLIANCE ? LANG_COMMON : LANG_ORCISH));
-    }
-
     WorldPacket packet;
     if (accept)
     {
+        // DISABLE_INVITE_THANKS_20261115: Accept guild invites silently.
         bot->GetSession()->HandleGuildAcceptOpcode(packet);
 
         TalentSpec::SetPublicNote(bot);

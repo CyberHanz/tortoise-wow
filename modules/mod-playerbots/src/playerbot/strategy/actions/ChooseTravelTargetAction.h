@@ -4,10 +4,16 @@
 #include "MovementActions.h"
 #include "GenericActions.h"
 #include "playerbot/TravelMgr.h"
+#include "playerbot/TravelReportPurpose.h" // HUNTER_AMMO_FIX_C2_20261018
 
 namespace ai
 {
     const std::vector<uint32> travelPartitions = { 100, 250, 500, 1000, 2000, 3000, 4000, 5000, 6000, 10000, 50000, 100000, 500000 };
+
+    namespace QuestLevelingDiag
+    {
+        struct TravelApplyNote;
+    }
 
     class ChooseTravelTargetAction : public Action {
     public:
@@ -15,11 +21,20 @@ namespace ai
 
         virtual bool Execute(Event& event) override;
         virtual bool isUseful() override;
-        static void ReportTravelTarget(Player* bot, Player* requester, TravelTarget* newTarget, TravelTarget* oldTarget);
+        // HUNTER_AMMO_FIX_C2_20261018: reportPurpose, when not empty, is the
+        // purpose named in the report (travel_map.csv). Empty keeps the old
+        // behaviour: the purpose of the search just consumed. Only Execute
+        // reports a target from that search; everyone else passes
+        // ReportPurposeFor(<source>, destination).
+        static void ReportTravelTarget(Player* bot, Player* requester, TravelTarget* newTarget, TravelTarget* oldTarget, const std::string& reportPurpose = std::string());
+        static std::string ReportPurposeFor(travel_report_purpose::ReportSource source, TravelDestination* destination);
     protected:
-        void setNewTarget(Player* requester, TravelTarget* newTarget, TravelTarget* oldTarget);        
+        void setNewTarget(Player* requester, TravelTarget* newTarget, TravelTarget* oldTarget, const std::string& reportPurpose = std::string());
 
-        bool SetBestTarget(Player* requester, TravelTarget* target, PartitionedTravelList& travelPartitions, bool onlyActive = true);
+        // GROUP_FOLLOWER_TRAVEL_GUARD_FIX_20261119: groupCopy = the points are
+        // group members' targets; they are judged with this bot's own area
+        // gate and RouteSafety destination check (GroupTravelLevelGuard.h).
+        bool SetBestTarget(Player* requester, TravelTarget* target, PartitionedTravelList& travelPartitions, bool onlyActive = true, QuestLevelingDiag::TravelApplyNote* note = nullptr, bool groupCopy = false);
     public:
         static DestinationList FindDestination(PlayerTravelInfo info, std::string name, bool zones = true, bool npcs = true, bool quests = true, bool mobs = true, bool bosses = true, bool gather = true);
     private:
@@ -64,9 +79,12 @@ namespace ai
     class RequestTravelTargetAction : public Action, public Qualified {
     public:
         RequestTravelTargetAction(PlayerbotAI* ai, std::string name = "request travel target") : Action(ai, name), Qualified() {}
+    protected:
+        // CLASS_QUEST_TRAINER_PLAN_20261121: the named and quest requests call
+        // this after their own interrupt check.
+        virtual bool isUseful() override;
     private:
         virtual bool Execute(Event& event) override;
-        virtual bool isUseful() override;
         virtual bool isAllowed() const;
     };
 
@@ -76,6 +94,7 @@ namespace ai
     private:
         virtual bool Execute(Event& event) override;
         virtual bool isAllowed() const override;
+        virtual bool isUseful() override;
     };
 
     class RequestQuestTravelTargetAction : public RequestTravelTargetAction {
@@ -84,6 +103,7 @@ namespace ai
     private:
         virtual bool Execute(Event& event) override;
         virtual bool isAllowed() const override;
+        virtual bool isUseful() override;
     };
 
     class FocusTravelTargetAction : public ChatCommandAction {

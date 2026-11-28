@@ -1473,6 +1473,14 @@ void HunterManualAspectStrategy::InitNonCombatTriggers(std::list<TriggerNode*>& 
 void HunterPetStrategy::InitCombatTriggers(std::list<TriggerNode*>& triggers)
 {
     triggers.push_back(new TriggerNode(
+        "call pet needed",
+        NextAction::array(0, new NextAction("call pet", ACTION_HIGH + 2), NULL)));
+
+    triggers.push_back(new TriggerNode(
+        "hunters pet dead",
+        NextAction::array(0, new NextAction("revive pet", ACTION_HIGH + 1), NULL)));
+
+    triggers.push_back(new TriggerNode(
         "hunters pet low health",
         NextAction::array(0, new NextAction("mend pet", ACTION_HIGH), NULL)));
 }
@@ -1480,8 +1488,8 @@ void HunterPetStrategy::InitCombatTriggers(std::list<TriggerNode*>& triggers)
 void HunterPetStrategy::InitNonCombatTriggers(std::list<TriggerNode*>& triggers)
 {
     triggers.push_back(new TriggerNode(
-        "no pet",
-        NextAction::array(0, new NextAction("call pet", ACTION_NORMAL + 2), NULL)));
+        "call pet needed",
+        NextAction::array(0, new NextAction("call pet", ACTION_HIGH + 2), NULL)));
 
     triggers.push_back(new TriggerNode(
         "pet not happy",
@@ -1493,7 +1501,7 @@ void HunterPetStrategy::InitNonCombatTriggers(std::list<TriggerNode*>& triggers)
 
     triggers.push_back(new TriggerNode(
         "hunters pet dead",
-        NextAction::array(0, new NextAction("revive pet", ACTION_NORMAL + 1), NULL)));
+        NextAction::array(0, new NextAction("revive pet", ACTION_HIGH + 1), NULL)));
 
     triggers.push_back(new TriggerNode(
         "often",

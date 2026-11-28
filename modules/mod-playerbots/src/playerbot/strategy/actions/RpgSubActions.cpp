@@ -12,19 +12,294 @@
 #include "GuildCreateActions.h"
 #include "SocialMgr.h"
 #include "playerbot/TravelMgr.h"
+#include "playerbot/FacilityVisit.h" // FACILITY_VISIT_20261030
+#include "playerbot/RpgRepeatGuard.h" // RPG_REPEAT_GUARD_20261122
+#include "playerbot/QuestProbeDiag.h"
 #include "PlayerbotChatAI.h"
 #include "playerbot/PlayerbotLLMInterface.h"
+#include "playerbot/BotChatBudget.h"
+#include "playerbot/TurnInReliable.h" // TURNIN_RELIABLE_N1_20261025
+#include "playerbot/FollowerTurnIn.h" // FOLLOWER_TURNIN_V4_20261029
+#include "playerbot/QuestTakerSelection.h" // LOW_ACTIVITY_FIX_20261104
+#include "playerbot/strategy/values/QuestValues.h" // QUEST_TURNIN_DIAG_20261027: DialogStatusValue
 
 
 using namespace ai;
 
+// FACILITY_VISIT_20261030 (FacilityVisit.h)
+void ai::NoteFacilityRpgAction(PlayerbotAI* ai, std::string const& actionName, bool success)
+{
+    if (!facility_visit::IsFacilityAction(actionName))
+        return;
+
+    AiObjectContext* context = ai->GetAiObjectContext();
+    TravelTarget* travel = AI_VALUE(TravelTarget*, "travel target");
+    if (!travel || travel->GetStatus() != TravelStatus::TRAVEL_STATUS_WORK || travel->FacilityKind() == facility_visit::Kind::None)
+        return;
+
+    GuidPosition const target = AI_VALUE(GuidPosition, "rpg target");
+    if (!travel->GetEntry() || target.GetEntry() != (uint32)std::abs(travel->GetEntry()))
+        return;
+
+    travel->NoteFacilityAction(actionName, success);
+}
+
+// LOW_ACTIVITY_FIX_20261104: end an own quest taker trip that is invalid for
+// this bot (target_mismatch at the trip npc and the destination no longer
+// active by its own quest status, QuestTakerSelection.h). The existing quest
+// travel recovery memory counts it, so the taker is suppressed after repeats;
+// IsActive already keeps it out of the next search. Cheap checks first.
+static void LowActivityEndInvalidTakerTrip(PlayerbotAI* ai, GuidPosition const& target)
+{
+    if (!ai || ai->HasRealPlayerMaster() || (!target.IsCreature() && !target.IsGameObject()))
+        return;
+
+    AiObjectContext* context = ai->GetAiObjectContext();
+    TravelTarget* travel = AI_VALUE(TravelTarget*, "travel target");
+    if (!travel)
+        return;
+
+    QuestRelationTravelDestination const* relation = dynamic_cast<QuestRelationTravelDestination const*>(travel->GetDestination());
+    if (!relation || relation->GetPurpose() != TravelDestinationPurpose::QuestTaker)
+        return;
+
+    int32 const entry = target.IsCreature() ? (int32)target.GetEntry() : -1 * (int32)target.GetEntry();
+    if (entry != travel->GetEntry())
+        return;
+
+    TravelStatus const status = travel->GetStatus();
+    bool const tripActive = status == TravelStatus::TRAVEL_STATUS_TRAVEL || status == TravelStatus::TRAVEL_STATUS_WORK;
+    bool const targetMatch = organic_turnin::IsOwnQuestRpgTarget(travel->GetEntry(), entry, true, tripActive);
+    if (targetMatch || travel->IsGroupCopy() || travel->IsForced())
+        return;
+
+    Player* bot = ai->GetBot();
+    bool const stillActive = relation->IsActive(bot, PlayerTravelInfo(bot));
+    if (!ai::EndInvalidTakerTrip(true, true, true, targetMatch, false, false, stillActive))
+        return;
+
+    travel->NoteQuestTravelFailure(quest_travel_recovery::Failure::Unreachable, "invalid_taker");
+    travel->SetStatus(TravelStatus::TRAVEL_STATUS_EXPIRED);
+}
+
 void RpgHelper::BeforeExecute()
 {
+    LowActivityEndInvalidTakerTrip(ai, guidP()); // LOW_ACTIVITY_FIX_20261104
+
+    // QUEST_TURNIN_DIAG_20261027: before anything changes; organic only, cheap
+    // checks first (switch, owner), throttled per bot.
+    if (owner && sPlayerbotAIConfig.organicQuestDiag && IsOrganicRpgBot(ai))
+        QuestTurnInDiag();
+
     bot->SetSelectionGuid(guidP());
 
     setFacingTo(guidP());
 
     setFacing(guidP());
+}
+
+// TURNIN_RELIABLE_N1_20261025
+bool ai::IsOrganicRpgBot(PlayerbotAI* ai)
+{
+    Player* bot = ai->GetBot();
+    return bot && bot->GetSession() && !ai->HasRealPlayerMaster() &&
+        sPlayerbotAIConfig.IsOrganicCreateBotAccount(bot->GetSession()->GetAccountId());
+}
+
+bool RpgHelper::HasValidTurnIn()
+{
+    GuidPosition target = guidP();
+    if (!target.IsCreature() && !target.IsGameObject())
+        return false;
+
+    int32 const entry = target.IsCreature() ? (int32)target.GetEntry() : -1 * (int32)target.GetEntry();
+    return AI_VALUE2(bool, "can turn in quest npc", entry);
+}
+
+int32 RpgHelper::TurnInFailures()
+{
+    return AI_VALUE2(int32, "manual int", "turnin keep");
+}
+
+// QUEST_TURNIN_PRIO_20261027
+bool ai::OrganicOwnQuestRpgTarget(PlayerbotAI* ai, bool& questStepValid)
+{
+    questStepValid = false;
+    AiObjectContext* context = ai->GetAiObjectContext();
+
+    GuidPosition target = AI_VALUE(GuidPosition, "rpg target");
+    if (!target.IsCreature() && !target.IsGameObject())
+        return false;
+
+    TravelTarget* travel = AI_VALUE(TravelTarget*, "travel target");
+    if (!travel)
+        return (questStepValid = FollowerTurnInActiveTarget(ai, target)); // FOLLOWER_TURNIN_V4_20261029
+
+    QuestRelationTravelDestination const* relation = dynamic_cast<QuestRelationTravelDestination const*>(travel->GetDestination());
+    bool const taker = relation && relation->GetPurpose() == TravelDestinationPurpose::QuestTaker;
+    bool const giver = relation && relation->GetPurpose() == TravelDestinationPurpose::QuestGiver;
+    TravelStatus const status = travel->GetStatus();
+    bool const tripActive = status == TravelStatus::TRAVEL_STATUS_TRAVEL || status == TravelStatus::TRAVEL_STATUS_WORK;
+
+    int32 const entry = target.IsCreature() ? (int32)target.GetEntry() : -1 * (int32)target.GetEntry();
+    if (!organic_turnin::IsOwnQuestRpgTarget(travel->GetEntry(), entry, taker || giver, tripActive))
+    {
+        // FOLLOWER_TURNIN_V4_20261029: a follower has no own taker trip; its
+        // valid in-range taker counts as its quest target (hand-in first).
+        if (FollowerTurnInActiveTarget(ai, target))
+        {
+            questStepValid = true;
+            return true;
+        }
+        return false;
+    }
+
+    questStepValid = taker ? AI_VALUE2(bool, "can turn in quest npc", entry) : AI_VALUE2(bool, "can accept quest npc", entry);
+    return true;
+}
+
+// FOLLOWER_TURNIN_V4_20261029 (FollowerTurnIn.h)
+bool ai::FollowerTurnInApplies(PlayerbotAI* ai)
+{
+    Player* bot = ai->GetBot();
+    Group* group = bot ? bot->GetGroup() : nullptr;
+    if (!group) // cheap checks first: solo bots and leaders return here
+        return false;
+
+    bool const leader = group->IsLeader(bot->GetObjectGuid());
+    if (leader)
+        return false;
+
+    return follower_turnin::Applies(IsOrganicRpgBot(ai), ai->HasRealPlayerMaster(), true, leader);
+}
+
+bool ai::FollowerTurnInTargetValid(PlayerbotAI* ai, GuidPosition target)
+{
+    if (!target.IsCreature() && !target.IsGameObject())
+        return false;
+
+    Player* bot = ai->GetBot();
+    if (target.getMapId() != bot->GetMapId())
+        return false;
+
+    Player* leader = ai->GetGroupMaster();
+    if (!leader || leader == bot || leader->GetMapId() != bot->GetMapId() || !leader->IsInWorld())
+        return false;
+
+    // Distances first; the hand-in lookup only for a taker in range.
+    if (!follower_turnin::CandidateValid(true, target.distance(bot), bot->GetDistance(leader)))
+        return false;
+
+    if (target.IsHostileTo(bot))
+        return false;
+
+    AiObjectContext* context = ai->GetAiObjectContext();
+    int32 const entry = target.IsCreature() ? (int32)target.GetEntry() : -1 * (int32)target.GetEntry();
+    return AI_VALUE2(bool, "can turn in quest npc", entry);
+}
+
+bool ai::FollowerTurnInActiveTarget(PlayerbotAI* ai, GuidPosition target)
+{
+    if (!FollowerTurnInApplies(ai))
+        return false;
+
+    AiObjectContext* context = ai->GetAiObjectContext();
+    bool const keep = organic_turnin::KeepActive(AI_VALUE2(int32, "manual int", "turnin keep"));
+    return follower_turnin::ActiveTarget(true, keep, keep && FollowerTurnInTargetValid(ai, target));
+}
+
+GuidPosition ai::FollowerTurnInPick(PlayerbotAI* ai)
+{
+    if (!FollowerTurnInApplies(ai))
+        return GuidPosition();
+
+    AiObjectContext* context = ai->GetAiObjectContext();
+    bool const keep = organic_turnin::KeepActive(AI_VALUE2(int32, "manual int", "turnin keep"));
+    bool const due = follower_turnin::PickDue(WorldTimer::getMSTime(), uint32(AI_VALUE2(int32, "manual int", "follower turnin ms")));
+    if (!keep || !due)
+        return GuidPosition();
+
+    Player* bot = ai->GetBot();
+    std::set<ObjectGuid>& ignoreList = AI_VALUE(std::set<ObjectGuid>&, "ignore rpg target");
+    GuidPosition best;
+    float bestDistance = 0.0f;
+    for (ObjectGuid const& guid : AI_VALUE(std::list<ObjectGuid>, "possible rpg targets"))
+    {
+        if (!guid.IsCreature() && !guid.IsGameObject())
+            continue;
+
+        if (ignoreList.find(guid) != ignoreList.end()) // a target given up on stays ignored
+            continue;
+
+        GuidPosition candidate(guid, bot->GetMapId(), bot->GetInstanceId());
+        if (!candidate || !FollowerTurnInTargetValid(ai, candidate))
+            continue;
+
+        float const distance = candidate.distance(bot);
+        if (!best || distance < bestDistance)
+        {
+            best = candidate;
+            bestDistance = distance;
+        }
+    }
+
+    return follower_turnin::DirectPick(true, bool(best), keep, due) ? best : GuidPosition();
+}
+
+void ai::FollowerTurnInNotePick(PlayerbotAI* ai)
+{
+    AiObjectContext* context = ai->GetAiObjectContext();
+    uint32 const now = WorldTimer::getMSTime();
+    SET_AI_VALUE2(int32, "manual int", "follower turnin ms", int32(now ? now : 1));
+}
+
+// QUEST_TURNIN_DIAG_20261027
+void RpgHelper::QuestTurnInDiag()
+{
+    TravelTarget* travel = AI_VALUE(TravelTarget*, "travel target");
+    QuestRelationTravelDestination const* relation = travel ? dynamic_cast<QuestRelationTravelDestination const*>(travel->GetDestination()) : nullptr;
+    if (!relation)
+        return;
+
+    GuidPosition target = guidP();
+    if (!target.IsCreature() && !target.IsGameObject())
+        return;
+
+    int32 const entry = target.IsCreature() ? (int32)target.GetEntry() : -1 * (int32)target.GetEntry();
+    // Only at the own quest giver/taker (the npc of the active trip).
+    if (entry != travel->GetEntry())
+        return;
+
+    uint32 const now = WorldTimer::getMSTime();
+    int32 const last = AI_VALUE2(int32, "manual int", "turnin diag ms");
+    if (!organic_turnin::TurnInDiagDue(now, uint32(last), organic_turnin::TURNIN_DIAG_INTERVAL_MS))
+        return;
+    SET_AI_VALUE2(int32, "manual int", "turnin diag ms", int32(now ? now : 1));
+
+    bool const taker = relation->GetPurpose() == TravelDestinationPurpose::QuestTaker;
+    uint32 const questId = relation->GetQuestId();
+    bool questStepValid = false;
+    bool const own = OrganicOwnQuestRpgTarget(ai, questStepValid);
+    bool const canTurnIn = AI_VALUE2(bool, "can turn in quest npc", entry);
+    bool const canAccept = AI_VALUE2(bool, "can accept quest npc", entry);
+
+    auto const it = bot->getQuestStatusMap().find(questId);
+    bool const known = it != bot->getQuestStatusMap().end();
+    bool const complete = known && it->second.m_status == QUEST_STATUS_COMPLETE;
+    bool const rewarded = known && it->second.m_rewarded;
+    float const distance = AI_VALUE2(float, "distance", "rpg target");
+    std::string const chosen = owner->getName();
+
+    char const* reason = organic_turnin::NoQuestStepReason(own, taker, canTurnIn, canAccept, complete, rewarded,
+        bot->IsInCombat(), distance, INTERACTION_DISTANCE * 1.5f, organic_turnin::IsQuestRpgAction(chosen));
+
+    Log::Instance().out(LOG_BOT_DIAG, "[QuestTurnInDiag] event=rpg_at_quest_target bot=%s guid=%u level=%u quest=%u entry=%d kind=%s action=\"%s\" relevance=%.4f prio=%u canTurnIn=%u canAccept=%u dialog=%u qstatus=%u rewarded=%u dist=%.1f combat=%u travelStatus=%u next=\"%s\" turninKeep=%d reason=%s map=%u x=%.1f y=%.1f",
+        bot->GetName(), bot->GetGUIDLow(), bot->GetLevel(), questId, entry, taker ? "taker" : "giver",
+        chosen.c_str(), owner->getRelevance(), (own && questStepValid) ? 1u : 0u, canTurnIn ? 1u : 0u, canAccept ? 1u : 0u,
+        DialogStatusValue::getDialogStatus(bot, entry, 0), known ? uint32(it->second.m_status) : 0u, rewarded ? 1u : 0u,
+        distance, bot->IsInCombat() ? 1u : 0u, uint32(travel->GetStatus()),
+        AI_VALUE(std::string, "next rpg action").c_str(), TurnInFailures(), reason,
+        bot->GetMapId(), bot->GetPositionX(), bot->GetPositionY());
 }
 
 void RpgHelper::AfterExecute(bool doDelay, bool waitForGroup, std::string nextAction)
@@ -33,14 +308,55 @@ void RpgHelper::AfterExecute(bool doDelay, bool waitForGroup, std::string nextAc
     if (ai->HasRealPlayerMaster() || bot->GetGroup())
         goToDifferentTargetChance = 30;
 
+    // TURNIN_RELIABLE_N1_20261025: the roll is made exactly as before; only when
+    // it hits does an organic bot with a valid hand-in here keep "rpg".
     if (nextAction == "rpg" && urand(0, 100) < goToDifferentTargetChance)
-        nextAction = "rpg cancel"; 
+    {
+        bool const organic = IsOrganicRpgBot(ai); // others: no hand-in lookup at all
+        if (organic_turnin::AllowCancelRoll(organic, organic && HasValidTurnIn(), organic ? TurnInFailures() : 0))
+            nextAction = "rpg cancel";
+        else
+            ai::botdiag::TraceBehavior(ai, "rpg_turnin_keep", "cancel roll skipped");
+    }
     
     SET_AI_VALUE(std::string, "next rpg action", nextAction);
     ai::botdiag::TraceBehavior(ai, "rpg_next", nextAction.c_str());
 
     if(doDelay)
         setDelay(waitForGroup);
+}
+
+// RPG_REPEAT_GUARD_20261122 (RpgRepeatGuard.h): idle time per rpg target in
+// two manual ints; time-based, so hibernated bots (one update per ~14.5 s)
+// end their visit at the same wall-clock limit as responsive ones.
+static uint32 RpgIdleTargetKey(GuidPosition const& guidP)
+{
+    uint64 const raw = guidP.GetRawValue();
+    uint32 const key = uint32(raw ^ (raw >> 32));
+    return key ? key : 1;
+}
+
+void RpgHelper::AfterIdleExecute()
+{
+    uint32 const now = uint32(time(nullptr));
+    rpg_repeat::IdleStep const step = rpg_repeat::NoteIdleAction(
+        uint32(AI_VALUE2(int32, "manual int", "rpg idle target")), uint32(AI_VALUE2(int32, "manual int", "rpg idle since")),
+        RpgIdleTargetKey(guidP()), now, sPlayerbotAIConfig.rpgMaxIdleTime);
+    SET_AI_VALUE2(int32, "manual int", "rpg idle target", int32(step.target));
+    SET_AI_VALUE2(int32, "manual int", "rpg idle since", int32(step.since));
+
+    if (step.cancel)
+    {
+        // Same hand-in keep as the native cancel roll (TURNIN_RELIABLE_N1).
+        bool const organic = IsOrganicRpgBot(ai);
+        if (organic_turnin::AllowCancelRoll(organic, organic && HasValidTurnIn(), organic ? TurnInFailures() : 0))
+        {
+            AfterExecute(true, false, "rpg cancel");
+            return;
+        }
+    }
+
+    AfterExecute();
 }
 
 void RpgHelper::setFacingTo(GuidPosition guidPosition)
@@ -106,6 +422,21 @@ void RpgHelper::setDelay(bool waitForGroup)
         ai->SetActionDuration(sPlayerbotAIConfig.rpgDelay / 5);
 }
 
+// QUEST_RPG_FOCUS_R6_20261024 (OrganicQuestCycle.h): an organic TESTBOT on its
+// own (no group, no real player master) waits RpgDelay / 5 after a quest
+// accept or hand-in, like a group member. setDelay already ran; RNDBOT,
+// group leaders (they wait for the group) and real-master bots keep it.
+void RpgHelper::setQuestDelay()
+{
+    if (ai->HasRealPlayerMaster() || bot->GetGroup() || !bot->GetSession())
+        return;
+
+    if (!sPlayerbotAIConfig.IsOrganicCreateBotAccount(bot->GetSession()->GetAccountId()))
+        return;
+
+    ai->SetActionDuration(organic_quest::QuestRpgDelayMs(true, sPlayerbotAIConfig.rpgDelay));
+}
+
 bool RpgEmoteAction::Execute(Event& event)
 {
     rpg->BeforeExecute();
@@ -133,7 +464,7 @@ bool RpgEmoteAction::Execute(Event& event)
     bot->HandleEmoteCommand(type);
 
     if (type != TEXTEMOTE_CHICKEN)
-        rpg->AfterExecute();
+        rpg->AfterIdleExecute(); // RPG_REPEAT_GUARD_20261122
     else if(unit && !bot->GetNPCIfCanInteractWith(rpg->guidP(), UNIT_NPC_FLAG_QUESTGIVER) && AI_VALUE(TravelTarget*, "travel target")->GetEntry() == 620)
         rpg->AfterExecute(true,false, "rpg emote");
 
@@ -148,7 +479,23 @@ bool RpgCancelAction::Execute(Event& event)
     rpg->OnCancel();
 
     if (!urand(0,3) || AI_VALUE(GuidPosition, "rpg target").GetEntry() != AI_VALUE(TravelTarget*, "travel target")->GetEntry() || AI_VALUE(TravelTarget*, "travel target")->GetStatus() != TravelStatus::TRAVEL_STATUS_WORK) //1 out of 4 to ignore current travel target after cancel.
-        AI_VALUE(std::set<ObjectGuid>&, "ignore rpg target").insert(AI_VALUE(GuidPosition, "rpg target")); 
+    {
+        // TURNIN_RELIABLE_N1_20261025: an organic bot does not ignore a giver it
+        // can hand a quest in to now (bounded by the keep counter).
+        bool const organic = IsOrganicRpgBot(ai); // others: no hand-in lookup at all
+        if (organic_turnin::AllowIgnoreOnCancel(organic, organic && rpg->HasValidTurnIn(), organic ? rpg->TurnInFailures() : 0))
+            AI_VALUE(std::set<ObjectGuid>&, "ignore rpg target").insert(AI_VALUE(GuidPosition, "rpg target")); 
+        else
+            ai::botdiag::TraceBehavior(ai, "rpg_turnin_keep", "ignore skipped");
+    }
+
+    // RPG_REPEAT_GUARD_20261122: remember the target left (bounded, expires
+    // after RpgRevisitDelay s) so an idle visit is not chosen again at once;
+    // the idle clock starts over at the next target.
+    if (GuidPosition const left = AI_VALUE(GuidPosition, "rpg target"))
+        AI_VALUE(rpg_repeat::RecentTargets&, "rpg recent targets").Note(left.GetRawValue(), uint32(time(nullptr)), sPlayerbotAIConfig.rpgRevisitDelay);
+    RESET_AI_VALUE2(int32, "manual int", "rpg idle target");
+    RESET_AI_VALUE2(int32, "manual int", "rpg idle since");
 
     RESET_AI_VALUE(GuidPosition, "rpg target"); rpg->AfterExecute(false, false, ""); DoDelay(); 
     RESET_AI_VALUE2(int32, "manual int", "rpg ai chat line");
@@ -156,6 +503,59 @@ bool RpgCancelAction::Execute(Event& event)
     
     return true;
 };
+
+// TURNIN_RELIABLE_N1_20261025
+void RpgEndQuestAction::OnQuestAction(bool done)
+{
+    if (!IsOrganicRpgBot(ai))
+        return;
+
+    int32 const failures = rpg->TurnInFailures();
+    int32 const next = organic_turnin::NextFailures(failures, done);
+    if (next != failures)
+        SET_AI_VALUE2(int32, "manual int", "turnin keep", next);
+
+    // QUEST_TURNIN_EXEC_DIAG_20261027: phase (b) executed + (c) rewarded in
+    // memory, for the own taker trip only; organic + OrganicQuestDiag, one line
+    // per bot per minute. Logging only, no behaviour change.
+    if (sPlayerbotAIConfig.organicQuestDiag)
+        LogEndQuestExec(done, failures, next);
+}
+
+// QUEST_TURNIN_EXEC_DIAG_20261027
+void RpgEndQuestAction::LogEndQuestExec(bool done, int32 keepBefore, int32 keepAfter)
+{
+    TravelTarget* travel = AI_VALUE(TravelTarget*, "travel target");
+    QuestRelationTravelDestination const* relation = travel ? dynamic_cast<QuestRelationTravelDestination const*>(travel->GetDestination()) : nullptr;
+    if (!relation || relation->GetPurpose() != TravelDestinationPurpose::QuestTaker)
+        return;
+
+    GuidPosition target = rpg->guidP();
+    int32 const entry = target.IsCreature() ? (int32)target.GetEntry() : -1 * (int32)target.GetEntry();
+    if (entry != travel->GetEntry())
+        return;
+
+    uint32 const now = WorldTimer::getMSTime();
+    int32 const last = AI_VALUE2(int32, "manual int", "turnin exec diag ms");
+    if (!organic_turnin::TurnInDiagDue(now, uint32(last), organic_turnin::TURNIN_DIAG_INTERVAL_MS))
+        return;
+    SET_AI_VALUE2(int32, "manual int", "turnin exec diag ms", int32(now ? now : 1));
+
+    uint32 const questId = relation->GetQuestId();
+    auto const it = bot->getQuestStatusMap().find(questId);
+    bool const known = it != bot->getQuestStatusMap().end();
+    bool const rewardedMem = known && it->second.m_rewarded;
+    Quest const* quest = sObjectMgr.GetQuestTemplate(questId);
+    // CanRewardQuest(quest, false) sends nothing; only asked when nothing was rewarded.
+    int const canReward = (!rewardedMem && quest) ? (bot->CanRewardQuest(quest, false) ? 1 : 0) : -1;
+
+    Log::Instance().out(LOG_BOT_DIAG, "[QuestTurnInDiag] event=end_quest_exec bot=%s guid=%u level=%u quest=%u entry=%d executed=%u rewardedMem=%u qstatusMem=%u canReward=%d choices=%u result=%s turninKeep=%d->%d xp=%u money=%u dist=%.1f map=%u x=%.1f y=%.1f",
+        bot->GetName(), bot->GetGUIDLow(), bot->GetLevel(), questId, entry, done ? 1u : 0u, rewardedMem ? 1u : 0u,
+        known ? uint32(it->second.m_status) : 0u, canReward, quest ? uint32(quest->GetRewChoiceItemsCount()) : 0u,
+        organic_turnin::EndQuestExecResult(done, rewardedMem), keepBefore, keepAfter,
+        bot->GetUInt32Value(PLAYER_XP), bot->GetMoney(), AI_VALUE2(float, "distance", "rpg target"),
+        bot->GetMapId(), bot->GetPositionX(), bot->GetPositionY());
+}
 
 bool RpgTaxiAction::Execute(Event& event)
 {
@@ -166,6 +566,10 @@ bool RpgTaxiAction::Execute(Event& event)
     ai->Unmount();
 
     uint32 node = sObjectMgr.GetNearestTaxiNode(guidP.getX(), guidP.getY(), guidP.getZ(), guidP.getMapId(), bot->GetTeam());
+
+    // RandomBotNativeTaxi: random bots pay their own fare; MovementAction::UseTaxi
+    // still credits it for a bot that has the gold or taxi cheat.
+    bool const paidFlight = sPlayerbotAIConfig.randomBotNativeTaxi && sRandomPlayerbotMgr.IsRandomBot(bot);
 
     std::vector<uint32> nodes;
     for (uint32 i = 0; i < sTaxiPathStore.GetNumRows(); ++i)
@@ -185,6 +589,10 @@ bool RpgTaxiAction::Execute(Event& event)
             // ObjectMgr::GetNearestTaxiNode.
             TaxiNodesEntry const* toNode = sObjectMgr.GetTaxiNodeEntry(entry->to);
             if (!toNode || !toNode->MountCreatureID[bot->GetTeam() == ALLIANCE ? 1 : 0])
+                continue;
+
+            // RandomBotNativeTaxi: an ambient flight is paid like a player's.
+            if (paidFlight && entry->price > bot->GetMoney())
                 continue;
 
             nodes.push_back(i);
@@ -218,9 +626,11 @@ bool RpgTaxiAction::Execute(Event& event)
     // Keep the existing ambient free-flight policy, but use the SAME native
     // eligibility/discovery adapter as purposeful travel. Restore funds on
     // rejection too; the former early return leaked the temporary credit.
-    bot->SetMoney(uint32(std::min<uint64>(uint64(money) + entry->price, UINT32_MAX)));
+    if (!paidFlight)
+        bot->SetMoney(uint32(std::min<uint64>(uint64(money) + entry->price, UINT32_MAX)));
     bool const activated = MovementAction::UseTaxi(ai, path, true, flightMaster);
-    bot->SetMoney(money);
+    if (!paidFlight)
+        bot->SetMoney(money);
     if (!activated)
     {
         sLog.outError("Bot %s cannot fly %u (%zu location available)", bot->GetName(), path, nodes.size());
@@ -485,24 +895,9 @@ bool RpgAIChatAction::RequestNewLines()
     if (!placeholders["<unit gossip>"].empty())
         prePrompt += " <unit name>: <unit gossip>";
 
-    switch (urand(0, 10))
-    {
-    case 0:
-        prePrompt += " <bot name> wants to ask <unit name> about the zone.";
-        break;
-    case 1:
-        prePrompt += " <bot name> wants to ask <unit name> about lore they know about.";
-        break;
-    case 2:
-        prePrompt += " <bot name> wants to ask <unit name> about recent events.";
-        break;
-    case 3:
-        prePrompt += " <bot name> wants to ask <unit name> about nearby npcs.";
-        break;
-    default:
-        prePrompt += " <bot name> wants to ask have a chat with <unit name>.";
-        break;
-    }
+    // BOT_CHAT_BUDGET_20261019: the old random "ask about the zone / lore /
+    // meaning of a chat" lines were not facts. The trigger sentences above
+    // are the only topic, and only when that trigger is actually active.
 
     std::string postPompt;
 
@@ -563,7 +958,31 @@ bool RpgAIChatAction::RequestNewLines()
         emoteTemplate = ChatReplyAction::GetPacketTemplate(SMSG_CHAT_RESTRICTED, CHAT_MSG_MONSTER_EMOTE, unit, bot);
     }
 
-    futPackets = std::async(std::launch::async, ChatReplyAction::GenerateResponsePackets, json, chatTemplate, emoteTemplate, systemTemplate, startPattern, endPattern, deletePattern, splitPattern, debug, std::string(), std::set<std::string>(), std::set<uint32>(), 0, 0, std::string(), false, std::string(), std::string(), std::string());
+    // BOT_CHAT_BUDGET_20261019: this NPC line counts toward the same four
+    // in-flight LLM generations as player and bot chat.
+    uint64_t const flightKey = bot->GetObjectGuid().GetRawValue();
+    // BOT_CHAT_BUDGET_FIX_20261019: NPC lines are background work and may
+    // hold at most kMaxBackgroundInFlight slots, so real players keep room.
+    if (!ai::bot_chat::Budget::Instance().TryAcquire(flightKey, false))
+        return false;
+
+    try
+    {
+        futPackets = std::async(std::launch::async, [flightKey, json, chatTemplate, emoteTemplate, systemTemplate, startPattern, endPattern, deletePattern, splitPattern, debug]()
+        {
+            struct Guard
+            {
+                uint64_t key;
+                ~Guard() { ai::bot_chat::Budget::Instance().Release(key); }
+            } guard{flightKey};
+            return ChatReplyAction::GenerateResponsePackets(json, chatTemplate, emoteTemplate, systemTemplate, startPattern, endPattern, deletePattern, splitPattern, debug, std::string(), std::set<std::string>(), std::set<uint32>(), 0, 0, std::string(), false, std::string(), std::string());
+        });
+    }
+    catch (...)
+    {
+        ai::bot_chat::Budget::Instance().Release(flightKey);
+        return false;
+    }
 
     if (!urand(0, 10))
         chatLine += urand(-2, 2) * 2;
@@ -932,6 +1351,16 @@ bool RpgItemAction::Execute(Event& event)
     if (used && !GetDuration())
     {
         SetDuration(sPlayerbotAIConfig.globalCoolDown);
+    }
+
+    if (!used)
+    {
+        TravelTarget* target = AI_VALUE(TravelTarget*, "travel target");
+        TravelDestination* dest = target ? target->GetDestination() : nullptr;
+        auto* questDest = dynamic_cast<QuestTravelDestination*>(dest);
+        if (questDest && quest_probe::Watched(questDest->GetQuestId()))
+            quest_probe::Note(bot, questDest->GetQuestId(), quest_probe::ItemFail,
+                target->GetPosition() ? target->Distance(bot) : -1.f, dest->GetEntry(), "RpgItem");
     }
 
     return used;

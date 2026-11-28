@@ -3,6 +3,7 @@
 #include "SellAction.h"
 #include "playerbot/strategy/ItemVisitors.h"
 #include "playerbot/strategy/values/ItemUsageValue.h"
+#include "playerbot/QuestChainGuards.h" // QUEST_ITEM_PROTECT_20261024
 
 using namespace ai;
 
@@ -35,6 +36,13 @@ bool SellAction::Execute(Event& event)
 
     std::string text = event.getParam();
 
+    // QUEST_ITEM_PROTECT_20261024: rpg sell and every other automatic sell keep quest items.
+    // Only a "sell" typed by a real player may still sell them.
+    Player* owner = event.getOwner();
+    bool const realPlayerCommand = event.getSource() != "rpg action" && owner &&
+        (!GetBotAI(owner) || GetBotAI(owner)->IsRealPlayer());
+    protectQuestItems = !realPlayerCommand;
+
     if (text == "*" || text.empty())
         text = "gray";
 
@@ -56,6 +64,9 @@ bool SellAction::Execute(Event& event)
             break;
     }
 
+    protectQuestItems = true; // QUEST_ITEM_PROTECT_20261024: other callers stay protected
+    if (soldItems)
+        ItemUsageValue::GearInventoryChanged(ai);
     return soldItems;
 }
 
@@ -94,6 +105,18 @@ bool SellAction::Sell(Player* requester, Item* item)
             continue;
         }
 
+        // GEAR_PIPELINE_W1_20261124: stale sell lists cannot discard a deferred upgrade.
+        if (protectQuestItems && ItemUsageValue::IsProtectedGear(bot, item))
+            continue;
+        // FUTURE_GEAR_20261022: protect the one chosen future GUID. Force-keep is unchanged.
+        if (ItemUsageValue::IsFutureGearKeeper(ai, item))
+            continue;
+
+        // QUEST_ITEM_PROTECT_20261024: second line of defence behind ITEM_USAGE_KEEP (the usage
+        // value can be up to 1 s stale when a quest turns COMPLETE).
+        if (questchain::BlocksAutoRemoval(ItemUsageValue::IsQuestItemReserved(bot, item->GetProto()->ItemId), !protectQuestItems))
+            break;
+
         ObjectGuid itemguid = item->GetObjectGuid();
         uint32 count = item->GetCount();
 
@@ -115,6 +138,7 @@ bool SellAction::Sell(Player* requester, Item* item)
             bot->PlayDistanceSound(120);
 
         didSell = true;
+        ItemUsageValue::InvalidateFutureGearCache(bot->GetGUIDLow());
 
         ai->TellPlayer(requester, out, PlayerbotSecurityLevel::PLAYERBOT_SECURITY_ALLOW_ALL, false);
         break;

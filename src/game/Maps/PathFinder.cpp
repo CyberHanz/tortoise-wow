@@ -21,11 +21,18 @@
 #include "GridMap.h"
 #include "Creature.h"
 #include "PathFinder.h"
+#include "UcRouteDiag.h"
+#include "BgAiMeasure.h" // AI_BATCH_PROFILE_20261105
 #include "Log.h"
 #include "Map.h"
 #include "Transport.h"
+#include "Player.h"
+#include "ScriptMgr.h"
+#include "SwimTerrainGuard.h" // SWIM_TERRAIN_GUARD_20261026
 
+#include <algorithm> // SWIM_TERRAIN_GUARD_20261026: std::max
 #include <array>
+#include <atomic>
 #include <tuple>
 
 #include "Detour/Include/DetourCommon.h"
@@ -44,11 +51,104 @@ auto NoMovementAreas = make_array<restricted_movement_t>(
     std::make_tuple(1u, 5129u, 5121u) // The Washing Shore, Tel'Abim
 );
 
+// BOT_STEEP_SLOPES_C1_20261002: see PathFinder.h. Read once per PathInfo.
+static std::atomic<bool> s_machineDrivenNoSteepSlopes{false};
+
+// A machine-driven player whose position resolves to a steep polygon is moved
+// to a non-steep polygon when one lies within this distance of that result.
+// It keeps a unit that stands on the edge of normal ground from being started
+// on the steep polygon next to it.
+#define STEEP_START_TIE_DIST 1.0f
+
+void PathInfo::SetMachineDrivenNoSteepSlopes(bool enable)
+{
+    s_machineDrivenNoSteepSlopes.store(enable, std::memory_order_relaxed);
+}
+
+bool PathInfo::IsMachineDrivenNoSteepSlopes()
+{
+    return s_machineDrivenNoSteepSlopes.load(std::memory_order_relaxed);
+}
+
+// SWIM_TERRAIN_GUARD_20261026: see PathFinder.h and SwimTerrainGuard.h.
+static std::atomic<PathInfo::SwimTerrainGuardPredicate> s_swimTerrainGuard{nullptr};
+
+void PathInfo::SetSwimTerrainGuard(SwimTerrainGuardPredicate predicate)
+{
+    s_swimTerrainGuard.store(predicate, std::memory_order_relaxed);
+}
+
+bool PathInfo::swimTerrainGuardActive() const
+{
+    if (!m_sourceUnit || m_transport || m_sourceUnit->GetTransport())
+        return false;
+    if (m_swimGuardState == 0)
+    {
+        SwimTerrainGuardPredicate const predicate = s_swimTerrainGuard.load(std::memory_order_relaxed);
+        m_swimGuardState = (predicate && m_sourceUnit->IsPlayer() && predicate(m_sourceUnit)) ? 2 : 1;
+    }
+    return m_swimGuardState == 2;
+}
+
+// Check the terrain floor with native WMO-liquid validation for buried samples.
+// FindCollisionModel still checks solid model geometry at the call sites.
+bool PathInfo::swimLineCutsTerrain(Vector3 const& from, Vector3 const& to) const
+{
+    TerrainInfo const* terrain = m_sourceUnit ? m_sourceUnit->GetTerrain() : nullptr;
+    if (!terrain)
+        return false;
+    return SwimTerrainGuard::CutsTerrain(from.x, from.y, from.z, to.x, to.y, to.z,
+        [terrain](float x, float y, float z) { return terrain->GetSwimGuardGround(x, y, z); });
+}
+
+// Swim up, along the water surface, and down again: the route a player swims
+// over a sandbank. Built only after the straight line was declined. Each leg
+// is checked against the heightmap and the vmap models; no navmesh query.
+bool PathInfo::buildSurfaceSwimPath(Vector3 const& start, Vector3 const& end)
+{
+    TerrainInfo const* terrain = m_sourceUnit ? m_sourceUnit->GetTerrain() : nullptr;
+    Map* map = m_sourceUnit ? m_sourceUnit->GetMap() : nullptr;
+    if (!terrain || !map)
+        return false;
+
+    GridMapLiquidData startLiquid, endLiquid;
+    if (!terrain->IsSwimmable(start.x, start.y, start.z, 1.5f, &startLiquid) ||
+        !terrain->IsSwimmable(end.x, end.y, end.z, 1.5f, &endLiquid))
+        return false;
+
+    // One yard under the surface, never below the end points themselves.
+    Vector3 up(start.x, start.y, std::max(start.z, startLiquid.level - 1.0f));
+    Vector3 over(end.x, end.y, std::max(end.z, endLiquid.level - 1.0f));
+
+    Vector3 const legs[4] = { start, up, over, end };
+    for (int i = 0; i < 3; ++i)
+    {
+        if ((legs[i + 1] - legs[i]).squaredLength() < 0.01f)
+            continue;
+        if (swimLineCutsTerrain(legs[i], legs[i + 1]) ||
+            map->FindCollisionModel(legs[i].x, legs[i].y, legs[i].z, legs[i + 1].x, legs[i + 1].y, legs[i + 1].z))
+            return false;
+    }
+
+    clear();
+    m_pathPoints.push_back(start);
+    for (int i = 1; i < 4; ++i)
+        if ((legs[i] - m_pathPoints.back()).squaredLength() >= 0.01f)
+            m_pathPoints.push_back(legs[i]);
+    if (m_pathPoints.size() < 2)
+        return false;
+    setActualEndPosition(end);
+    m_type = PathType(PATHFIND_NORMAL | PATHFIND_UNDERWATER);
+    return true;
+}
+
 ////////////////// PathInfo //////////////////
 PathInfo::PathInfo(const Unit* owner) :
     m_polyLength(0), m_type(PATHFIND_BLANK), m_useStraightPath(false), m_forceDestination(false),
     m_pointPathLimit(MAX_POINT_PATH_LENGTH), m_transport(nullptr), m_sourceUnit(owner),
-    m_navMesh(nullptr), m_navMeshQuery(nullptr), m_targetAllowedFlags(0)
+    m_navMesh(nullptr), m_navMeshQuery(nullptr), m_targetAllowedFlags(0),
+    m_machineDrivenNoSteep(false), m_smoothPathStalled(false),
+    m_swimGuardState(0), m_swimTerrainGuardHit(false) // SWIM_TERRAIN_GUARD_20261026
 {
     //DEBUG_FILTER_LOG(LOG_FILTER_PATHFINDING, "++ PathFinder::PathInfo for %u \n", m_sourceUnit->GetGUIDLow());
     createFilter();
@@ -72,6 +172,9 @@ void PathInfo::ResetForNewRequest()
     m_navMesh = nullptr;
     m_navMeshQuery = nullptr;
     m_targetAllowedFlags = 0;
+    m_smoothPathStalled = false;
+    m_swimGuardState = 0;          // SWIM_TERRAIN_GUARD_20261026
+    m_swimTerrainGuardHit = false;
     createFilter();
 }
 
@@ -107,6 +210,7 @@ bool PathInfo::calculate(Vector3 const& start, Vector3 dest, bool forceDest, boo
     }
 
     TurtleDiagnostics::Scope diagnosticPath(TurtleDiagnostics::Path);
+    BgAi::Scope bgPath(BgAi::Cat::Path); // AI_BATCH_PROFILE_20261105
     // A m_navMeshQuery object is not thread safe, but a same PathInfo can be shared between threads.
     // So need to get a new one.
     MMAP::MMapManager* mmap = MMAP::MMapFactory::createOrGetMMapManager();
@@ -138,6 +242,7 @@ bool PathInfo::calculate(Vector3 const& start, Vector3 dest, bool forceDest, boo
     if (!m_navMesh || !m_navMeshQuery || m_sourceUnit->HasUnitState(UNIT_STAT_IGNORE_PATHFINDING) ||
             !HaveTiles(start) || !HaveTiles(dest))
     {
+        uc_route_diag::Note("native_bypass=mesh_query_tiles_or_ignore_pathfinding");
         BuildShortcut();
         m_type = PathType(PATHFIND_NORMAL | PATHFIND_NOT_USING_PATH);
         return true;
@@ -158,8 +263,19 @@ bool PathInfo::calculate(Vector3 const& start, Vector3 dest, bool forceDest, boo
     }
     else
     {
+        // BOT_STEEP_SLOPES_C1_20261002: a machine-driven player never plans
+        // across NAV_STEEP_SLOPES on the map navmesh. Added for this request
+        // only and restored afterwards, so the filter a caller configured
+        // (ExcludeSteepSlopes) is left exactly as it was and a later request
+        // on a transport navmesh is not affected.
+        unsigned short const savedExcludeFlags = m_filter.getExcludeFlags();
+        if (noSteepSlopes())
+            m_filter.setExcludeFlags(savedExcludeFlags | NAV_STEEP_SLOPES);
+
         // target moved, so we need to update the poly path
         BuildPolyPath(start, dest);
+
+        m_filter.setExcludeFlags(savedExcludeFlags);
 
         if (m_type & PATHFIND_NOPATH)
         {
@@ -184,6 +300,19 @@ bool PathInfo::calculate(Vector3 const& start, Vector3 dest, bool forceDest, boo
                 m_type = PathType(PATHFIND_NORMAL | PATHFIND_NOT_USING_PATH);
                 return true;
             }
+
+            // BOT_STEEP_SLOPES_C1_20261002: a NOPATH result carries the
+            // two-point shortcut start -> destination, and
+            // MoveSplineInit::MoveTo follows whatever points it is given.
+            // Under the steep rule that line is not offered: the result stays
+            // NOPATH and its points do not move the unit (same form as
+            // UpdateForMelee uses for "no movement needed").
+            if (noSteepSlopes())
+            {
+                m_pathPoints.resize(2);
+                m_pathPoints[0] = getStartPosition();
+                m_pathPoints[1] = getStartPosition();
+            }
         }
         return true;
     }
@@ -199,18 +328,26 @@ dtPolyRef PathInfo::FindWalkPoly(dtNavMeshQuery const* query, float const* point
 
     // Default recastnavigation method
     if (dtStatusFailed(query->findNearestPoly(pointYZX, extents, &filter, &polyRef, closestPointYZX)))
+    {
+        uc_route_diag::Note("poly_lookup=detour_failure");
         return 0;
+    }
+    uc_route_diag::Note("poly_lookup ref=%llu dz=%.2f height_limit=3", static_cast<unsigned long long>(polyRef), polyRef ? closestPointYZX[1] - pointYZX[1] : 0.0f);
     // Do not select points over player pos
     if (closestPointYZX[1] > pointYZX[1] + 3.0f)
+    {
+        uc_route_diag::Note("reject=poly_above_3yd");
         return 0;
+    }
     return polyRef;
 }
 
-dtPolyRef PathInfo::getPolyByLocation(const float* point, float *distance, uint32 allowedFlags)
+dtPolyRef PathInfo::getPolyByLocation(const float* point, float *distance, uint32 allowedFlags, uint32 excludeFlags)
 {
     float closestPoint[VERTEX_SIZE] = {0.0f, 0.0f, 0.0f};
     dtQueryFilter filter;
     filter.setIncludeFlags(m_filter.getIncludeFlags() | allowedFlags);
+    filter.setExcludeFlags(excludeFlags); // 0 (the dtQueryFilter default) unless a caller asks
     dtPolyRef polyRef = FindWalkPoly(m_navMeshQuery, point, filter, closestPoint);
     if (polyRef != INVALID_POLYREF)
     {
@@ -226,16 +363,32 @@ void PathInfo::BuildPolyPath(const Vector3 &startPos, const Vector3 &endPos)
 
     float distToStartPoly, distToEndPoly;
     float startPoint[VERTEX_SIZE] = {startPos.y, startPos.z, startPos.x};
+    m_swimTerrainGuardHit = false; // SWIM_TERRAIN_GUARD_20261026
     float endPoint[VERTEX_SIZE] = {endPos.y, endPos.z, endPos.x};
 
-    bool const canSwimToDestination = m_sourceUnit->CanSwim() &&
+    bool canSwimToDestination = m_sourceUnit->CanSwim() &&
         m_sourceUnit->GetTerrain()->IsSwimmable(startPos.x, startPos.y, startPos.z) &&
         m_sourceUnit->GetTerrain()->IsSwimmable(endPos.x, endPos.y, endPos.z);
+
+    // SWIM_TERRAIN_GUARD_20261026: both ends are water, but the straight line
+    // between them may run under a sandbank or the shelf (FindCollisionModel
+    // below only knows vmap models, not the ADT heightmap). For a guarded unit
+    // that line is not used; the navmesh path below follows the floor instead.
+    // Only evaluated when the swim shortcut would be taken (no cost otherwise).
+    if (canSwimToDestination && swimTerrainGuardActive() && swimLineCutsTerrain(startPos, endPos))
+    {
+        m_swimTerrainGuardHit = true;
+        if (buildSurfaceSwimPath(startPos, endPos))
+            return;
+        canSwimToDestination = false;
+    }
 
     // First case : easy flying / swimming
     if (canSwimToDestination || m_sourceUnit->CanFly())
     {
-        if (!m_sourceUnit->GetMap()->FindCollisionModel(startPos.x, startPos.y, startPos.z, endPos.x, endPos.y, endPos.z))
+        bool const ucCollision = m_sourceUnit->GetMap()->FindCollisionModel(startPos.x, startPos.y, startPos.z, endPos.x, endPos.y, endPos.z);
+        uc_route_diag::Note("native_collision blocked=%u", unsigned(ucCollision));
+        if (!ucCollision)
         {
             if (canSwimToDestination)
                 BuildUnderwaterPath();
@@ -250,8 +403,87 @@ void PathInfo::BuildPolyPath(const Vector3 &startPos, const Vector3 &endPos)
             m_forceDestination = true;
     }
     dtPolyRef startPoly = getPolyByLocation(startPoint, &distToStartPoly);
-    dtPolyRef endPoly = getPolyByLocation(endPoint, &distToEndPoly, m_targetAllowedFlags);
+    // BOT_STEEP_SLOPES_C1_20261002: the destination has to be on ground the
+    // search may use. The start is resolved as before: a unit that already
+    // stands on a steep polygon must be able to leave it.
+    dtPolyRef endPoly = getPolyByLocation(endPoint, &distToEndPoly, m_targetAllowedFlags,
+        noSteepSlopes() ? NAV_STEEP_SLOPES : 0);
 
+    // Detour never filters the start polygon, only the polygons entered from
+    // it. From a steep start the search can therefore step onto an adjacent
+    // non-steep polygon and nowhere else.
+    bool startOnSteep = false;
+    if (noSteepSlopes() && startPoly != INVALID_POLYREF)
+    {
+        unsigned short startFlags = 0;
+        if (dtStatusSucceed(m_navMesh->getPolyFlags(startPoly, &startFlags)) && (startFlags & NAV_STEEP_SLOPES))
+        {
+            float distToNormalPoly = 0.0f;
+            dtPolyRef normalPoly = getPolyByLocation(startPoint, &distToNormalPoly, 0, NAV_STEEP_SLOPES);
+            if (normalPoly != INVALID_POLYREF && distToNormalPoly <= distToStartPoly + STEEP_START_TIE_DIST)
+            {
+                // STEEP_START_TIE_FIX_20261121: a dry non-steep micro-pocket
+                // whose only navmesh links are steep is a dead end under
+                // ExcludeSteepSlopes (findPath stays on that one polygon).
+                // Keep the steep start so the search can leave onto its
+                // non-steep neighbours — the native leaky-start behaviour.
+                // Swimmers still take the tie so GHOST_STEEP_START_POCKET can
+                // recover a lake-bed pocket via a validated surface swim.
+                // Neighbour acceptance matches dtQueryFilter::passFilter
+                // (flags only): valid off-mesh exits count the same as ground.
+                bool hasUsableNonSteepNeighbour = false;
+                {
+                    auto navRead = m_navMesh->acquireRead();
+                    const dtMeshTile* tile = nullptr;
+                    const dtPoly* poly = nullptr;
+                    if (dtStatusSucceed(m_navMesh->getTileAndPolyByRef(normalPoly, &tile, &poly)))
+                    {
+                        for (unsigned int l = poly->firstLink; l != DT_NULL_LINK; l = tile->links[l].next)
+                        {
+                            dtPolyRef const neighbour = tile->links[l].ref;
+                            if (!neighbour)
+                                continue;
+                            unsigned short neighbourFlags = 0;
+                            if (dtStatusFailed(m_navMesh->getPolyFlags(neighbour, &neighbourFlags)))
+                                continue;
+                            // Same test as dtQueryFilter::passFilter() under the
+                            // steep-exclusion filter already applied in calculate().
+                            // Do not require DT_POLYTYPE_GROUND: findPath also
+                            // expands onto off-mesh connections that pass flags.
+                            if (neighbourFlags & NAV_STEEP_SLOPES)
+                                continue;
+                            if (!(neighbourFlags & m_filter.getIncludeFlags()) ||
+                                (neighbourFlags & m_filter.getExcludeFlags()))
+                                continue;
+                            const dtMeshTile* neighbourTile = nullptr;
+                            const dtPoly* neighbourPoly = nullptr;
+                            if (dtStatusFailed(m_navMesh->getTileAndPolyByRef(neighbour, &neighbourTile, &neighbourPoly)))
+                                continue;
+                            hasUsableNonSteepNeighbour = true;
+                            break;
+                        }
+                    }
+                }
+                bool const swimmingStart = m_sourceUnit->CanSwim() && m_sourceUnit->IsInWater() &&
+                    m_sourceUnit->GetTerrain() &&
+                    m_sourceUnit->GetTerrain()->IsSwimmable(startPos.x, startPos.y, startPos.z);
+                if (hasUsableNonSteepNeighbour || swimmingStart)
+                {
+                    startPoly = normalPoly;
+                    distToStartPoly = distToNormalPoly;
+                }
+                else
+                {
+                    startOnSteep = true;
+                    uc_route_diag::Note("steep_start_tie rejected=dead_end_nonsteep");
+                }
+            }
+            else
+                startOnSteep = true;
+        }
+    }
+
+    uc_route_diag::Note("native_polys start=%llu end=%llu steep_start=%u", static_cast<unsigned long long>(startPoly), static_cast<unsigned long long>(endPoly), unsigned(startOnSteep));
     // we have a hole in our mesh
     // make shortcut path and mark it as NOPATH ( with flying exception )
     // its up to caller how he will use this info
@@ -265,6 +497,23 @@ void PathInfo::BuildPolyPath(const Vector3 &startPos, const Vector3 &endPos)
             m_type = m_sourceUnit->CanSwim() ? PathType(PATHFIND_NORMAL | PATHFIND_NOT_USING_PATH) : PATHFIND_NOPATH;
         else
             m_type = (m_sourceUnit->GetTypeId() == TYPEID_UNIT && ((Creature*)m_sourceUnit)->CanFly()) ? PathType(PATHFIND_NORMAL | PATHFIND_NOT_USING_PATH | PATHFIND_FLYPATH) : PATHFIND_NOPATH;
+
+        // SWIM_TERRAIN_GUARD_20261026: the swimmable shortcut over a mesh hole
+        // is the same straight line. When it runs under the heightmap it is not
+        // offered as such: the surface route when that is clear, otherwise
+        // NOPATH with a path that does not move the unit (the form the steep
+        // rule uses). A shortcut that stays in the water is unchanged.
+        if (m_type == PathType(PATHFIND_NORMAL | PATHFIND_NOT_USING_PATH) && swimTerrainGuardActive() &&
+            m_pathPoints.size() == 2 && swimLineCutsTerrain(m_pathPoints[0], m_pathPoints[1]))
+        {
+            m_swimTerrainGuardHit = true;
+            Vector3 const from = m_pathPoints[0], to = m_pathPoints[1];
+            if (!buildSurfaceSwimPath(from, to))
+            {
+                m_pathPoints[1] = m_pathPoints[0];
+                m_type = PATHFIND_NOPATH;
+            }
+        }
         return;
     }
 
@@ -423,6 +672,7 @@ void PathInfo::BuildPolyPath(const Vector3 &startPos, const Vector3 &endPos)
                                 (int*)&m_polyLength,
                                 MAX_PATH_LENGTH);   // max number of polygons in output path
 
+        uc_route_diag::Note("detour_findPath status=0x%x polys=%u", unsigned(dtResult), m_polyLength);
         if (!m_polyLength || dtStatusFailed(dtResult))
         {
             // only happens if we passed bad data to findPath(), or navmesh is messed up
@@ -433,13 +683,181 @@ void PathInfo::BuildPolyPath(const Vector3 &startPos, const Vector3 &endPos)
         }
     }
 
+    // GHOST_STEEP_START_POCKET_20261120: a swimmer can be above a lake-bed
+    // pocket enclosed by steep polygons. Never keep a fabricated steep seed:
+    // use it only to locate an allowed exit, then join that exit through the
+    // native, terrain/liquid/model-validated surface-swim path. The retained
+    // navmesh corridor contains no newly admitted excluded terrain.
+    PointsArray pocketSwimPrefix;
+    float pocketStartPoint[VERTEX_SIZE];
+    if (noSteepSlopes() && startPoly != INVALID_POLYREF && endPoly != INVALID_POLYREF && startPoly != endPoly &&
+        m_polyLength == 1 && m_pathPolyRefs[0] == startPoly && m_sourceUnit->CanSwim() && m_sourceUnit->IsInWater() &&
+        m_sourceUnit->GetTerrain()->IsSwimmable(startPos.x, startPos.y, startPos.z))
+    {
+        dtPolyRef steepNeighbours[8];
+        uint32 steepCount = 0;
+        unsigned short const seedExcludeFlags = m_filter.getExcludeFlags() & ~NAV_STEEP_SLOPES;
+        {
+            auto navRead = m_navMesh->acquireRead();
+            const dtMeshTile* tile = nullptr;
+            const dtPoly* poly = nullptr;
+            if (dtStatusSucceed(m_navMesh->getTileAndPolyByRef(startPoly, &tile, &poly)))
+            {
+                for (unsigned int l = poly->firstLink; l != DT_NULL_LINK && steepCount < 8; l = tile->links[l].next)
+                {
+                    dtPolyRef const neighbour = tile->links[l].ref;
+                    unsigned short neighbourFlags = 0;
+                    if (neighbour && dtStatusSucceed(m_navMesh->getPolyFlags(neighbour, &neighbourFlags)) &&
+                        (neighbourFlags & NAV_STEEP_SLOPES))
+                    {
+                        const dtMeshTile* neighbourTile = nullptr;
+                        const dtPoly* neighbourPoly = nullptr;
+                        if (dtStatusSucceed(m_navMesh->getTileAndPolyByRef(neighbour, &neighbourTile, &neighbourPoly)) &&
+                            neighbourPoly->getType() == DT_POLYTYPE_GROUND &&
+                            !(neighbourFlags & (NAV_MAGMA | NAV_SLIME) & ~m_filter.getIncludeFlags()) &&
+                            (neighbourFlags & m_filter.getIncludeFlags()) != 0 &&
+                            (neighbourFlags & seedExcludeFlags) == 0 &&
+                            std::find(steepNeighbours, steepNeighbours + steepCount, neighbour) == steepNeighbours + steepCount)
+                            steepNeighbours[steepCount++] = neighbour;
+                    }
+                }
+            }
+        }
+
+        for (uint32 i = 0; i < steepCount; ++i)
+        {
+            float closest[VERTEX_SIZE];
+            if (dtStatusFailed(m_navMeshQuery->closestPointOnPoly(steepNeighbours[i], startPoint, closest, nullptr)))
+                continue;
+            float const distToSteep = dtVdist(closest, startPoint);
+            if (closest[1] > startPoint[1] || distToSteep > distToStartPoly + STEEP_START_TIE_DIST)
+                continue;
+
+            dtPolyRef retryPolys[MAX_PATH_LENGTH];
+            uint32 retryLength = 0;
+            dtStatus const retryResult = m_navMeshQuery->findPath(steepNeighbours[i], endPoly, startPoint, endPoint,
+                &m_filter, retryPolys, (int*)&retryLength, MAX_PATH_LENGTH);
+            if (dtStatusSucceed(retryResult) && retryLength > 1 && retryPolys[retryLength - 1] == endPoly)
+            {
+                // Preserve the native corridor's actual curve. A diagonal
+                // between polygon vertices can cross a deep lookup hole and
+                // resolve back to the pocket on the next movement request.
+                float floorPath[MAX_POINT_PATH_LENGTH * VERTEX_SIZE];
+                int floorCount = 0;
+                bool const previousStall = m_smoothPathStalled;
+                dtStatus const floorResult = findSmoothPath(startPoint, endPoint, retryPolys, retryLength,
+                    floorPath, &floorCount, m_pointPathLimit);
+                m_smoothPathStalled = previousStall;
+                if (dtStatusFailed(floorResult) || floorCount < 2 ||
+                    !(m_filter.getIncludeFlags() & NAV_WATER) || (m_filter.getExcludeFlags() & NAV_WATER))
+                    continue;
+                PointsArray prefix;
+                Vector3 previous = startPos, lastEntry = startPos;
+                float prefixLength = 0.0f;
+                uint32 lastExit = 0;
+                std::size_t prefixEnd = 0;
+                for (int pointIndex = 1; pointIndex < floorCount; ++pointIndex)
+                {
+                    float const* floor = floorPath + pointIndex * VERTEX_SIZE;
+                    Vector3 const swimEntry(floor[2], floor[0], startPos.z);
+                    float const distance = (swimEntry - previous).length();
+                    if (prefixLength + distance > SMOOTH_PATH_STEP_SIZE * 16.0f)
+                        break;
+                    if (distance < 0.01f)
+                        continue;
+                    bool waterOnly = true;
+                    uint32 const samples = uint32(std::ceil(distance / SMOOTH_PATH_STEP_SIZE));
+                    for (uint32 n = 0; n <= samples; ++n)
+                    {
+                        float const t = float(n) / samples;
+                        Vector3 const point = previous + (swimEntry - previous) * t;
+                        GridMapLiquidData liquid;
+                        if (!m_sourceUnit->GetTerrain()->IsSwimmable(point.x, point.y, point.z, 1.5f, &liquid) ||
+                            point.z >= liquid.level ||
+                            (liquid.type_flags & (MAP_LIQUID_TYPE_MAGMA | MAP_LIQUID_TYPE_SLIME)))
+                        {
+                            waterOnly = false;
+                            break;
+                        }
+                    }
+                    uint32 const previousType = m_type;
+                    bool const swam = waterOnly && !swimLineCutsTerrain(previous, swimEntry) &&
+                        !m_sourceUnit->GetMap()->FindCollisionModel(previous.x, previous.y, previous.z,
+                            swimEntry.x, swimEntry.y, swimEntry.z) && buildSurfaceSwimPath(previous, swimEntry);
+                    m_polyLength = 1;
+                    m_pathPolyRefs[0] = startPoly;
+                    m_type = previousType;
+                    if (!swam)
+                        break;
+                    // Level legs avoid rise-only prefixes after the native
+                    // player water-depth clamp. Both the level and surface
+                    // alternatives have passed native terrain/model checks.
+                    if (prefix.empty())
+                        prefix.push_back(previous);
+                    prefix.push_back(swimEntry);
+                    m_pathPoints.clear();
+                    prefixLength += distance;
+                    previous = swimEntry;
+                    float floorDistance = 0.0f;
+                    dtPolyRef const exitPoly = getPolyByLocation(floor, &floorDistance, 0, m_filter.getExcludeFlags());
+                    auto const exit = std::find(retryPolys + 1, retryPolys + retryLength, exitPoly);
+                    if (exit != retryPolys + retryLength && floorDistance <= 1.0f)
+                    {
+                        lastExit = uint32(exit - retryPolys);
+                        lastEntry = swimEntry;
+                        prefixEnd = prefix.size();
+                    }
+                }
+                if (!prefixEnd || !lastExit)
+                    continue;
+                prefix.resize(prefixEnd);
+                pocketSwimPrefix.swap(prefix);
+                retryLength -= lastExit; // excluded seed/floor prefix is not retained
+                memcpy(m_pathPolyRefs, retryPolys + lastExit, retryLength * sizeof(dtPolyRef));
+                m_polyLength = retryLength;
+                pocketStartPoint[0] = lastEntry.y;
+                pocketStartPoint[1] = lastEntry.z;
+                pocketStartPoint[2] = lastEntry.x;
+                startOnSteep = false;
+                distToStartPoly = 0.0f;
+                break;
+            }
+        }
+    }
+
+    // BOT_STEEP_SLOPES_C1_20261002: the search did not leave the steep start
+    // polygon, so it has no non-steep neighbour that leads anywhere nearer the
+    // destination. Building a point path now would move the unit across that
+    // polygon towards the destination, one steep polygon per request.
+    uc_route_diag::Note("steep_check blocked=%u", unsigned(startOnSteep && m_polyLength <= 1));
+    if (startOnSteep && m_polyLength <= 1)
+    {
+        BuildShortcut();
+        m_type = PATHFIND_NOPATH;
+        return;
+    }
+
+    uc_route_diag::Note("corridor reaches_end=%u polys=%u", unsigned(m_pathPolyRefs[m_polyLength - 1] == endPoly), m_polyLength);
     // by now we know what type of path we can get
     if (m_pathPolyRefs[m_polyLength - 1] == endPoly && !(m_type & (PATHFIND_INCOMPLETE | PATHFIND_NOPATH)))
         m_type = PATHFIND_NORMAL;
     else
         m_type = PATHFIND_INCOMPLETE;
 
-    BuildPointPath(startPoint, endPoint, distToStartPoly, distToEndPoly);
+    BuildPointPath(pocketSwimPrefix.empty() ? startPoint : pocketStartPoint, endPoint, distToStartPoly, distToEndPoly);
+    if (!pocketSwimPrefix.empty() && !(m_type & PATHFIND_NOPATH))
+    {
+        std::size_t const first = !m_pathPoints.empty() &&
+            (m_pathPoints.front() - pocketSwimPrefix.back()).squaredLength() < 0.01f ? 1 : 0;
+        if (pocketSwimPrefix.size() + m_pathPoints.size() - first > m_pointPathLimit)
+        {
+            BuildShortcut();
+            m_type = PATHFIND_NOPATH;
+            return;
+        }
+        pocketSwimPrefix.insert(pocketSwimPrefix.end(), m_pathPoints.begin() + first, m_pathPoints.end());
+        m_pathPoints.swap(pocketSwimPrefix);
+    }
 }
 
 void PathInfo::BuildPointPath(const float *startPoint, const float *endPoint, float distToStartPoly, float distToEndPoly)
@@ -471,6 +889,22 @@ void PathInfo::BuildPointPath(const float *startPoint, const float *endPoint, fl
                        pathPoints,         // [out] path corner points
                        (int*)&pointCount,
                        m_pointPathLimit);    // maximum number of points
+    }
+
+    uc_route_diag::Note("point_path status=0x%x points=%u stalled=%u", unsigned(dtResult), pointCount, unsigned(m_smoothPathStalled));
+    // SMOOTH_STALL_FALLBACK_20261014: findSmoothPath() can run out of points
+    // without reaching the end when moveAlongSurface() keeps sliding against
+    // a portal corner or alternates between two overlapping tile-seam layers.
+    // The poly corridor itself is valid in that case. Only then, and only for
+    // that corridor, use the straight (corner) path instead of a shortcut.
+    if (!m_useStraightPath && m_smoothPathStalled && (pointCount < 2 || dtStatusFailed(dtResult)))
+    {
+        uint32 straightCount = 0;
+        if (BuildStraightPathFallback(startPoint, endPoint, pathPoints, straightCount))
+        {
+            pointCount = straightCount;
+            dtResult = DT_SUCCESS;
+        }
     }
 
     if (pointCount < 2 || dtStatusFailed(dtResult))
@@ -514,6 +948,202 @@ void PathInfo::BuildPointPath(const float *startPoint, const float *endPoint, fl
     }
 
     //DEBUG_FILTER_LOG(LOG_FILTER_PATHFINDING, "++ PathFinder::BuildPointPath path type %d size %d poly-size %d\n", m_type, pointCount, m_polyLength);
+}
+
+// SMOOTH_STALL_FALLBACK_20261014: path along the existing poly corridor,
+// built from its corners and resampled on the corridor surface (see below).
+// Rejected (caller keeps the old NOPATH result) unless every corridor polygon
+// is still valid and passes the filter the corridor was built with, no
+// off-mesh connection is involved, every corner lies on a corridor polygon,
+// every resampled point lies on a corridor polygon, no polygon boundary has a
+// height jump above 2 * walkableClimb and the point limit is not exceeded. Points use the layout and the +0.5 height offset of
+// findSmoothPath().
+bool PathInfo::BuildStraightPathFallback(const float* startPoint, const float* endPoint, float* pathPoints, uint32& pointCount)
+{
+    pointCount = 0;
+    if (!m_polyLength || !m_navMesh || !m_navMeshQuery)
+        return false;
+
+    // Raw tile/polygon pointers are read below; keep the navmesh read scope
+    // for the whole function (same pattern as fixupShortcuts()).
+    auto navRead = m_navMesh->acquireRead();
+
+    for (uint32 i = 0; i < m_polyLength; ++i)
+    {
+        const dtMeshTile* tile = nullptr;
+        const dtPoly* poly = nullptr;
+        if (dtStatusFailed(m_navMesh->getTileAndPolyByRef(m_pathPolyRefs[i], &tile, &poly)))
+            return false;
+        // Same test as dtQueryFilter::passFilter() (not exported by our Detour build).
+        if (poly->getType() != DT_POLYTYPE_GROUND ||
+            !(poly->flags & m_filter.getIncludeFlags()) || (poly->flags & m_filter.getExcludeFlags()))
+            return false;
+        // Consecutive corridor polygons must still be connected.
+        if (i + 1 < m_polyLength)
+        {
+            bool linked = false;
+            for (unsigned int l = poly->firstLink; l != DT_NULL_LINK && !linked; l = tile->links[l].next)
+                linked = (tile->links[l].ref == m_pathPolyRefs[i + 1]);
+            if (!linked)
+                return false;
+        }
+    }
+
+    float corners[MAX_POINT_PATH_LENGTH * VERTEX_SIZE];
+    unsigned char cornerFlags[MAX_POINT_PATH_LENGTH];
+    dtPolyRef cornerRefs[MAX_POINT_PATH_LENGTH];
+    uint32 cornerCount = 0;
+    dtStatus const dtResult = m_navMeshQuery->findStraightPath(startPoint, endPoint, m_pathPolyRefs, m_polyLength,
+        corners, cornerFlags, cornerRefs, (int*)&cornerCount, MAX_POINT_PATH_LENGTH);
+    if (dtStatusFailed(dtResult) || (dtResult & DT_BUFFER_TOO_SMALL) || cornerCount < 2)
+        return false;
+
+    for (uint32 i = 0; i < cornerCount; ++i)
+    {
+        if (cornerFlags[i] & DT_STRAIGHTPATH_OFFMESH_CONNECTION)
+            return false;
+        // The end corner carries ref 0 by Detour contract; all others must be
+        // a corridor polygon.
+        if (i + 1 < cornerCount || cornerRefs[i])
+        {
+            bool inCorridor = false;
+            for (uint32 k = 0; k < m_polyLength && !inCorridor; ++k)
+                inCorridor = (m_pathPolyRefs[k] == cornerRefs[i]);
+            if (!inCorridor)
+                return false;
+        }
+    }
+
+    // Height of a point on the corridor, searching from the polygon the
+    // previous point was found on (corridor order follows the route, so an
+    // overlapping polygon of another layer later in the corridor is not taken).
+    uint32 corridorIndex = 0;
+    auto corridorHeight = [&](const float* pos, float& height) -> bool
+    {
+        for (uint32 k = corridorIndex; k < m_polyLength; ++k)
+            if (dtStatusSucceed(m_navMeshQuery->getPolyHeight(m_pathPolyRefs[k], pos, &height)))
+            {
+                corridorIndex = k;
+                return true;
+            }
+        for (uint32 k = corridorIndex; k-- > 0;)
+            if (dtStatusSucceed(m_navMeshQuery->getPolyHeight(m_pathPolyRefs[k], pos, &height)))
+            {
+                corridorIndex = k;
+                return true;
+            }
+        // A point exactly on a shared edge or vertex: accept the corridor
+        // polygon it touches.
+        for (uint32 k = corridorIndex; k < m_polyLength; ++k)
+        {
+            float closest[VERTEX_SIZE];
+            if (dtStatusSucceed(m_navMeshQuery->closestPointOnPoly(m_pathPolyRefs[k], pos, closest, nullptr)) &&
+                dtVdist2DSqr(closest, pos) < 0.05f * 0.05f)
+            {
+                height = closest[1];
+                corridorIndex = k;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // Probe the corridor surface every 0.5 yd and emit a point every 4 yd,
+    // at every corner and on both sides of a height change steeper than half
+    // the tile's walkableClimb between two probes, so the segments follow the
+    // surface instead of cutting through a ledge. Reject the fallback when the
+    // height jump across a polygon boundary exceeds 2 * walkableClimb, the
+    // vertical tolerance Detour itself uses to connect tile-seam polygons.
+    static float const RESAMPLE_STEP = SMOOTH_PATH_STEP_SIZE * 2.0f;
+    static float const PROBE_STEP = SMOOTH_PATH_STEP_SIZE * 0.25f;
+    uint32 const limit = std::min<uint32>(m_pointPathLimit, MAX_POINT_PATH_LENGTH);
+    uint32 n = 0;
+    float lastEmitted[VERTEX_SIZE] = { 0.0f, 0.0f, 0.0f };
+    float prevPos[VERTEX_SIZE] = { 0.0f, 0.0f, 0.0f };
+    float prevHeight = 0.0f;
+    float prevClimb = 0.0f;
+    dtPolyRef prevRef = 0;
+    bool prevEmitted = false;
+    auto emitPoint = [&](const float* p, float height) -> bool
+    {
+        if (n >= limit)
+            return false;
+        pathPoints[n * VERTEX_SIZE + 0] = p[0];
+        pathPoints[n * VERTEX_SIZE + 1] = height + 0.5f;
+        pathPoints[n * VERTEX_SIZE + 2] = p[2];
+        dtVcopy(lastEmitted, p);
+        ++n;
+        return true;
+    };
+    for (uint32 i = 0; i < cornerCount; ++i)
+    {
+        float const* a = &corners[i * VERTEX_SIZE];
+        uint32 steps = 1;
+        if (i + 1 < cornerCount)
+        {
+            float const* b = &corners[(i + 1) * VERTEX_SIZE];
+            steps = std::max<uint32>(1, uint32(ceilf(dtVdist2D(a, b) / PROBE_STEP)));
+        }
+        for (uint32 s = 0; s < steps; ++s)
+        {
+            if (i + 1 == cornerCount && s > 0)
+                break;
+            float pos[VERTEX_SIZE];
+            if (i + 1 < cornerCount)
+                dtVlerp(pos, a, &corners[(i + 1) * VERTEX_SIZE], float(s) / float(steps));
+            else
+                dtVcopy(pos, a);
+            float height = 0.0f;
+            if (!corridorHeight(pos, height))
+                return false;
+            dtPolyRef const ref = m_pathPolyRefs[corridorIndex];
+            const dtMeshTile* tile = nullptr;
+            const dtPoly* poly = nullptr;
+            if (dtStatusFailed(m_navMesh->getTileAndPolyByRef(ref, &tile, &poly)) || !tile->header)
+                return false;
+            float const climb = tile->header->walkableClimb;
+
+            bool emitNow = (s == 0); // every corner, including the end point
+            if (prevRef)
+            {
+                if (ref != prevRef)
+                {
+                    // Jump across the boundary, measured on both polygons at
+                    // the boundary point so terrain slope between probes does
+                    // not count.
+                    float edge[VERTEX_SIZE];
+                    float other[VERTEX_SIZE];
+                    if (dtStatusFailed(m_navMeshQuery->closestPointOnPoly(prevRef, pos, edge, nullptr)) ||
+                        dtStatusFailed(m_navMeshQuery->closestPointOnPoly(ref, edge, other, nullptr)) ||
+                        fabsf(other[1] - edge[1]) > 2.0f * std::min(climb, prevClimb))
+                        return false;
+                }
+                if (fabsf(height - prevHeight) > 0.5f * std::min(climb, prevClimb))
+                {
+                    if (!prevEmitted && !emitPoint(prevPos, prevHeight))
+                        return false;
+                    emitNow = true;
+                }
+            }
+            if (!emitNow && dtVdist2DSqr(pos, lastEmitted) >= RESAMPLE_STEP * RESAMPLE_STEP)
+                emitNow = true;
+            if (emitNow && !emitPoint(pos, height))
+                return false;
+
+            dtVcopy(prevPos, pos);
+            prevHeight = height;
+            prevClimb = climb;
+            prevRef = ref;
+            prevEmitted = emitNow;
+        }
+    }
+    if (n < 2)
+        return false;
+
+    pointCount = n;
+    DETAIL_LOG("PathFinder: smooth path stalled for %s, using corridor fallback path (%u corners, %u points, %u polys)",
+        m_sourceUnit ? m_sourceUnit->GetName() : "?", cornerCount, n, m_polyLength);
+    return true;
 }
 
 void PathInfo::BuildShortcut()
@@ -581,6 +1211,8 @@ void PathInfo::createFilter()
     unsigned short includeFlags = 0x0;
     unsigned short excludeFlags = 0x0;
 
+    m_machineDrivenNoSteep = false;
+
     if (!m_sourceUnit)
     {
         m_filter.setIncludeFlags(NAV_GROUND | NAV_WATER);
@@ -601,6 +1233,22 @@ void PathInfo::createFilter()
 
     m_filter.setIncludeFlags(includeFlags);
     m_filter.setExcludeFlags(excludeFlags);
+
+    // BOT_STEEP_SLOPES_C1_20261002: the mmap generator marks terrain between
+    // the player climb limit (52 deg) and the hard limit as NAV_STEEP_SLOPES
+    // and leaves it walkable for creatures. A client cannot walk up it; a
+    // machine-driven player moves by server spline and could, which let bots
+    // cross mountain ranges. The decision is taken once per PathInfo; the flag
+    // is applied per request in calculate() (see noSteepSlopes()).
+    // Players with a client, creatures, instances, battlegrounds and
+    // transports keep the filter built above.
+    if (IsMachineDrivenNoSteepSlopes() && m_sourceUnit->IsPlayer() && !m_sourceUnit->GetTransport())
+    {
+        Map const* map = m_sourceUnit->FindMap();
+        if (map && !map->Instanceable() &&
+            Script_IsMachineDriven(static_cast<Player const*>(m_sourceUnit)))
+            m_machineDrivenNoSteep = true;
+    }
 
     updateFilter();
 }
@@ -800,6 +1448,7 @@ dtStatus PathInfo::findSmoothPath(const float* startPos, const float* endPos,
 {
     bool simplifyPath = false;
     *smoothPathSize = 0;
+    m_smoothPathStalled = false;   // SMOOTH_STALL_FALLBACK_20261014: also on the early failure returns below
     uint32 nsmoothPath = 0;
 
     dtPolyRef polys[MAX_PATH_LENGTH];
@@ -816,6 +1465,17 @@ dtStatus PathInfo::findSmoothPath(const float* startPos, const float* endPos,
 
     dtVcopy(&smoothPath[nsmoothPath * VERTEX_SIZE], iterPos);
     nsmoothPath++;
+
+    // SMOOTH_STALL_FALLBACK_20261014: observe only; the loop below is unchanged.
+    // Stagnation = 8 consecutive steps with < 0.05 yd horizontal progress.
+    // Oscillation = 2 returns to a position (within 0.05 yd, same poly) seen
+    // during the previous 8 steps.
+    static const uint32 STALL_HISTORY = 8;
+    float stallPos[STALL_HISTORY][VERTEX_SIZE];
+    dtPolyRef stallRef[STALL_HISTORY];
+    uint32 stallHistory = 0;
+    uint32 slowSteps = 0;
+    uint32 repeats = 0;
 
     // Move towards target a small advancement at a time until target reached or
     // when ran out of memory to store the path.
@@ -864,6 +1524,29 @@ dtStatus PathInfo::findSmoothPath(const float* startPos, const float* endPos,
             DEBUG_LOG("Cannot find height at position X: %f Y: %f Z: %f for %s", result[2], result[0], result[1], m_sourceUnit->GetName());
 
         result[1] += 0.5f;
+
+        if (!m_smoothPathStalled)
+        {
+            float const dx = result[0] - iterPos[0];
+            float const dz = result[2] - iterPos[2];
+            slowSteps = (dx * dx + dz * dz < 0.05f * 0.05f) ? slowSteps + 1 : 0;
+            for (uint32 h = 0; h < stallHistory && h < STALL_HISTORY; ++h)
+            {
+                float const hx = result[0] - stallPos[h][0];
+                float const hz = result[2] - stallPos[h][2];
+                if (stallRef[h] == polys[0] && hx * hx + hz * hz < 0.05f * 0.05f)
+                {
+                    ++repeats;
+                    break;
+                }
+            }
+            dtVcopy(stallPos[stallHistory % STALL_HISTORY], result);
+            stallRef[stallHistory % STALL_HISTORY] = polys[0];
+            ++stallHistory;
+            if (slowSteps >= 8 || repeats >= 2)
+                m_smoothPathStalled = true;
+        }
+
         dtVcopy(iterPos, result);
 
         // Handle end of path and off-mesh links when close enough.

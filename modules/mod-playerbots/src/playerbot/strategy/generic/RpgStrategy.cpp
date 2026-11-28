@@ -2,6 +2,7 @@
 #include "playerbot/playerbot.h"
 #include "RpgStrategy.h"
 #include "playerbot/strategy/actions/RpgSubActions.h"
+#include "playerbot/TurnInReliable.h" // TURNIN_RELIABLE_N1_20261025
 
 using namespace ai;
 
@@ -14,12 +15,37 @@ float RpgActionMultiplier::GetValue(Action* action)
 
     if (dynamic_cast<RpgEnabled*>(action))
     {
+        float native;
         if (!nextAction.empty() && name != nextAction)
-            return 0.1f;
+            native = 0.1f;
         else if(nextAction.empty() && name == "rpg cancel")
-            return 0.1f;
+            native = 0.1f;
+        // TURNIN_RELIABLE_N1_20261025: no random penalty on a hand-in for an
+        // organic bot (the trigger already checked the hand-in is valid).
+        else if (nextAction.empty() && name == "rpg end quest" && IsOrganicRpgBot(ai))
+            native = organic_turnin::EndQuestMultiplier(true, AI_VALUE2(int32, "manual int", "turnin keep"), 1.0f - (0.1f * urand(0, 2)));
         else
-            return 1.0f - (0.1f * urand(0, 2));
+            native = 1.0f - (0.1f * urand(0, 2));
+
+        // QUEST_TURNIN_PRIO_20261027 (TurnInReliable.h): at the own quest
+        // giver/taker with a valid quest step, an organic bot puts "rpg end
+        // quest"/"rpg start quest" before vendor/repair/discover/train and the
+        // rest. An explicitly named next action keeps its chain. Every other
+        // bot returns native exactly as before (IsOrganicRpgBot is false).
+        bool const namedNext = !nextAction.empty() && name == nextAction;
+        if (!namedNext && IsOrganicRpgBot(ai))
+        {
+            bool questStepValid = false;
+            // Bounded like N1: after MAX_KEEP failed hand-ins in a row the old order is back.
+            if (OrganicOwnQuestRpgTarget(ai, questStepValid) && questStepValid &&
+                organic_turnin::KeepActive(AI_VALUE2(int32, "manual int", "turnin keep")))
+            {
+                float const base = nextAction.empty() ? 1.0f : 0.1f;
+                return organic_turnin::QuestPrioMultiplier(true, organic_turnin::IsQuestRpgAction(name), false, base, native);
+            }
+        }
+
+        return native;
     }
 
     return 1.0f;
@@ -61,6 +87,9 @@ void RpgStrategy::InitNonCombatTriggers(std::list<TriggerNode*> &triggers)
         "rpg",
         NextAction::array(0, new NextAction("rpg work", 1.001f), NULL)));
 
+    // BOT_CHAT_BUDGET_FIX_20261019: restored. RpgEmoteAction plays an
+    // animation (TalkAction::GetRandomEmote(unit) with textEmote=false ->
+    // HandleEmoteCommand) and sends gossip hello; it is not chat text.
     triggers.push_back(new TriggerNode(
         "rpg",
         NextAction::array(0, new NextAction("rpg emote", 1.001f), NULL)));

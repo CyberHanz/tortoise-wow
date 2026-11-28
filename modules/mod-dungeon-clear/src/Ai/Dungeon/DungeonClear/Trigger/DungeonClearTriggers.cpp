@@ -6,6 +6,7 @@
 #include "DungeonClearTriggers.h"
 #include "Ai/Dungeon/DungeonClear/Util/DcLeaderSignal.h"
 #include "Ai/Dungeon/DungeonClear/Util/DcRun.h"
+#include "Ai/Dungeon/DungeonClear/Util/DcSameInstance.h"
 
 #include <algorithm>
 #include <cmath>
@@ -375,7 +376,7 @@ bool DungeonClearAtBossTrigger::IsActive()
                     Player* member = ref->GetSource();
                     if (!member || member == bot || member->isDead())
                         continue;
-                    if (member->GetMapId() != bot->GetMapId())
+                    if (!DcSameInstance(bot, member))
                         continue;
                     if (!GET_PLAYERBOT_AI(member))
                         continue;   // a real player is never gated on
@@ -781,7 +782,7 @@ bool DungeonClearPartyDiedTrigger::IsActive()
             Player* member = ref->GetSource();
             if (!member || member == bot)
                 continue;
-            if (member->GetMapId() != bot->GetMapId())
+            if (!DcSameInstance(bot, member))
                 continue;
             if (member->isDead())
             {

@@ -46,5 +46,8 @@ namespace ai
         void DropQuestType(Player* requester, uint8& numQuest, uint8 wantNum = 100, bool isGreen = false, bool hasProgress = false, bool isComplete = false);
 
         static bool HasProgress(Player* bot, Quest const* quest);
+        // CLEANQUEST_PROGRESS_M4_20261025: counts only (no ObjectiveText),
+        // carried ReqSource items included. Used for organic TESTBOTs.
+        static bool HasRealProgress(Player* bot, Quest const* quest, uint32* permille = nullptr);
     };
 }

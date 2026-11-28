@@ -20,18 +20,15 @@ namespace
 
 bool ComeToPlayerAction::isUseful()
 {
-    if (!ai->CanMove())
-        return false;
-
     ComeToSpeakerState::Pending pending;
     if (!ComeToSpeakerState::Get(ai, pending))
         return false; // nothing pending for this bot
 
-    if (time(nullptr) > pending.expiresAt)
-    {
-        Stop(); // timeout -- state wissen, no message (speaker may be long gone)
+    if (ComeToSpeakerState::Expire(ai, time(nullptr)))
         return false;
-    }
+
+    if (!CanFollow() || !ai->CanMove())
+        return false;
 
     Player* speaker = ComeToSpeakerChecks::ResolveSpeaker(pending.speakerGuid);
     if (!speaker)

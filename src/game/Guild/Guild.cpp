@@ -199,6 +199,43 @@ void Guild::Rename(std::string& newName)
     CharacterDatabase.PExecute("UPDATE guild SET name = '%s' WHERE guildid = '%u'", escaped.c_str(), m_Id);
 }
 
+void Guild::GetThreadSafeTriggerSnapshot(
+    uint32& memberCount, ObjectGuid& leaderGuid) const
+{
+    std::shared_lock<std::shared_mutex> guard(m_memberSnapshotMutex);
+    memberCount = static_cast<uint32>(members.size());
+    leaderGuid = m_LeaderGuid;
+}
+
+void Guild::GetThreadSafeMemberGuidsSnapshot(
+    std::vector<ObjectGuid>& memberGuids) const
+{
+    std::shared_lock<std::shared_mutex> guard(m_memberSnapshotMutex);
+
+    memberGuids.clear();
+    memberGuids.reserve(members.size());
+
+    for (MemberList::const_iterator itr = members.begin();
+         itr != members.end(); ++itr)
+    {
+        memberGuids.emplace_back(HIGHGUID_PLAYER, itr->first);
+    }
+}
+
+bool Guild::GetThreadSafeMemberRankSnapshot(
+    ObjectGuid const& memberGuid, uint32& rankId, uint32& ranksSize) const
+{
+    std::shared_lock<std::shared_mutex> guard(m_memberSnapshotMutex);
+
+    MemberList::const_iterator itr = members.find(memberGuid.GetCounter());
+    if (itr == members.end())
+        return false;
+
+    rankId = itr->second.RankId;
+    ranksSize = static_cast<uint32>(m_Ranks.size());
+    return true;
+}
+
 GuildAddStatus Guild::AddMember(ObjectGuid plGuid, uint32 plRank)
 {
     Player* pl = sObjectAccessor.FindPlayerNotInWorld(plGuid);
@@ -272,7 +309,10 @@ GuildAddStatus Guild::AddMember(ObjectGuid plGuid, uint32 plRank)
     newmember.OfficerNote = (std::string)"";
     newmember.PublicNote   = (std::string)"";
     newmember.LogoutTime = time(nullptr);
-    members[lowguid] = newmember;
+    {
+        std::lock_guard<std::shared_mutex> guard(m_memberSnapshotMutex);
+        members[lowguid] = newmember;
+    }
     sGuildMgr.GuildMemberAdded(GetId(), lowguid);
 
     std::string dbPnote   = newmember.PublicNote;
@@ -548,7 +588,11 @@ void Guild::SetLeader(ObjectGuid guid)
 
 void Guild::SetLeader(MemberSlot* slot)
 {
-    m_LeaderGuid = slot->guid;
+    {
+        std::lock_guard<std::shared_mutex> guard(m_memberSnapshotMutex);
+        m_LeaderGuid = slot->guid;
+    }
+
     slot->ChangeRank(GR_GUILDMASTER);
 
     CharacterDatabase.PExecute("UPDATE guild SET leaderguid='%u' WHERE guildid='%u'", slot->guid.GetCounter(), m_Id);
@@ -582,7 +626,13 @@ bool Guild::DelMember(ObjectGuid guid, bool isDisbanding)
             BroadcastEvent(GE_LEFT, guid, oldLeader->Name.c_str());
     }
 
-    members.erase(lowguid);
+    bool membersEmpty = false;
+    {
+        std::lock_guard<std::shared_mutex> guard(m_memberSnapshotMutex);
+        members.erase(lowguid);
+        membersEmpty = members.empty();
+    }
+
     RemoveFromCache(lowguid);
     sGuildMgr.GuildMemberRemoved(lowguid);
 
@@ -607,7 +657,7 @@ bool Guild::DelMember(ObjectGuid guid, bool isDisbanding)
     if (!isDisbanding)
         UpdateAccountsNumber();
 
-    return members.empty();
+    return membersEmpty;
 }
 
 void Guild::SetNewLeader(ObjectGuid newLeaderGuid)

@@ -44,6 +44,9 @@ bool LootStrategyValue::CanLoot(ItemQualifier& itemQualifier, PlayerbotAI* ai)
     {
         if (strategy == "equip" && usage == ItemUsage::ITEM_USAGE_EQUIP)
             return true;
+        // FUTURE_GEAR_20261022: future gear only. Force-keep stays ITEM_USAGE_KEEP and is not looted here.
+        if (strategy == "equip" && usage == ItemUsage::ITEM_USAGE_FUTURE)
+            return ItemUsageValue::FutureGearWantsAnother(ai, itemQualifier.GetId());
         if (strategy == "quest" && usage == ItemUsage::ITEM_USAGE_QUEST)
             return true;
         if (strategy == "skill" && usage == ItemUsage::ITEM_USAGE_SKILL)

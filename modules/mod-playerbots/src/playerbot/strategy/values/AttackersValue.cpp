@@ -3,9 +3,36 @@
 #include "AttackersValue.h"
 #include "PossibleTargetsValue.h"
 #include "EnemyPlayerValue.h"
+#include "playerbot/FakeCombatFix.h" // FAKE_COMBAT_FIX_20261101
+#include "playerbot/AiValueCost.h" // AI_VALUE_COST_20261106
 
 using namespace ai;
 using namespace MaNGOS;
+
+namespace
+{
+    // A duel makes its opponent an attacker only while it can actually be
+    // fought: started, not finished, and the opponent is a target the core
+    // lets this player attack. Any DuelInfo used to be enough. Two cases then
+    // put the opponent in "attackers" (exempt from the distance and
+    // real-combat checks below) while "possible attack targets" could never
+    // contain it: a request from a player who is not friendly to begin with
+    // (the other faction), and a started duel in which the core rejects every
+    // attack (WorldObject::IsValidAttackTarget, e.g. two members of one
+    // group). "has attackers" stayed true with nothing to select, and the bot
+    // stood in combat state for as long as the duel existed.
+    bool IsFightableDuelOpponent(Player* player, Unit* target)
+    {
+        if (!player || !target || !player->m_duel)
+            return false;
+
+        const DuelInfo* duel = player->m_duel;
+        if (duel->finished || duel->startTime == 0 || duel->opponent != target->GetObjectGuid())
+            return false;
+
+        return player->IsValidAttackTarget(target);
+    }
+}
 
 std::list<ObjectGuid> AttackersValue::Calculate()
 {
@@ -38,7 +65,10 @@ std::list<ObjectGuid> AttackersValue::Calculate()
         return result;
     }
 
-    if (sPlayerbotAIConfig.shareTargets)
+    // AI_VALUE_COST_20261106: this path never shared anything (value name below,
+    // see AiValueCost.h (3)) but fetched "nearest friendly players" and walked
+    // every nearby player on each calculation. Skipped while unreachable.
+    if (value_cost::kShareAttackersReachable && sPlayerbotAIConfig.shareTargets)
     {
         // Try to get the value from nearby friendly bots.
         std::list<ObjectGuid> nearGuids = ai->GetAiObjectContext()->GetValue<std::list<ObjectGuid> >("nearest friendly players")->Get();
@@ -117,6 +147,10 @@ std::list<ObjectGuid> AttackersValue::Calculate()
                 target = ai->GetUnit(guid);
 
                 if (!IsValid(target, bot, bot))
+                    filter.push_back(guid);
+                // FAKE_COMBAT_FIX_20261101: a target this bot found unreachable
+                // (or held fake combat with) does not count unless it really fights.
+                else if (fake_combat_fix::IsIgnored(ai, bot, target) && !fake_combat_fix::IsRealThreat(target, bot))
                     filter.push_back(guid);
             }
 
@@ -254,11 +288,13 @@ void AttackersValue::AddTargetsOf(Player* player, std::set<Unit*>& targets, std:
             units.insert(attacker);
         }
 
-        // Add the duel opponent (Only consider the owner bot)
+        // Add the duel opponent (Only consider the owner bot), and only while
+        // the duel is being fought - see IsFightableDuelOpponent().
         if (bot == player && bot->m_duel && bot->m_duel->opponent)
         {
             // Penqle's DuelInfo::opponent is an ObjectGuid; resolve to Unit*.
-            if (Unit* opp = ObjectAccessor::GetUnit(*bot, bot->m_duel->opponent))
+            Unit* opp = ObjectAccessor::GetUnit(*bot, bot->m_duel->opponent);
+            if (opp && IsFightableDuelOpponent(bot, opp))
                 units.insert(opp);
         }
 
@@ -276,6 +312,12 @@ void AttackersValue::AddTargetsOf(Player* player, std::set<Unit*>& targets, std:
         for (Unit* unit : units)
         {
             if (!ai->IsSafe(unit))
+                continue;
+
+            // FAKE_COMBAT_FIX_20261101: own/member targets this bot found
+            // unreachable do not hold combat; units that really fight the bot,
+            // its pet or a group member always count.
+            if (fake_combat_fix::IsIgnored(ai, bot, unit) && !fake_combat_fix::IsRealThreat(unit, bot))
                 continue;
 
             // Prevent checking a target that has already been validated
@@ -362,7 +404,7 @@ bool AttackersValue::IsValid(Unit* target, Player* player, Player* owner, bool c
             return false;
         }
 
-        const bool isDuelOpponent = player->m_duel && player->m_duel->opponent == target->GetObjectGuid();
+        const bool isDuelOpponent = IsFightableDuelOpponent(player, target);
 
         // Don't check distance on duel opponents
         if (!isDuelOpponent)

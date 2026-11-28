@@ -29,6 +29,8 @@ class Transport : public GameObject
 {
         friend Transport* TransportMgr::CreateTransport(uint32);
 
+    protected:
+        // Ships are only created by TransportMgr; ElevatorTransport derives from this class.
         Transport();
     public:
         typedef std::set<WorldObject*> PassengerSet;
@@ -67,7 +69,12 @@ class Transport : public GameObject
         uint32 GetPeriod() const { return GetUInt32Value(GAMEOBJECT_LEVEL); }
         void SetPeriod(uint32 period) { SetUInt32Value(GAMEOBJECT_LEVEL, period); }
 
-        KeyFrameVec const& GetKeyFrames() const { return _transportInfo->keyFrames; }
+        // Elevators have no transport template (no TaxiPath key frames).
+        KeyFrameVec const& GetKeyFrames() const
+        {
+            static KeyFrameVec const noKeyFrames;
+            return _transportInfo ? _transportInfo->keyFrames : noKeyFrames;
+        }
 
         void UpdatePosition(float x, float y, float z, float o);
 
@@ -92,9 +99,13 @@ class Transport : public GameObject
             z -= transZ;
             y -= transY;    // y = searchedY * std::cos(o) + searchedX * std::sin(o)
             x -= transX;    // x = searchedX * std::cos(o) + searchedY * std::sin(o + pi)
-            float inx = x, iny = y;
-            y = (iny - inx * std::tan(transO)) / (std::cos(transO) + std::sin(transO) * std::tan(transO));
-            x = (inx + iny * std::tan(transO)) / (std::cos(transO) + std::sin(transO) * std::tan(transO));
+            // Inverse rotation without tan(): numerically stable at 90/270 degrees.
+            float const cosO = std::cos(transO);
+            float const sinO = std::sin(transO);
+            float const inx = x;
+            float const iny = y;
+            x = inx * cosO + iny * sinO;
+            y = iny * cosO - inx * sinO;
         }
         void UpdatePassengerPosition(WorldObject* object);
         void SendOutOfRangeUpdateToMap();
@@ -105,7 +116,9 @@ class Transport : public GameObject
         void MoveToNextWaypoint();
         float CalculateSegmentPos(float perc);
         bool TeleportTransport(uint32 newMapid, float x, float y, float z, float o);
+    protected:
         void UpdatePassengerPositions(PassengerSet& passengers);
+    private:
         void DoEventIfAny(KeyFrame const& node, bool departure);
 
         //! Helpers to know if stop frame was reached
@@ -120,13 +133,62 @@ class Transport : public GameObject
         bool _isMoving;
         bool _pendingStop;
 
+    // Access specifiers only: the declaration order of these members is
+    // unchanged (the constructor's initializer list depends on it).
+    protected:
         PassengerSet _passengers;
+    private:
         PassengerSet::iterator _passengerTeleportItr;
 
         uint32 _creationTime;
+    protected:
         uint32 _pathProgress;
+    private:
         uint32 _startProgress;
+    protected:
         std::unordered_set<Map*> m_maps;
+};
+
+/*
+ * Elevators and trams: GAMEOBJECT_TYPE_TRANSPORT (11).
+ *
+ * Unlike ships they are ordinary grid spawns from `gameobject` (HIGHGUID_GAMEOBJECT,
+ * owned by their grid, never registered in TransportMgr or the Transport holder)
+ * and the client animates them by itself from TransportAnimation.dbc using the
+ * server clock it is sent in the create block. This class only makes the server
+ * agree with that animation: Update() places the object where the client shows
+ * it and carries passengers along. Nothing sent to clients changes.
+ *
+ * It derives from Transport purely to reuse the passenger API (AddPassenger,
+ * RemovePassenger, CalculatePassenger*); none of the ship path code runs for it.
+ * GameObject::ToTransport() stays ship-only on purpose - use dynamic_cast or
+ * Map::GetTransport() to get one.
+ */
+class ElevatorTransport : public Transport
+{
+    public:
+        ElevatorTransport();
+        ~ElevatorTransport() override;
+
+        void AddToWorld() override;
+        void RemoveFromWorld() override;
+
+        void Update(uint32 update_diff, uint32 time_diff) override;
+
+        TransportAnimation const* GetAnimationInfo() const { return m_animationInfo; }
+        uint32 GetCurrentSeg() const { return m_currentSeg; }
+        // DRT_FALL_FIX (2026-10-17): true while the last Update() moved the car,
+        // false while it is parked at a stop (consecutive equal key frames).
+        bool IsMovingNow() const { return m_movingNow; }
+
+    private:
+        TransportAnimation const* m_animationInfo;
+        uint32 m_currentSeg;
+        // DEEPRUN_LIVE_TELEMETRY: snapshot cadence and station transition state.
+        uint32 m_telemetryLastWrite;
+        uint32 m_telemetryStation;
+        bool m_movingNow;   // DRT_FALL_FIX
+        void WriteTelemetry(float targetX, float targetY, float targetZ, bool targetValid);
 };
 
 #endif

@@ -1,0 +1,95 @@
+// Run with node modules/mod-playerbots/tests/DeathRecoveryConsistencyWiringTest.js.
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const root = path.join(__dirname, "..", "src", "playerbot");
+const read = file => fs.readFileSync(path.join(root, file), "utf8");
+
+const values = read("strategy/values/DeadValues.cpp");
+const actions = read("strategy/actions/ReviveFromCorpseAction.cpp");
+const targets = read("strategy/values/PossibleTargetsValue.cpp");
+const deadStrategy = read("strategy/generic/DeadStrategy.cpp");
+const recover = actions.slice(0, actions.indexOf("bool FindCorpseAction::Execute"));
+const find = actions.slice(actions.indexOf("bool FindCorpseAction::Execute"),
+    actions.indexOf("bool SpiritHealerAction::Execute"));
+const healer = actions.slice(actions.indexOf("bool SpiritHealerAction::Execute"));
+const decision = values.slice(values.indexOf("bool ShouldSpiritHealerValue::Calculate"));
+const scope = values.slice(values.indexOf("bool ai::UsesConsistentDeathRecovery"),
+    values.indexOf("static const DeathZone*"));
+
+assert.match(scope, /Instanceable\(\).*InBattleGround\(\)/);
+assert.match(scope, /IsHardcore\(\)/);
+assert.doesNotMatch(scope, /IsOrganic|IsRandomBot|TESTBOT|GetAccountId/);
+assert.match(scope, /ai->IsRealPlayer\(\) \|\| ai->HasRealPlayerMaster\(\) \|\| ai->HasActivePlayerMaster\(\)/);
+assert.match(scope, /players\.find\(roster->leader\)[\s\S]*!ai->IsRealPlayer\(leader->second\)/);
+assert.match(deadStrategy, /"val::should spirit healer"[\s\S]*"spirit healer"/);
+assert.match(decision, /!bot->HasFlag\(PLAYER_FLAGS, PLAYER_FLAGS_GHOST\)\)\s*return false/);
+assert.match(decision, /IsSpiritHealerCommitted\(\) \|\| deathLoop->NeedsHealerAfterCorpseFailure\(\)\)\s*return true;[\s\S]*IsCorpseFallbackActive\(\)\)\s*return false;/);
+assert.match(decision, /zone->deaths >= sPlayerbotAIConfig\.deathLoop\.escalateDeaths[\s\S]*ShouldGiveUpCorpseRun/);
+assert.match(decision, /Instanceable\(\)\)\s*return corpse == nullptr/);
+assert.doesNotMatch(decision, /deadTime > 10 \* MINUTE|deadTime > 20 \* MINUTE|durability < 10|DEATH_COUNT_BEFORE_REVIVING_AT_SPIRIT_HEALER|SPELL_ID_PASSIVE_RESURRECTION_SICKNESS/);
+assert.match(find, /if \(consistentRecovery &&[\s\S]*AI_VALUE\(bool, "should spirit healer"\)\)\)\s*return false/);
+assert.match(recover, /if \(AI_VALUE\(bool, "should spirit healer"\)\)\s*\{[\s\S]*!IsSafeReclaimPosition\(bot, context\)\)\s*return false;/);
+assert.match(find, /unsafeReclaim = !IsSafeReclaimPosition\(bot, context\);[\s\S]*reclaimSafety.Record\(checkedPosition, !unsafeReclaim, ReclaimDecision\(bot\), value_memo::ExecutionSerial\(\)\);\s*if \(!unsafeReclaim && yieldToReclaim\)\s*return false;/);
+assert.match(find, /canEscalate = unsafeReclaim && !recovery->IsCorpseFallbackActive\(\)[\s\S]*if \(canEscalate && deadTime > 8 \* MINUTE[\s\S]*recovery->ZoneAt[\s\S]*recovery->CommitSpiritHealer\(\)/);
+assert.match(find, /yieldToReclaim = !moveToMaster \|\| botPos.fDist\(masterPos\) < sPlayerbotAIConfig.spellDistance/);
+assert.match(find, /moveToMaster = moveToMaster && !unsafeReclaim[\s\S]*if \(moveToMaster\)[\s\S]*moveToPos = masterPos;/);
+assert.match(find, /useful \|\| unsafeReclaim[\s\S]*GetReachableRandomPointOnGround/);
+assert.match(find, /!recovery->ContinueCorpseFallback\(corpseDist, now, atCorpse\)/);
+assert.match(find, /HealerWalkActive\(\)[\s\S]*recovery->NoteCorpseMove\(true, now\);[\s\S]*recovery->NoteCorpseWalk\(\);\s*recovery->NoteCorpseMove\(moved, now\);\s*if \(recovery->NeedsHealerAfterCorpseFailure\(\)\)\s*RESET_AI_VALUE\(bool, "should spirit healer"\)/);
+assert.match(find, /CorpseRunIsTracked\(bot\)/);
+assert.doesNotMatch(find, /DoSpecificAction\("spirit healer"/);
+assert.doesNotMatch(find.slice(find.indexOf("recovery->NoteCorpseMove")), /CommitSpiritHealer/);
+assert.match(recover, /HasReclaimAggro[\s\S]*env_hazard::Clearance/);
+assert.match(targets, /HasReclaimAggro[\s\S]*FindPossibleTargets\(player, targets, sPlayerbotAIConfig.sightDistance\)[\s\S]*IsValid\(target, player, true, false\)[\s\S]*GetAttackDistance\(player\)/);
+assert.match(recover, /reclaimSafety.Take\(key, ReclaimDecision\(bot\), value_memo::ExecutionSerial\(\)\);\s*return observed \? \*observed : IsSafeReclaimPosition/);
+assert.match(recover, /GetCorpseReclaimDelay[^\n]*\r?\n\s*\{\s*if \(consistentRecovery && !isSafeToReclaim\(GetReclaimSafetyKey\(ai, \*corpse\)\)\)\s*return false;[\s\S]*StopMoving\(\)/);
+assert.match(recover, /if \(master && !bot->HasFlag\(PLAYER_FLAGS, PLAYER_FLAGS_GHOST\)\)\s*\{[\s\S]*?if \(bot != master && sServerFacade.UnitIsDead\(master\) && master->GetCorpse\(\)[\s\S]*?return false;/);
+assert.match(recover, /StopMoving\(\);\s*if \(consistentRecovery\)[\s\S]*reclaimAction != value_memo::ExecutionSerial\(\) \|\| !\(checkedPosition == GetReclaimSafetyKey\(ai, \*currentCorpse\)\)\)[\s\S]*!IsSafeReclaimPosition\(bot, context\)\)\s*return false;[\s\S]*HandleReclaimCorpseOpcode/);
+assert.match(recover, /HandleReclaimCorpseOpcode\(packet\);\s*if \(!sServerFacade.IsAlive\(bot\)\)\s*return false;\s*SET_AI_VALUE\(bool, "corpse run", false\)/);
+assert.match(healer, /BeginRecovery\(corpse \? corpse->GetGUIDLow\(\) : 0, corpse \? corpse->GetGhostTime\(\) : 0\);\s*if \(recovery->IsCorpseFallbackActive\(\) \|\| !recovery->CanRetryHealer/);
+assert.match(healer, /if \(recovery\)\s*\{\s*recovery->NoteHealerFailure\(time\(nullptr\), unsafeLanding\);\s*if \(recovery->IsCorpseFallbackExhausted\(\)\)\s*recovery->ObserveCorpseRetry\(CanResumeCorpseRun\(bot, context, bot->GetCorpse\(\)\)\);\s*RESET_AI_VALUE\(bool, "should spirit healer"\)/);
+assert.match(healer, /corpse \? AI_VALUE\(GuidPosition, "best graveyard"\) :\s*AI_VALUE2\(GuidPosition, "graveyard", "self"\)/);
+assert.match(healer, /HandleSpiritHealerActivateOpcode\(packet\);\s*if \(sServerFacade.IsAlive\(bot\)\)/);
+assert.match(healer, /IsSafeReclaimPosition\(bot, context\)\)\s*return false;[\s\S]*HandleSpiritHealerActivateOpcode/);
+assert.match(healer, /noteHealerWalk\(\)/);
+
+const sickness = read("ResurrectionSickness.h");
+const combat = read("strategy/triggers/BotStateTriggers.cpp");
+const targetsAction = read("strategy/actions/ChooseTargetActions.cpp");
+const travel = read("strategy/actions/ChooseTravelTargetAction.cpp");
+const moveTravel = read("strategy/actions/MoveToTravelTargetAction.cpp");
+const aiCpp = read("PlayerbotAI.cpp");
+assert.match(sickness, /return alive && !ghost && auraPresent/);
+assert.match(sickness, /\(1u << 0\) \| \(1u << 1\) \| \(1u << 2\) \| \(1u << 3\) \| \(1u << 4\) \| \(1u << 5\)/);
+assert.match(sickness, /1u << 12/);
+assert.match(sickness, /1u << 18/);
+assert.match(values, /HasAura\(SPELL_ID_PASSIVE_RESURRECTION_SICKNESS\)[\s\S]*resSicknessSpellId/);
+assert.match(sickness, /CombatStartAllowed[\s\S]*if \(activityBlocked\)\s*return targetedByEnemy;/);
+assert.match(sickness, /DefensiveTargetAllowed[\s\S]*return !activityBlocked \|\| targetAttacksBot;/);
+assert.match(sickness, /RetreatHasPriority[\s\S]*return activityBlocked && targetedByEnemy;/);
+assert.match(combat, /bool CombatStartTrigger::IsActive\(\)[\s\S]*CombatStartAllowed\(/);
+assert.match(combat, /bool SicknessDefenseTrigger::IsActive\(\)[\s\S]*RetreatHasPriority\(/);
+assert.match(targetsAction, /bool DpsAssistAction::isUseful\(\)[\s\S]*attackers targeting me/);
+assert.match(targetsAction, /bool DpsAssistAction::Execute\(Event& event\)[\s\S]*attackers targeting me[\s\S]*Attack\(requester, attacker\)/);
+assert.match(targetsAction, /bool AttackAnythingAction::isUseful\(\)[\s\S]*ResurrectionSicknessBlocksActivity\(bot\)\)\s*return false;/);
+const attack = read("strategy/actions/AttackAction.cpp");
+const flee = read("strategy/generic/FleeStrategy.cpp");
+const pull = read("strategy/actions/PullActions.cpp");
+assert.match(attack, /SicknessAllowsAttack\(bot, target\)/);
+assert.match(flee, /"panic"[\s\S]*"outnumbered"[\s\S]*"sickness defense"[\s\S]*new NextAction\("flee", ACTION_EMERGENCY \+ 9\)/);
+assert.match(pull, /bool PullRequestAction::Execute\(Event& event\)[\s\S]*ResurrectionSicknessBlocksActivity\(bot\)\)\s*return false;/);
+assert.match(targetsAction, /bool AttackAnythingAction::isUseful\(\)[\s\S]*ResurrectionSicknessBlocksActivity\(bot\)/);
+assert.match(sickness, /VoluntaryMoveSuppressed[\s\S]*return activityBlocked && !inCombat && !targetedByEnemy;/);
+assert.match(travel, /RequestTravelTargetAction::isAllowed\(\)[\s\S]*ResurrectionSicknessBlocksActivity\(bot\)\)\s*return false;/);
+assert.match(travel, /bool ChooseTravelTargetAction::isUseful\(\)[\s\S]*ResurrectionSicknessBlocksActivity\(bot\)\)\s*return false;/);
+assert.match(travel, /RequestQuestTravelTargetAction::isAllowed\(\)[\s\S]*ResurrectionSicknessBlocksActivity\(bot\)\)\s*return false;/);
+assert.match(moveTravel, /VoluntaryMoveSuppressed[\s\S]*resurrection_sickness/);
+assert.match(aiCpp, /void PlayerbotAI::OnResurrected\(\)[\s\S]*ResurrectionSicknessBlocksActivity\(bot\)[\s\S]*NullTravelDestination/);
+const follow = read("strategy/actions/FollowActions.cpp");
+const rpgMove = read("strategy/actions/MoveToRpgTargetAction.cpp");
+assert.match(follow, /bool FollowAction::isUseful\(\)[\s\S]*ResurrectionSicknessBlocksActivity\(bot\)[\s\S]*VoluntaryMoveSuppressed/);
+assert.match(rpgMove, /bool MoveToRpgTargetAction::isUseful\(\)[\s\S]*ResurrectionSicknessBlocksActivity\(bot\)[\s\S]*VoluntaryMoveSuppressed/);
+
+console.log("PASS DEATH_RECOVERY_CONSISTENCY_20261115 wiring");

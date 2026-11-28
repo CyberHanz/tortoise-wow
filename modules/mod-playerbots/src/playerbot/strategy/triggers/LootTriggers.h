@@ -27,4 +27,15 @@ namespace ai
 
         virtual bool IsActive() override;
     };
+
+    // checkInterval 2, staggered in Trigger's constructor, so a moving bot
+    // looks again before it can run past a node and the 4000 bots do not
+    // all visit on the same second.
+    class NearbyQuestObjectTrigger : public Trigger
+    {
+    public:
+        NearbyQuestObjectTrigger(PlayerbotAI* ai) : Trigger(ai, "nearby quest object", 2) {}
+
+        virtual bool IsActive() override;
+    };
 }

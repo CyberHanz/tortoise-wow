@@ -584,6 +584,9 @@ struct spell_item_toggle_gm_invisibility : public SpellScript
 
 struct spell_item_teresas_copper_coin : public SpellScript
 {
+    uint32 RequiredNearbyGameObject() const override { return 1000220; }
+    float RequiredNearbyRange() const override { return 3.0f; }
+
     bool OnEffectExecute(Spell* spell, SpellEffectIndex /*effIdx*/) const override
     {
         Player* player = spell->m_caster->ToPlayer();
@@ -608,6 +611,9 @@ struct spell_item_teresas_copper_coin : public SpellScript
 
 struct spell_item_spitelash_shrine_offering : public SpellScript
 {
+    uint32 RequiredNearbyGameObject() const override { return 2010801; }
+    float RequiredNearbyRange() const override { return 10.0f; }
+
     bool OnEffectExecute(Spell* spell, SpellEffectIndex /*effIdx*/) const override
     {
         Player* player = spell->m_caster->ToPlayer();

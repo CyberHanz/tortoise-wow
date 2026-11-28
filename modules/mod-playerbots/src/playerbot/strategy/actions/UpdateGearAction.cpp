@@ -78,30 +78,21 @@ bool UpdateGearAction::Execute(Event& event)
         {
             const uint32 pItemId = (uint32)itemId;
             Item* oldItem = bot->GetItemByPos(INVENTORY_SLOT_BAG_0, slot);
-            if (oldItem)
-            {
-                // Ignore this item as it is already equipped
-                if (oldItem->GetEntry() == pItemId)
-                {
-                    continue;
-                }
+            if (oldItem && oldItem->GetEntry() == pItemId)
+                continue;
 
-                // Destroy the old item
-                bot->DestroyItem(oldItem->GetBagSlot(), oldItem->GetSlot(), true);
-            }
-
+            // A configured id of 0 is not a replacement. Leave whatever is equipped.
             if (pItemId > 0)
             {
-                // Try to equip and enchant the item
                 uint16 eDest;
+                Item* pItem = nullptr;
                 if (RandomPlayerbotMgr::CanEquipUnseenItem(bot, slot, eDest, pItemId) == EQUIP_ERR_OK)
+                    pItem = PlayerbotFactory::ReplaceEquippedItem(bot, slot, eDest, pItemId);
+
+                if (pItem)
                 {
-                    Item* pItem = bot->EquipNewItem(eDest, pItemId, true);
-                    if (pItem)
-                    {
-                        pItem->SetOwnerGuid(bot->GetObjectGuid());
-                        EnchantItem(pItem);
-                    }
+                    pItem->SetOwnerGuid(bot->GetObjectGuid());
+                    EnchantItem(pItem);
                 }
                 else
                 {

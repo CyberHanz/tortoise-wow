@@ -20,6 +20,9 @@
  */
 
 #include "GameObject.h"
+#include "GoLootLockDiag.h"
+#include "Timer.h"
+#include <sstream>
 #include "QuestDef.h"
 #include "ObjectMgr.h"
 #include "PoolManager.h"
@@ -28,6 +31,7 @@
 #include "UpdateMask.h"
 #include "Opcodes.h"
 #include "WorldPacket.h"
+#include "WorldSession.h"
 #include "World.h"
 #include "Database/DatabaseEnv.h"
 #include "LootMgr.h"
@@ -50,6 +54,7 @@
 #include "GuidObjectScaling.h"
 #ifdef ENABLE_ELUNA
 #include "LuaEngine.h"
+#include "BindingMap.h"
 #endif
 #include <G3D/Box.h>
 #include <G3D/CoordinateFrame.h>
@@ -58,6 +63,7 @@
 #include "PerfStats.h"
 #include "Group.h"
 #include "ObjectAccessor.h"
+#include "Transport.h"
 
 bool QuaternionData::isUnit() const
 {
@@ -93,6 +99,7 @@ GameObject::GameObject() : WorldObject(),
     m_chargeOverride = 0;
     m_spellId = 0;
     m_cooldownTime = 0;
+    m_chestLootIdleSince = 0;
     i_AI = nullptr;
     m_model = nullptr;
     m_rotation = 0;
@@ -121,6 +128,15 @@ GameObject::~GameObject()
     MANGOS_ASSERT(m_spellDynObjects.empty());
 
     --PerfStats::g_totalGameObjects;
+}
+
+GameObject* GameObject::CreateGameObject(uint32 entry)
+{
+    GameObjectInfo const* goinfo = sObjectMgr.GetGameObjectInfo(entry);
+    if (goinfo && goinfo->type == GAMEOBJECT_TYPE_TRANSPORT)
+        return new ElevatorTransport;
+
+    return new GameObject;
 }
 
 Group* GameObject::GetGroupLootRecipient() const
@@ -241,6 +257,7 @@ bool GameObject::Create(uint32 guidlow, uint32 name_id, Map *map, float x, float
     MANGOS_ASSERT(map);
     Relocate(x, y, z, ang);
     SetMap(map);
+    m_stationaryPosition = Position(x, y, z, ang);
 
     if (!IsPositionValid())
     {
@@ -359,6 +376,221 @@ private:
     float i_range;
 };
 
+namespace
+{
+    // Open chest loot nobody is taking. Long enough to free a bag and reopen.
+    uint32 const CHEST_ABANDONED_LOOT_SEC = 5 * 60;
+
+    // Group loot a member can still see or roll. Personal leftovers are not held.
+    // Quest slots are not a hold: they stay on the per-player list while round
+    // robin used to omit them from the packet, which pinned the chest at
+    // GO_ACTIVATED with idleSince=0. Gold, FFA, conditionals and rolls still hold.
+    bool ChestGroupLootStillClaimed(GameObject const* go)
+    {
+        Loot const& loot = go->loot;
+        if (loot.m_personal)
+            return false;
+
+        for (LootItem const& item : loot.items)
+            if (!item.is_looted && item.is_blocked && !item.needs_quest)
+                return true;
+
+        Player* anchor = nullptr;
+        if (loot.roundRobinPlayer)
+            anchor = go->GetMap()->GetPlayer(ObjectGuid(loot.roundRobinPlayer));
+        if (!anchor && !loot.groupLeaderGuid.IsEmpty())
+            anchor = go->GetMap()->GetPlayer(loot.groupLeaderGuid);
+        if (!anchor)
+            return false;
+
+        Group* group = anchor->GetGroup();
+        if (!group)
+            return false;
+
+        for (GroupReference* itr = group->GetFirstMember(); itr != nullptr; itr = itr->next())
+        {
+            Player* member = itr->getSource();
+            if (!member || !member->IsInWorld() || member->GetMap() != go->GetMap() ||
+                !member->IsAtGroupRewardDistance(go) || !loot.IsAllowedLooter(member->GetObjectGuid(), false))
+                continue;
+
+            if (loot.gold > 0 || loot.hasNonQuestItemFor(member))
+                return true;
+
+            for (LootItem const& item : loot.items)
+                if (!item.is_looted && !item.freeforall && item.AllowedForPlayer(member, loot.GetLootTarget()))
+                    return true;
+        }
+        return false;
+    }
+
+}
+
+void GameObject::TraceLootLock(char const* phase, Player const* caster, uint32 spell,
+    bool groupException, int takeable, int groupHeld) const
+{
+    using namespace GoLootLockDiag;
+    if (!Matches(GetObjectGuid()))
+        return;
+    auto isBot = [](Player const* player)
+    {
+        auto const& address = player->GetSession()->GetRemoteAddress();
+        return address == "<BOT>" || address == "disconnected/bot";
+    };
+    Budget const budget = !caster ? Budget::History : isBot(caster) ? Budget::BotRefusal : Budget::PlayerRefusal;
+    if (!Reserve(budget))
+        return;
+
+    auto const& looters = loot.GetLootingPlayers();
+    Map* map = FindMap();
+    std::ostringstream holders;
+    size_t printed = 0;
+    for (ObjectGuid guid : looters)
+    {
+        if (printed >= 40)
+            break;
+        ++printed;
+        Player* player = map ? map->GetPlayer(guid) : nullptr;
+        holders << " [guid=" << Guid(guid);
+        if (player && player->IsInWorld())
+        {
+            holders << " name=" << player->GetName()
+                    << " bot=" << isBot(player)
+                    << " loot_guid=" << Guid(player->GetLootGuid())
+                    << " version=" << player->GetLootContextVersion()
+                    << " in_range=" << IsAtInteractDistance(player)
+                    << " distance=" << GetDistance(player)
+                    << " group=" << (player->GetGroup() ? Guid(player->GetGroup()->GetLeaderGuid()) : 0);
+        }
+        else
+            holders << " map_local=0";
+        holders << ']';
+    }
+    Emit(phase, GetObjectGuid(), caster ? caster->GetObjectGuid() : ObjectGuid(),
+        caster ? caster->GetLootContextVersion() : 0,
+        "actor_name=%s actor_bot=%u spell=%u map=%u instance=%u db_spawn=%u flags=0x%x in_use=%u go_state=%u loot_state=%u spawned=%u "
+        "looters=%zu omitted=%zu group_exception=%u loot_group=%llu round_robin=%llu gold=%u unlooted=%u "
+        "takeable=%d group_held=%d last_claim_bits=%u idle_since=%lld cooldown=%lld respawn=%lld last_sample_age_ms=%lld holders=%s",
+        caster ? caster->GetName() : "-", unsigned(caster && isBot(caster)), spell, GetMapId(), GetInstanceId(),
+        GetDBTableGUIDLow(), GetUInt32Value(GAMEOBJECT_FLAGS),
+        unsigned(HasFlag(GAMEOBJECT_FLAGS, GO_FLAG_IN_USE)), unsigned(GetGoState()), unsigned(m_lootState),
+        unsigned(isSpawned()), looters.size(), looters.size() - printed, unsigned(groupException),
+        Guid(loot.groupLeaderGuid), static_cast<unsigned long long>(loot.roundRobinPlayer),
+        loot.gold, unsigned(loot.unlootedCount), takeable, groupHeld, unsigned(m_lastLootLockClaims),
+        static_cast<long long>(m_chestLootIdleSince), static_cast<long long>(m_cooldownTime),
+        static_cast<long long>(m_respawnTime), m_lastLootLockTrace
+            ? static_cast<long long>(WorldTimer::getMSTimeDiff(m_lastLootLockTrace, WorldTimer::getMSTime())) : -1LL,
+        holders.str().c_str());
+}
+
+bool GameObject::UsesConsumableLootLifecycle() const
+{
+    // CONSUMABLE_GO_LIFECYCLE_FIX_20261116: ordinary world-spawned loot chests.
+    if (GetGoType() != GAMEOBJECT_TYPE_CHEST)
+        return false;
+
+    auto const& chest = GetGOInfo()->chest;
+    if (!chest.consumable || !chest.lootId || chest.chestRestockTime || chest.groupLootRules ||
+        (chest.minSuccessOpens && chest.maxSuccessOpens > chest.minSuccessOpens) ||
+        chest.eventId || chest.linkedTrapId || GetGOInfo()->ScriptId || i_AI || GetZoneScript() ||
+        GetOwnerGuid() || GetSpellId() || !m_spawnedByDefault || !HasStaticDBSpawnData() ||
+        sGameObjectScripts.find(GetGUIDLow()) != sGameObjectScripts.end())
+        return false;
+
+#ifdef ENABLE_ELUNA
+    if (elunaMapEvents)
+        return false;
+    if (Eluna* eluna = GetEluna())
+        if (auto* bindings = eluna->GetBinding<EntryKey<Hooks::GameObjectEvents>>(Hooks::REGTYPE_GAMEOBJECT))
+            for (auto hook : {Hooks::GAMEOBJECT_EVENT_ON_USE, Hooks::GAMEOBJECT_EVENT_ON_LOOT_STATE_CHANGE,
+                    Hooks::GAMEOBJECT_EVENT_ON_GO_STATE_CHANGED, Hooks::GAMEOBJECT_EVENT_ON_AIUPDATE,
+                    Hooks::GAMEOBJECT_EVENT_ON_SPAWN, Hooks::GAMEOBJECT_EVENT_ON_ADD, Hooks::GAMEOBJECT_EVENT_ON_REMOVE})
+                if (bindings->HasBindingsFor(EntryKey<Hooks::GameObjectEvents>(hook, GetEntry())))
+                    return false;
+#endif
+    return true;
+}
+
+void GameObject::ValidateChestLooters()
+{
+    // BOT_LOOT_LIFECYCLE_FIX_20261115: only inspect players on the owning map.
+    Map* map = GetMap();
+    auto const& looters = loot.GetLootingPlayers();
+    for (auto itr = looters.begin(); itr != looters.end();)
+    {
+        ObjectGuid const guid = *itr;
+        Player* player = map->GetPlayer(guid);
+        if (!player || !player->IsInWorld() || player->GetLootGuid() != GetObjectGuid())
+        {
+            GoLootLockDiag::Write("validate_forget", GetObjectGuid(), guid,
+                player ? player->GetLootContextVersion() : 0, "reason=%s",
+                !player || !player->IsInWorld() ? "not_on_map" : "different_loot_guid");
+            ++itr;
+            loot.ForgetLooter(guid);
+        }
+        else if (!IsAtInteractDistance(player))
+        {
+            if (GoLootLockDiag::Matches(GetObjectGuid()))
+                GoLootLockDiag::Write("validate_out_of_range", GetObjectGuid(), guid,
+                    player->GetLootContextVersion(), "distance=%.2f state=%u", GetDistance(player), unsigned(m_lootState));
+            // Finish a real window through the native release, including vein use accounting.
+            // The release can clear the whole set, so reacquire the iterator afterwards.
+            if (m_lootState == GO_ACTIVATED && isSpawned())
+            {
+                player->GetSession()->DoLootRelease(GetObjectGuid());
+                if (IsDeleted() || !IsInWorld())
+                    return;
+            }
+            else
+                loot.ForgetLooter(guid);
+            itr = looters.upper_bound(guid);
+        }
+        else
+            ++itr;
+    }
+}
+
+bool GameObject::IsChestOpenLootTakeable() const
+{
+    if (!loot.HasPlayersLooting())
+        return false;
+
+    if (loot.gold > 0)
+        return true;
+
+    for (ObjectGuid const& guid : loot.GetLootingPlayers())
+    {
+        Player* player = GetMap() ? GetMap()->GetPlayer(guid) : nullptr;
+        if (!player || !player->IsInWorld() || player->GetLootGuid() != GetObjectGuid())
+            continue;
+
+        // FFA and conditionals. A quest slot counts only when this window
+        // still shows it. hasItemFor does not recheck AllowedForPlayer, so a
+        // hidden quest slot used to reset the idle timer on every reopen.
+        if (loot.hasNonQuestItemFor(player))
+            return true;
+
+        auto const qit = loot.m_playerQuestItems.find(player->GetGUIDLow());
+        if (qit != loot.m_playerQuestItems.end() && qit->second)
+        {
+            for (QuestItem const& qi : *qit->second)
+            {
+                if (qi.index >= loot.m_questItems.size())
+                    continue;
+                LootItem const& questItem = loot.m_questItems[qi.index];
+                if (!qi.is_looted && !questItem.is_looted && questItem.AllowedForPlayer(player, loot.GetLootTarget()))
+                    return true;
+            }
+        }
+
+        for (LootItem const& item : loot.items)
+            if (!item.is_looted && !item.needs_quest && item.AllowedForPlayer(player, loot.GetLootTarget()))
+                return true;
+    }
+
+    return false;
+}
+
 void GameObject::Update(uint32 update_diff, uint32 /*p_time*/)
 {
     WorldObject::Update(update_diff, update_diff);
@@ -385,6 +617,27 @@ void GameObject::Update(uint32 update_diff, uint32 /*p_time*/)
     {
         script->OnGameObjectUpdate(this, update_diff);
     });
+
+    if (loot.HasPlayersLooting() && GetGoType() == GAMEOBJECT_TYPE_CHEST)
+    {
+        ValidateChestLooters();
+        if (IsDeleted() || !IsInWorld())
+            return;
+    }
+
+    bool const traceLootLock = GoLootLockDiag::Matches(GetObjectGuid()) && GetGoType() == GAMEOBJECT_TYPE_CHEST;
+    bool sampleLootLock = false;
+    if (traceLootLock)
+    {
+        uint32 const tick = WorldTimer::getMSTime();
+        sampleLootLock = !m_lastLootLockTrace || WorldTimer::getMSTimeDiff(m_lastLootLockTrace, tick) >= 30000;
+        if (sampleLootLock)
+        {
+            m_lastLootLockTrace = tick;
+            if (m_lootState != GO_ACTIVATED)
+                TraceLootLock("chest_update");
+        }
+    }
 
     switch (m_lootState)
     {
@@ -479,6 +732,9 @@ void GameObject::Update(uint32 update_diff, uint32 /*p_time*/)
                         case GAMEOBJECT_TYPE_CHEST:
                         case GAMEOBJECT_TYPE_SPELL_FOCUS:
                         case GAMEOBJECT_TYPE_GOOBER:
+                            if (m_spawnedByDefault && GetGoType() == GAMEOBJECT_TYPE_CHEST)
+                                loot.clear();
+
                             // Respawn linked trap if any exists
                             RespawnLinkedGameObject();
                         default:
@@ -642,6 +898,82 @@ void GameObject::Update(uint32 update_diff, uint32 /*p_time*/)
                     }
                     break;
                 }
+                case GAMEOBJECT_TYPE_CHEST:
+                {
+                    if (UsesConsumableLootLifecycle())
+                    {
+                        if (sampleLootLock)
+                            TraceLootLock("chest_update");
+                        // Validation can remove the last orphaned window before this update.
+                        if (!loot.HasPlayersLooting())
+                            SetLootState(GO_JUST_DEACTIVATED);
+                        break;
+                    }
+
+                    // Veins keep the use-count path in DoLootRelease. Fishing nodes are not chests.
+                    if (GetGOInfo())
+                    {
+                        uint32 goMin = GetGOInfo()->chest.minSuccessOpens;
+                        uint32 goMax = GetGOInfo()->chest.maxSuccessOpens;
+                        if (goMin != 0 && goMax > goMin)
+                        {
+                            if (sampleLootLock)
+                                TraceLootLock("chest_update_vein");
+                            break;
+                        }
+                    }
+
+                    // Stale quest counts (owner online, item no longer allowed) are
+                    // not loot. Drop them before the empty-window and timeout checks
+                    // so isLooted() can despawn on this tick.
+                    loot.ReleaseUnclaimableLoot();
+
+                    // Nothing left (gold and unlootedCount both 0) despawns even
+                    // when a stale quest slot would still look takeable. That
+                    // check used to break first and leave the chest lootable.
+                    if (loot.isLooted())
+                    {
+                        TraceLootLock("chest_empty");
+                        SetLootState(GO_JUST_DEACTIVATED);
+                        break;
+                    }
+
+                    // An open window resets the idle timer only when that player can
+                    // still take something. Reopening an empty window (unlootedCount
+                    // left at 1 or 2, nothing in the packet) must not restart it.
+                    // Group loot someone in range can still see keeps the chest.
+                    // Needing the quest item is not enough when it is not in their loot view.
+                    bool const takeable = IsChestOpenLootTakeable();
+                    bool const groupHeld = ChestGroupLootStillClaimed(this);
+                    if (traceLootLock)
+                    {
+                        uint8 const claims = unsigned(takeable) | (unsigned(groupHeld) << 1);
+                        bool const changed = claims != m_lastLootLockClaims;
+                        m_lastLootLockClaims = claims;
+                        if (sampleLootLock || changed)
+                            TraceLootLock(changed ? "claim_changed" : "chest_update", nullptr, 0, false, takeable, groupHeld);
+                    }
+                    if (takeable || groupHeld)
+                    {
+                        if (m_chestLootIdleSince)
+                            TraceLootLock("idle_reset", nullptr, 0, false, takeable, groupHeld);
+                        m_chestLootIdleSince = 0;
+                        break;
+                    }
+
+                    time_t now = time(nullptr);
+                    if (!m_chestLootIdleSince)
+                    {
+                        m_chestLootIdleSince = now;
+                        TraceLootLock("idle_started", nullptr, 0, false, takeable, groupHeld);
+                    }
+                    else if (now >= m_chestLootIdleSince + time_t(CHEST_ABANDONED_LOOT_SEC))
+                    {
+                        TraceLootLock("idle_expired", nullptr, 0, false, takeable, groupHeld);
+                        SetLootState(GO_JUST_DEACTIVATED);
+                    }
+                    break;
+                }
                 default:
                     break;
             }
@@ -676,10 +1008,19 @@ void GameObject::Update(uint32 update_diff, uint32 /*p_time*/)
                 case GAMEOBJECT_TYPE_CHEST:
                 {
                     // consumable confirmed to override chest restock
+                    // GO_STALE_LOOT_RELEASE_FIX_20261108: close this cycle even
+                    // when no release packet arrives before deactivation.
+                    uint32 goMin = m_goInfo->chest.minSuccessOpens;
+                    uint32 goMax = m_goInfo->chest.maxSuccessOpens;
+                    if (!(goMin != 0 && goMax > goMin))
+                        SetGoState(GO_STATE_READY);
+
                     if (!m_goInfo->chest.consumable && m_goInfo->chest.chestRestockTime)
                     {
+                        loot.clear();
                         m_cooldownTime = time(nullptr) + m_goInfo->chest.chestRestockTime;
                         SetLootState(GO_NOT_READY);
+                        TraceLootLock("restock");
                         ForceValuesUpdateAtIndex(GAMEOBJECT_DYN_FLAGS);
                         return;
                     }
@@ -733,6 +1074,8 @@ void GameObject::Update(uint32 update_diff, uint32 /*p_time*/)
             }
             else
                 m_respawnTime = 0;
+
+            TraceLootLock("despawn_wait");
 
             // if option not set then object will be saved at grid unload
             if (sWorld.getConfig(CONFIG_BOOL_SAVE_RESPAWN_TIME_IMMEDIATELY))
@@ -1746,6 +2089,23 @@ void GameObject::Use(Unit* user)
             if (player->GetObjectGuid() != GetOwnerGuid())
                 return;
 
+            // FISHING_CHANCE_DIAG_20261108: owner clicks that never reach a chance roll.
+            if (!Script_IsMachineDriven(player) && getLootState() != GO_READY)
+            {
+                uint32 zone, subzone;
+                GetZoneAndAreaId(zone, subzone);
+                int32 diagnosticZoneSkill = sObjectMgr.GetFishingBaseSkillLevel(subzone);
+                if (!diagnosticZoneSkill)
+                    diagnosticZoneSkill = sObjectMgr.GetFishingBaseSkillLevel(zone);
+                sLog.outString("[FISHING_CHANCE_DIAG_20261108] player=%s guid=%s bobber=%s map=%u zone=%u subzone=%u "
+                    "base_skill=%u effective_skill=%u zone_skill=%i chance=NA roll=NA success=0 "
+                    "pool_present=%u pool_used=0 loot_state=%u failure_reason=%s",
+                    player->GetName(), player->GetGuidStr().c_str(), GetGuidStr().c_str(), GetMapId(), zone, subzone,
+                    uint32(player->GetSkillValuePure(SKILL_FISHING)), uint32(player->GetSkillValue(SKILL_FISHING)),
+                    diagnosticZoneSkill, uint32(LookupFishingHoleAround(20.0f + CONTACT_DISTANCE) != nullptr),
+                    uint32(getLootState()), getLootState() == GO_JUST_DEACTIVATED ? "already_deactivated" : "fish_not_hooked");
+            }
+
             switch (getLootState())
             {
                 case GO_READY:                              // ready for loot
@@ -1794,6 +2154,30 @@ void GameObject::Use(Unit* user)
                     else
                         //TODO: find reasonable value for fishing hole search
                         fishingHole = LookupFishingHoleAround(20.0f + CONTACT_DISTANCE);
+
+                    // FISHING_CHANCE_DIAG_20261108: temporary, before skill gain/loot changes.
+                    // With pool failures enabled the native failure path skips the lookup.
+                    // Observe that case separately; never feed the diagnostic result into loot.
+                    if (!Script_IsMachineDriven(player))
+                    {
+                        GameObject* const diagnosticPool = fishingHole ? fishingHole :
+                            (!success && sWorld.getConfig(CONFIG_BOOL_SKILL_FAIL_POSSIBLE_FISHINGPOOL)
+                                ? LookupFishingHoleAround(20.0f + CONTACT_DISTANCE) : nullptr);
+                        char const* const failureReason = success ? "none" :
+                            (skill < zone_skill ? "skill_below_zone_skill" : "roll_above_chance");
+                        sLog.outString("[FISHING_CHANCE_DIAG_20261108] player=%s guid=%s bobber=%s map=%u zone=%u subzone=%u "
+                            "base_skill=%u effective_skill=%i zone_skill=%i chance=%i roll=%i success=%u "
+                            "pool_present=%u pool_used=%u pool_fail_possible=%u pool_override=%u "
+                            "fail_gain=%u fail_loot=%u fish_escaped=%u failure_reason=%s",
+                            player->GetName(), player->GetGuidStr().c_str(), GetGuidStr().c_str(), GetMapId(), zone, subzone,
+                            uint32(player->GetSkillValuePure(SKILL_FISHING)), skill, zone_skill, chance, roll, uint32(success),
+                            uint32(diagnosticPool != nullptr), uint32(fishingHole != nullptr),
+                            uint32(sWorld.getConfig(CONFIG_BOOL_SKILL_FAIL_POSSIBLE_FISHINGPOOL)),
+                            uint32(success && !(skill >= zone_skill && chance >= roll)),
+                            uint32(sWorld.getConfig(CONFIG_BOOL_SKILL_FAIL_GAIN_FISHING)),
+                            uint32(sWorld.getConfig(CONFIG_BOOL_SKILL_FAIL_LOOT_FISHING)),
+                            uint32(!success && !sWorld.getConfig(CONFIG_BOOL_SKILL_FAIL_LOOT_FISHING)), failureReason);
+                    }
 
                     if (success || sWorld.getConfig(CONFIG_BOOL_SKILL_FAIL_GAIN_FISHING))
                         player->UpdateFishingSkill();
@@ -2360,6 +2744,15 @@ bool GameObject::PlayerCanUse(Player* pPlayer)
 
 void GameObject::SetLootState(LootState state)
 {
+    if (state != m_lootState)
+    {
+        if (GoLootLockDiag::Matches(GetObjectGuid()))
+            m_lastLootLockClaims = 4;
+        GoLootLockDiag::Write("loot_state", GetObjectGuid(), ObjectGuid(), 0, "from=%u to=%u",
+            unsigned(m_lootState), unsigned(state));
+    }
+    if (state != GO_ACTIVATED)
+        m_chestLootIdleSince = 0;
     m_lootState = state;
 #ifdef ENABLE_ELUNA
     if (Eluna* e = GetEluna())

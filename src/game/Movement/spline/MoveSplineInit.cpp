@@ -25,10 +25,14 @@
 #include "Unit.h"
 #include "Transport.h"
 #include "ObjectAccessor.h"
+#include "ObjectMgr.h"
+#include "Map.h"
 #include "Anticheat.h"
 #include "WorldPacket.h"
 
 #include "Anticheat/Movement/Movement.hpp"
+#include "Player.h"            // DRT_FALL_FIX
+#include "WorldSession.h"      // DRT_FALL_FIX
 
 namespace Movement
 {
@@ -62,6 +66,32 @@ void MoveSplineInit::Move(PathFinder const* pfinder)
         SetFly();
 }
 
+// Splines carry only the low guid of their transport.
+//  - Ships (MO transports) live in the global holder, exactly as before.
+//  - Elevators/trams (type 11) are grid objects and are not in it. Without the
+//    extra lookups every spline of an elevator passenger (stop, facing, ...)
+//    would resolve to "no transport", drop the passenger in Launch() and treat
+//    its transport-relative points as world coordinates.
+Transport* FindSplineTransport(Unit& unit, uint32 transportLowGuid)
+{
+    // The transport the unit is riding: the common case, and never ambiguous.
+    if (Transport* current = unit.GetTransport())
+        if (current->GetGUIDLow() == transportLowGuid)
+            return current;
+
+    if (Transport* ship = HashMapHolder<Transport>::Find(ObjectGuid(HIGHGUID_MO_TRANSPORT, transportLowGuid)))
+        return ship;
+
+    // An elevator the unit is not (or no longer) a passenger of, e.g. a pet
+    // following its owner onto one. Elevators are static `gameobject` spawns,
+    // so the spawn data gives the entry needed to build the full guid.
+    if (GameObjectData const* data = sObjectMgr.GetGOData(transportLowGuid))
+        if (Map* map = unit.FindMap())
+            return map->GetTransport(ObjectGuid(HIGHGUID_GAMEOBJECT, data->id, transportLowGuid));
+
+    return nullptr;
+}
+
 // A map can change workers between ticks. Per-thread counters can repeat an
 // ID for the same unit after that handoff, confusing client movement tracking.
 static std::atomic<uint32> splineCounter{1};
@@ -74,7 +104,45 @@ int32 MoveSplineInit::Launch()
 
     Transport* newTransport = nullptr;
     if (args.transportGuid)
-        newTransport = HashMapHolder<Transport>::Find(ObjectGuid(HIGHGUID_MO_TRANSPORT, args.transportGuid));
+        newTransport = FindSplineTransport(unit, args.transportGuid);
+
+    // DRT_FALL_FIX (2026-10-17): a playerbot riding a MOVING elevator/tram
+    // (type 11, ElevatorTransport) is not taken off it by a world-space spline
+    // (follow, point, path, jump, ...). Below, such a spline would call
+    // RemovePassenger() and run in world coordinates while the car drives on
+    // (Deeprun ~42 yd/s), leaving the bot behind in the tunnel. Unchanged:
+    // creatures, pets, real clients (never elevator passengers), stop
+    // splines, splines that carry the car's guid, and cars parked at a stop.
+    // Disembarking removes the passenger before its spline, so it still works.
+    // Ships are the next guard.
+    if (!args.flags.done && unit.IsPlayer())
+    {
+        if (Transport* riding = unit.GetTransport())
+        {
+            ElevatorTransport const* car = dynamic_cast<ElevatorTransport const*>(riding);
+            if (riding != newTransport && car && car->IsMovingNow())
+            {
+                Player const& bot = static_cast<Player const&>(unit);
+                if (bot.GetSession() && !bot.GetSession()->GetSocket())
+                {
+                    return 0;
+                }
+            }
+
+            // A playerbot already registered on a boat or zeppelin stays a
+            // passenger when the spline has no transport. Removing it here
+            // left the bot in the water while the ship sailed on. Stop
+            // splines, splines that carry this ship, elevators, creatures
+            // and real clients still fall through. Walking off removes the
+            // passenger before its own spline, so that path is unchanged.
+            if (riding != newTransport && riding->GetObjectGuid().IsMOTransport())
+            {
+                Player const& bot = static_cast<Player const&>(unit);
+                if (bot.GetSession() && !bot.GetSession()->GetSocket())
+                    return 0;
+            }
+        }
+    }
     Vector3 real_position(unit.GetPositionX(), unit.GetPositionY(), unit.GetPositionZ());
     // there is a big chance that current position is unknown if current state is not finalized, need compute it
     // this also allows calculate spline position and update map position in much greater intervals
@@ -83,7 +151,7 @@ int32 MoveSplineInit::Launch()
         real_position = move_spline.ComputePosition();
         Transport* oldTransport = nullptr;
         if (move_spline.GetTransportGuid())
-            oldTransport = HashMapHolder<Transport>::Find(ObjectGuid(HIGHGUID_MO_TRANSPORT, move_spline.GetTransportGuid()));
+            oldTransport = FindSplineTransport(unit, move_spline.GetTransportGuid());
         if (oldTransport)
             oldTransport->CalculatePassengerPosition(real_position.x, real_position.y, real_position.z);
     }
@@ -149,6 +217,12 @@ int32 MoveSplineInit::Launch()
 
     args.splineId = splineCounter.fetch_add(1, std::memory_order_relaxed);
 
+    // A replacement cannot inherit this Unit update's previous arrival credit.
+    if (args.flags.done)
+        unit.InvalidateMotionTime();
+    else
+        unit.ClearSplineArrivalIdle();
+
     /*if (Player* pPlayer = unit.ToPlayer())
         pPlayer->GetCheatData()->ResetJumpCounters();*/
 
@@ -166,7 +240,15 @@ int32 MoveSplineInit::Launch()
     }
 
     if (unit.GetTransport() && unit.GetTransport() != newTransport)
+    {
+        // TEMP ELEV_LEG_DIAG (2026-10-04): log only. Names the spline that takes
+        // a player off an elevator (type 11) passenger list. Remove afterwards.
+        if (unit.IsPlayer() && !unit.GetTransport()->GetObjectGuid().IsMOTransport())
+            Log::Instance().out(LOG_BOT_DIAG, "ELEV_LEG_DIAG bot=%s site=MoveSplineInit::Launch ev=spline_detach origin=%s aboard=%u spline_transport_guid=%u stop=%u",
+                unit.GetName(), movementType ? movementType : "none", unit.GetTransport()->GetEntry(),
+                args.transportGuid, unsigned(args.flags.done));
         unit.GetTransport()->RemovePassenger(&unit);
+    }
     if (newTransport && unit.GetTransport() != newTransport)
         newTransport->AddPassenger(&unit);
 

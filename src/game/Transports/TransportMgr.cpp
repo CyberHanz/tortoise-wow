@@ -40,6 +40,47 @@ TransportMgr::TransportMgr() { }
 
 TransportMgr::~TransportMgr() { }
 
+void TransportMgr::LoadTransportAnimationAndRotation()
+{
+    m_transportAnimations.clear();
+
+    for (uint32 i = 0; i < sTransportAnimationStore.GetNumRows(); ++i)
+        if (TransportAnimationEntry const* anim = sTransportAnimationStore.LookupEntry(i))
+            AddPathNodeToTransport(anim->TransportEntry, anim->TimeSeg, anim);
+
+    sLog.outString(">> Loaded %u transport animation(s) (elevators/trams)", uint32(m_transportAnimations.size()));
+}
+
+void TransportMgr::AddPathNodeToTransport(uint32 transportEntry, uint32 timeSeg, TransportAnimationEntry const* node)
+{
+    TransportAnimation& animNode = m_transportAnimations[transportEntry];
+    if (animNode.TotalTime < timeSeg)
+        animNode.TotalTime = timeSeg;
+
+    animNode.Path[timeSeg] = node;
+}
+
+TransportAnimationEntry const* TransportAnimation::GetPrevAnimNode(uint32 time) const
+{
+    auto itr = Path.lower_bound(time);
+    if (itr != Path.end() && itr != Path.begin())
+    {
+        --itr;
+        return itr->second;
+    }
+
+    return nullptr;
+}
+
+TransportAnimationEntry const* TransportAnimation::GetNextAnimNode(uint32 time) const
+{
+    auto itr = Path.lower_bound(time);
+    if (itr != Path.end())
+        return itr->second;
+
+    return nullptr;
+}
+
 void TransportMgr::Unload()
 {
     // let os clean the memory, sometimes crashes on delete, dunno why

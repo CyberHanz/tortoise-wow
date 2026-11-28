@@ -61,6 +61,113 @@
 #include "PlayerBroadcaster.h"
 
 #include "Autoscaling/AutoScaler.hpp"
+#include <cmath>          // TEMP DRT-CREATE
+#include <mutex>          // TEMP DRT-CREATE
+#include <unordered_map>  // TEMP DRT-CREATE
+
+// TEMP DRT-CREATE: observation only. Logs the movement block of a CREATE for
+// one of the six Deeprun Tram cars (map 369, entries 176080-176085) that is
+// built for a real client (session with a socket; bots are skipped). The
+// values are read back from the bytes BuildMovementUpdate() just wrote into
+// the block buffer (ByteBuffer::read<T>(pos) const), so the log shows what is
+// sent, not a recomputation. Nothing is written to the buffer and no decision
+// in the caller changes. Throttle: one line per (player, car) per second; the
+// creates in between are counted in suppressed=. Remove the whole block (all
+// "TEMP DRT-CREATE" lines) after the test.
+namespace
+{
+    void DrtLogTramCreate(Object const* obj, Player const* target, uint8 updatetype,
+                          ByteBuffer const& buf, size_t mvStart, size_t mvEnd)
+    {
+        if (!obj->isType(TYPEMASK_GAMEOBJECT))
+            return;
+        GameObject const* go = obj->ToGameObject();
+        if (!go || !go->IsInWorld() || go->GetMapId() != 369 ||
+            go->GetEntry() < 176080 || go->GetEntry() > 176085)
+            return;
+        WorldSession* session = target->GetSession();
+        if (!session || !session->GetSocket())                  // real clients only
+            return;
+
+        // Layout written by Object::BuildMovementUpdate() for a non-living object:
+        //   +0  uint8  updateFlags
+        //   +1  float  x     (+1..+16 only with UPDATEFLAG_HAS_POSITION 0x40;
+        //   +5  float  y      for UPDATEFLAG_TRANSPORT these are
+        //   +9  float  z      GetStationaryX/Y/Z/O(), otherwise the
+        //   +13 float  o      current position and orientation)
+        //   +17 uint32 0  only with UPDATEFLAG_HIGHGUID (0x08)
+        //   ..  uint32 1  only with UPDATEFLAG_ALL (0x10)
+        //   ..  packguid  only with UPDATEFLAG_MELEE_ATTACKING (0x04)
+        //   last uint32   transport progress / ms time, only with UPDATEFLAG_TRANSPORT (0x02)
+        // The decode below is only trusted when the written length matches it.
+        size_t const len = mvEnd > mvStart ? mvEnd - mvStart : 0;
+        if (len < 1 || mvEnd > buf.wpos())
+            return;
+        uint8 const flags = buf.read<uint8>(mvStart);
+        size_t expected = 1;
+        if (flags & UPDATEFLAG_LIVING)        expected = 0;     // not decodable here (never for a GO)
+        if (flags & UPDATEFLAG_HAS_POSITION)  expected += 16;
+        if (flags & UPDATEFLAG_HIGHGUID)      expected += 4;
+        if (flags & UPDATEFLAG_ALL)           expected += 4;
+        if (flags & UPDATEFLAG_MELEE_ATTACKING) expected = 0;   // variable length (never for a GO)
+        if (flags & UPDATEFLAG_TRANSPORT)     expected += 4;
+        bool const decoded = expected != 0 && expected == len;
+
+        float sx = 0.0f, sy = 0.0f, sz = 0.0f, so = 0.0f;
+        uint32 sentT = 0;
+        if (decoded && (flags & UPDATEFLAG_HAS_POSITION))
+        {
+            sx = buf.read<float>(mvStart + 1);
+            sy = buf.read<float>(mvStart + 5);
+            sz = buf.read<float>(mvStart + 9);
+            so = buf.read<float>(mvStart + 13);
+        }
+        if (decoded && (flags & UPDATEFLAG_TRANSPORT))
+            sentT = buf.read<uint32>(mvEnd - 4);
+
+        ElevatorTransport const* elevator = dynamic_cast<ElevatorTransport const*>(go);
+        TransportAnimation const* anim = elevator ? elevator->GetAnimationInfo() : nullptr;
+        uint32 const total = anim ? anim->TotalTime : 0;
+
+        static std::mutex throttleMutex;
+        static std::unordered_map<uint64, std::pair<uint32, uint32>> throttle; // key -> (last ms, suppressed)
+        uint64 const key = (uint64(target->GetGUIDLow()) << 32) | uint64(go->GetGUIDLow());
+        uint32 const now = WorldTimer::getMSTime();
+        uint32 suppressed = 0;
+        {
+            std::lock_guard<std::mutex> guard(throttleMutex);
+            if (throttle.size() > 4096)
+                throttle.clear();
+            auto& entry = throttle[key];
+            if (entry.first && WorldTimer::getMSTimeDiff(entry.first, now) < 1000)
+            {
+                ++entry.second;
+                return;
+            }
+            suppressed = entry.second;
+            entry.first = now ? now : 1;
+            entry.second = 0;
+        }
+
+        float const dx = go->GetPositionX() - target->GetPositionX();
+        float const dy = go->GetPositionY() - target->GetPositionY();
+        float const dz = go->GetPositionZ() - target->GetPositionZ();
+
+        Log::Instance().out(LOG_BOT_DIAG,
+            "[DRTCREATE] player=%s pguid=%u pmap=%u ppos=%.2f,%.2f,%.2f go=%u entry=%u updtype=%u "
+            "flags=0x%02X mvlen=%u decoded=%u sent_pos=%.3f,%.3f,%.3f,%.4f sent_t=%u sent_phase=%u total=%u "
+            "srv_progress=%u srv_pos=%.2f,%.2f,%.2f field_pos=%.2f,%.2f,%.2f dist=%.1f now=%u suppressed=%u",
+            target->GetName(), target->GetGUIDLow(), target->GetMapId(),
+            target->GetPositionX(), target->GetPositionY(), target->GetPositionZ(),
+            go->GetGUIDLow(), go->GetEntry(), unsigned(updatetype),
+            unsigned(flags), unsigned(len), unsigned(decoded),
+            sx, sy, sz, so, sentT, total ? sentT % total : 0u, total,
+            elevator ? elevator->GetPathProgress() : 0u,
+            go->GetPositionX(), go->GetPositionY(), go->GetPositionZ(),
+            go->GetFloatValue(GAMEOBJECT_POS_X), go->GetFloatValue(GAMEOBJECT_POS_Y), go->GetFloatValue(GAMEOBJECT_POS_Z),
+            std::sqrt(dx * dx + dy * dy + dz * dz), now, suppressed);
+    }
+}
 
 #ifdef ENABLE_ELUNA
 #include "LuaEngine.h"
@@ -310,13 +417,21 @@ void Object::BuildCreateUpdateBlockForPlayer(UpdateData *data, Player *target) c
     
     // The 1.12.1/5875 client can crash while evaluating an in-flight spline
     // carried by an object's initial create block (ERROR #132 at 0x00453885).
-    // Let the next normal movement packet establish the spline instead.
+    // Replay supported running creature splines as ordinary movement packets
+    // after the complete create batch, before movement listeners are enabled.
+    size_t const drtMvStart = buf.wpos();                   // TEMP DRT-CREATE
     BuildMovementUpdate(&buf, updateFlags, false);
+    size_t const drtMvEnd = buf.wpos();                     // TEMP DRT-CREATE
 
     UpdateMask updateMask;
     updateMask.SetCount(m_valuesCount);
     _SetCreateBits(&updateMask, target);
     BuildValuesUpdate(updatetype, &buf, &updateMask, target);
+
+    DrtLogTramCreate(this, target, updatetype, buf, drtMvStart, drtMvEnd); // TEMP DRT-CREATE
+
+    if (IsCreature() && target->GetSession() && target->GetSession()->GetSocket())
+        ToCreature()->BuildSplineMovementUpdate(data);
 }
 
 void Object::SendCreateUpdateToPlayer(Player* player)
